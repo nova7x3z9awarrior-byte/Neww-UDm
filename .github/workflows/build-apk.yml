@@ -28,13 +28,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK packages
         run: |
-          sdkmanager --install "platforms;android-36" "platforms;android-36-ext1" "build-tools;36.0.0"
           yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-36" "platforms;android-36-ext1" "build-tools;36.0.0"
 
       - name: Generate temporary release signing keystore
         shell: bash
