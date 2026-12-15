@@ -41,8 +41,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "STORE_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          SIGNING_PASSWORD="$(openssl rand -hex 32)"
+          echo "STORE_PASSWORD=$SIGNING_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$SIGNING_PASSWORD" >> "$GITHUB_ENV"
           echo "KEYSTORE_PATH=$RUNNER_TEMP/udm-release.jks" >> "$GITHUB_ENV"
 
       - name: Create signing key
