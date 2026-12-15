@@ -1,0 +1,76 @@
+package com.example
+
+import android.app.Application
+import com.example.browser.AdBlockEngine
+import com.example.browser.MediaExtractorEngine
+import com.example.browser.SearchSuggestionService
+import com.example.data.local.AppDatabase
+import com.example.data.preferences.SettingsRepository
+import com.example.download.DownloadEngine
+import com.example.network.CloudflareDohDns
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+
+class UdmApplication : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    var cloudflareDnsEnabled: Boolean = true
+        private set
+
+    lateinit var database: AppDatabase
+        private set
+    lateinit var settingsRepository: SettingsRepository
+        private set
+    lateinit var adBlockEngine: AdBlockEngine
+        private set
+    lateinit var cloudflareDohDns: CloudflareDohDns
+        private set
+    lateinit var okHttpClient: OkHttpClient
+        private set
+    lateinit var mediaExtractorEngine: MediaExtractorEngine
+        private set
+    lateinit var searchSuggestionService: SearchSuggestionService
+        private set
+    lateinit var downloadEngine: DownloadEngine
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        database = AppDatabase.getInstance(this)
+        settingsRepository = SettingsRepository(this)
+        adBlockEngine = AdBlockEngine()
+        cloudflareDohDns = CloudflareDohDns { cloudflareDnsEnabled }
+
+        okHttpClient = OkHttpClient.Builder()
+            .dns(cloudflareDohDns)
+            .connectionPool(ConnectionPool(40, 5, TimeUnit.MINUTES))
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+
+        mediaExtractorEngine = MediaExtractorEngine { okHttpClient }
+        searchSuggestionService = SearchSuggestionService { okHttpClient }
+        downloadEngine = DownloadEngine(
+            context = this,
+            downloadDao = database.downloadDao(),
+            settingsRepository = settingsRepository,
+            clientProvider = { okHttpClient }
+        )
+
+        appScope.launch {
+            settingsRepository.settingsFlow.collectLatest { settings ->
+                cloudflareDnsEnabled = settings.cloudflareDns
+            }
+        }
+    }
+}

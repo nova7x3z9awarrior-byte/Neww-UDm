@@ -1,0 +1,6 @@
+{
+  "name": "UDM",
+  "description": "UDM — Universal Download Manager & Privacy Browser with multi-connection acceleration, stream extraction, and built-in ad & redirect protection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

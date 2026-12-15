@@ -1,0 +1,414 @@
+package com.example.data.preferences
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+
+private val Context.udmDataStore: DataStore<Preferences> by preferencesDataStore(name = "udm_settings")
+
+enum class ThemeMode(val label: String) {
+    OLED("OLED"),
+    DIM("Dim"),
+    LIGHT("Light"),
+    SYSTEM("System")
+}
+
+enum class AccentPreset(val label: String) {
+    ORANGE("Orange"),
+    LIME("Lime"),
+    CYAN("Cyan"),
+    PINK("Pink"),
+    VIOLET("Violet"),
+    BLUE("Blue"),
+    AMBER("Amber"),
+    MINT("Mint")
+}
+
+enum class DownloadPageStyle(val label: String) {
+    COMPACT("Compact"),
+    DETAILED("Detailed")
+}
+
+enum class NameLinesOption(val label: String, val maxLines: Int) {
+    ONE("1", 1),
+    TWO("2", 2),
+    THREE("3", 3),
+    FULL("Full", Int.MAX_VALUE)
+}
+
+enum class PopupPolicy(val label: String) {
+    ASK_ME("Ask me"),
+    ALWAYS_BLOCK("Always block"),
+    ALWAYS_ALLOW("Always allow")
+}
+
+data class CustomSearchEngine(
+    val name: String,
+    val urlTemplate: String
+)
+
+data class SearchSourceItem(
+    val name: String,
+    val enabled: Boolean
+)
+
+data class UdmSettings(
+    // App
+    val appVersion: String = "1.5",
+    val buildNumber: String = "15042",
+    val updateFrequency: String = "Checks daily",
+    val lastCheckedUpdates: String = "Today",
+    val totalDownloadedBytes: Long = 0L,
+    val completedCount: Int = 0,
+    val showOnboardingTips: Boolean = true,
+
+    // Appearance
+    val themeMode: ThemeMode = ThemeMode.OLED,
+    val accentPreset: AccentPreset = AccentPreset.ORANGE,
+    val downloadPageStyle: DownloadPageStyle = DownloadPageStyle.COMPACT,
+    val nameLines: NameLinesOption = NameLinesOption.TWO,
+    val speedTotals: Boolean = false,
+    val showFileIcons: Boolean = true,
+
+    // Assistant
+    val assistantEnabled: Boolean = true,
+    val assistantMode: String = "Smart Local",
+
+    // Browser -> General
+    val searchEngine: String = "Google",
+    val customSearchEngines: List<CustomSearchEngine> = emptyList(),
+    val textSizePct: Int = 100,
+    val darkPages: Boolean = true,
+    val desktopSiteByDefault: Boolean = false,
+    val startPageMode: String = "Often visited sites · Bookmarks",
+
+    // Browser -> Privacy & Ads
+    val privateBrowsingDefault: Boolean = false,
+    val saveHistory: Boolean = true,
+    val adBlocking: Boolean = true,
+    val filterListsCount: Int = 17,
+    val allowedSites: List<String> = emptyList(),
+    val popupPolicy: PopupPolicy = PopupPolicy.ASK_ME,
+    val blockPopups: Boolean = true,
+
+    // Browser -> More
+    val hideSmallFilesInFindVideos: Boolean = true,
+    val minVideoFileSizeLabel: String = "1 MB",
+    val minVideoFileSizeBytes: Long = 1024L * 1024L,
+    val defaultFilesCategory: String = "Video",
+    val cloudflareDns: Boolean = true,
+    val tryHttpsFirst: Boolean = true,
+    val pullToRefresh: Boolean = true,
+    val autoRotateFullscreen: Boolean = true,
+    val smartVideoOrientation: Boolean = false,
+
+    // Notifications & Backup
+    val notificationsEnabled: Boolean = true,
+    val notifyOnComplete: Boolean = true,
+    val notifyOnError: Boolean = true,
+    val backupIncludeDownloads: Boolean = true,
+    val lastBackupLabel: String = "Never",
+
+    // Finding things
+    val searchSources: List<SearchSourceItem> = listOf(
+        SearchSourceItem("HLS Stream Sniffer", true),
+        SearchSourceItem("DASH Manifest Parser", true),
+        SearchSourceItem("HTML5 Video DOM Hook", true),
+        SearchSourceItem("Fetch & XHR Interceptor", true),
+        SearchSourceItem("Direct Media Headers", true),
+        SearchSourceItem("Audio & Document Filter", true)
+    ),
+    val autoDownloadEnabled: Boolean = false,
+    val autoDownloadWifiOnly: Boolean = true,
+    val subtitlesEnabled: Boolean = true,
+    val subtitlesLanguage: String = "English (EN)",
+
+    // Transfers
+    val partsCount: Int = 32,
+    val chunksPerPart: Int = 8,
+    val autoRetry: Boolean = true,
+    val videoSiteMode: String = "Video",
+    val videoSiteQuality: String = "1080p",
+    val speedLimitLabel: String = "Unlimited",
+    val speedLimitBytesPerSec: Long = 0L,
+    val maxConcurrentDownloads: Int = 3,
+    val storagePath: String = "Download/UDM",
+    val askBeforeSave: Boolean = false,
+    val schedulingEnabled: Boolean = false,
+    val scheduleStartTime: String = "01:00",
+    val scheduleEndTime: String = "06:00",
+    val watchedUrls: List<String> = emptyList(),
+    val clipboardWatch: Boolean = false,
+
+    // Network & Power
+    val networkMode: String = "Any network",
+    val meteredWarning: Boolean = true,
+    val pauseBelowBatteryPct: Int = 20,
+    val onlyWhenCharging: Boolean = false,
+
+    // Password Manager lock PIN (empty = unlocked or unset)
+    val vaultPin: String = ""
+)
+
+class SettingsRepository(private val context: Context) {
+    private val settingsJsonKey = stringPreferencesKey("udm_settings_json")
+
+    val settingsFlow: Flow<UdmSettings> = context.udmDataStore.data.map { prefs ->
+        val raw = prefs[settingsJsonKey]
+        if (raw.isNullOrBlank()) UdmSettings() else decodeSettings(raw)
+    }
+
+    suspend fun getCurrent(): UdmSettings = settingsFlow.first()
+
+    suspend fun update(transform: (UdmSettings) -> UdmSettings) {
+        context.udmDataStore.edit { prefs ->
+            val current = prefs[settingsJsonKey]?.let { decodeSettings(it) } ?: UdmSettings()
+            val next = transform(current)
+            prefs[settingsJsonKey] = encodeSettings(next)
+        }
+    }
+
+    suspend fun exportJson(downloadsJson: JSONArray? = null): String {
+        val current = getCurrent()
+        val root = JSONObject()
+        root.put("settings", JSONObject(encodeSettings(current)))
+        if (downloadsJson != null && current.backupIncludeDownloads) {
+            root.put("downloads", downloadsJson)
+        }
+        return root.toString(2)
+    }
+
+    suspend fun importJson(raw: String): Boolean {
+        return runCatching {
+            val root = JSONObject(raw)
+            val settingsObj = if (root.has("settings")) root.getJSONObject("settings") else root
+            val parsed = decodeSettings(settingsObj.toString())
+            context.udmDataStore.edit { prefs ->
+                prefs[settingsJsonKey] = encodeSettings(parsed)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    companion object {
+        fun parseSizeBytes(label: String): Long {
+            val clean = label.trim().uppercase()
+            val num = clean.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: return 1024L * 1024L
+            return when {
+                clean.contains("GB") -> (num * 1024L * 1024L * 1024L).toLong()
+                clean.contains("MB") -> (num * 1024L * 1024L).toLong()
+                clean.contains("KB") -> (num * 1024L).toLong()
+                else -> num.toLong()
+            }
+        }
+
+        fun parseSpeedLimitBytes(label: String): Long {
+            return when {
+                label.equals("Unlimited", ignoreCase = true) -> 0L
+                label.contains("MB/s", ignoreCase = true) -> {
+                    val v = label.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+                    (v * 1024L * 1024L).toLong()
+                }
+                label.contains("KB/s", ignoreCase = true) -> {
+                    val v = label.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+                    (v * 1024L).toLong()
+                }
+                else -> 0L
+            }
+        }
+    }
+
+    private fun encodeSettings(s: UdmSettings): String {
+        val obj = JSONObject()
+        obj.put("updateFrequency", s.updateFrequency)
+        obj.put("lastCheckedUpdates", s.lastCheckedUpdates)
+        obj.put("totalDownloadedBytes", s.totalDownloadedBytes)
+        obj.put("completedCount", s.completedCount)
+        obj.put("showOnboardingTips", s.showOnboardingTips)
+        obj.put("themeMode", s.themeMode.name)
+        obj.put("accentPreset", s.accentPreset.name)
+        obj.put("downloadPageStyle", s.downloadPageStyle.name)
+        obj.put("nameLines", s.nameLines.name)
+        obj.put("speedTotals", s.speedTotals)
+        obj.put("showFileIcons", s.showFileIcons)
+        obj.put("assistantEnabled", s.assistantEnabled)
+        obj.put("assistantMode", s.assistantMode)
+        obj.put("searchEngine", s.searchEngine)
+        obj.put("customSearchEngines", JSONArray().apply {
+            s.customSearchEngines.forEach {
+                put(JSONObject().put("name", it.name).put("url", it.urlTemplate))
+            }
+        })
+        obj.put("textSizePct", s.textSizePct)
+        obj.put("darkPages", s.darkPages)
+        obj.put("desktopSiteByDefault", s.desktopSiteByDefault)
+        obj.put("startPageMode", s.startPageMode)
+        obj.put("privateBrowsingDefault", s.privateBrowsingDefault)
+        obj.put("saveHistory", s.saveHistory)
+        obj.put("adBlocking", s.adBlocking)
+        obj.put("filterListsCount", s.filterListsCount)
+        obj.put("allowedSites", JSONArray(s.allowedSites))
+        obj.put("popupPolicy", s.popupPolicy.name)
+        obj.put("blockPopups", s.blockPopups)
+        obj.put("hideSmallFilesInFindVideos", s.hideSmallFilesInFindVideos)
+        obj.put("minVideoFileSizeLabel", s.minVideoFileSizeLabel)
+        obj.put("minVideoFileSizeBytes", s.minVideoFileSizeBytes)
+        obj.put("defaultFilesCategory", s.defaultFilesCategory)
+        obj.put("cloudflareDns", s.cloudflareDns)
+        obj.put("tryHttpsFirst", s.tryHttpsFirst)
+        obj.put("pullToRefresh", s.pullToRefresh)
+        obj.put("autoRotateFullscreen", s.autoRotateFullscreen)
+        obj.put("smartVideoOrientation", s.smartVideoOrientation)
+        obj.put("notificationsEnabled", s.notificationsEnabled)
+        obj.put("notifyOnComplete", s.notifyOnComplete)
+        obj.put("notifyOnError", s.notifyOnError)
+        obj.put("backupIncludeDownloads", s.backupIncludeDownloads)
+        obj.put("lastBackupLabel", s.lastBackupLabel)
+        obj.put("searchSources", JSONArray().apply {
+            s.searchSources.forEach {
+                put(JSONObject().put("name", it.name).put("enabled", it.enabled))
+            }
+        })
+        obj.put("autoDownloadEnabled", s.autoDownloadEnabled)
+        obj.put("autoDownloadWifiOnly", s.autoDownloadWifiOnly)
+        obj.put("subtitlesEnabled", s.subtitlesEnabled)
+        obj.put("subtitlesLanguage", s.subtitlesLanguage)
+        obj.put("partsCount", s.partsCount)
+        obj.put("chunksPerPart", s.chunksPerPart)
+        obj.put("autoRetry", s.autoRetry)
+        obj.put("videoSiteMode", s.videoSiteMode)
+        obj.put("videoSiteQuality", s.videoSiteQuality)
+        obj.put("speedLimitLabel", s.speedLimitLabel)
+        obj.put("speedLimitBytesPerSec", s.speedLimitBytesPerSec)
+        obj.put("maxConcurrentDownloads", s.maxConcurrentDownloads)
+        obj.put("storagePath", s.storagePath)
+        obj.put("askBeforeSave", s.askBeforeSave)
+        obj.put("schedulingEnabled", s.schedulingEnabled)
+        obj.put("scheduleStartTime", s.scheduleStartTime)
+        obj.put("scheduleEndTime", s.scheduleEndTime)
+        obj.put("watchedUrls", JSONArray(s.watchedUrls))
+        obj.put("clipboardWatch", s.clipboardWatch)
+        obj.put("networkMode", s.networkMode)
+        obj.put("meteredWarning", s.meteredWarning)
+        obj.put("pauseBelowBatteryPct", s.pauseBelowBatteryPct)
+        obj.put("onlyWhenCharging", s.onlyWhenCharging)
+        obj.put("vaultPin", s.vaultPin)
+        return obj.toString()
+    }
+
+    private fun decodeSettings(raw: String): UdmSettings {
+        val d = UdmSettings()
+        return runCatching {
+            val o = JSONObject(raw)
+            val customEngines = buildList {
+                val arr = o.optJSONArray("customSearchEngines")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        add(CustomSearchEngine(item.optString("name"), item.optString("url")))
+                    }
+                }
+            }
+            val allowed = buildList {
+                val arr = o.optJSONArray("allowedSites")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) add(arr.optString(i))
+                }
+            }
+            val sources = if (o.has("searchSources")) {
+                buildList {
+                    val arr = o.optJSONArray("searchSources")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            add(SearchSourceItem(item.optString("name"), item.optBoolean("enabled", true)))
+                        }
+                    }
+                }.ifEmpty { d.searchSources }
+            } else d.searchSources
+
+            val watches = buildList {
+                val arr = o.optJSONArray("watchedUrls")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) add(arr.optString(i))
+                }
+            }
+
+            d.copy(
+                updateFrequency = o.optString("updateFrequency", d.updateFrequency),
+                lastCheckedUpdates = o.optString("lastCheckedUpdates", d.lastCheckedUpdates),
+                totalDownloadedBytes = o.optLong("totalDownloadedBytes", d.totalDownloadedBytes),
+                completedCount = o.optInt("completedCount", d.completedCount),
+                showOnboardingTips = o.optBoolean("showOnboardingTips", d.showOnboardingTips),
+                themeMode = runCatching { ThemeMode.valueOf(o.optString("themeMode")) }.getOrDefault(d.themeMode),
+                accentPreset = runCatching { AccentPreset.valueOf(o.optString("accentPreset")) }.getOrDefault(d.accentPreset),
+                downloadPageStyle = runCatching { DownloadPageStyle.valueOf(o.optString("downloadPageStyle")) }.getOrDefault(d.downloadPageStyle),
+                nameLines = runCatching { NameLinesOption.valueOf(o.optString("nameLines")) }.getOrDefault(d.nameLines),
+                speedTotals = o.optBoolean("speedTotals", d.speedTotals),
+                showFileIcons = o.optBoolean("showFileIcons", d.showFileIcons),
+                assistantEnabled = o.optBoolean("assistantEnabled", d.assistantEnabled),
+                assistantMode = o.optString("assistantMode", d.assistantMode),
+                searchEngine = o.optString("searchEngine", d.searchEngine),
+                customSearchEngines = customEngines,
+                textSizePct = o.optInt("textSizePct", d.textSizePct).coerceIn(80, 200),
+                darkPages = o.optBoolean("darkPages", d.darkPages),
+                desktopSiteByDefault = o.optBoolean("desktopSiteByDefault", d.desktopSiteByDefault),
+                startPageMode = o.optString("startPageMode", d.startPageMode),
+                privateBrowsingDefault = o.optBoolean("privateBrowsingDefault", d.privateBrowsingDefault),
+                saveHistory = o.optBoolean("saveHistory", d.saveHistory),
+                adBlocking = o.optBoolean("adBlocking", d.adBlocking),
+                filterListsCount = o.optInt("filterListsCount", d.filterListsCount),
+                allowedSites = allowed,
+                popupPolicy = runCatching { PopupPolicy.valueOf(o.optString("popupPolicy")) }.getOrDefault(d.popupPolicy),
+                blockPopups = o.optBoolean("blockPopups", d.blockPopups),
+                hideSmallFilesInFindVideos = o.optBoolean("hideSmallFilesInFindVideos", d.hideSmallFilesInFindVideos),
+                minVideoFileSizeLabel = o.optString("minVideoFileSizeLabel", d.minVideoFileSizeLabel),
+                minVideoFileSizeBytes = o.optLong("minVideoFileSizeBytes", d.minVideoFileSizeBytes),
+                defaultFilesCategory = o.optString("defaultFilesCategory", d.defaultFilesCategory),
+                cloudflareDns = o.optBoolean("cloudflareDns", d.cloudflareDns),
+                tryHttpsFirst = o.optBoolean("tryHttpsFirst", d.tryHttpsFirst),
+                pullToRefresh = o.optBoolean("pullToRefresh", d.pullToRefresh),
+                autoRotateFullscreen = o.optBoolean("autoRotateFullscreen", d.autoRotateFullscreen),
+                smartVideoOrientation = o.optBoolean("smartVideoOrientation", d.smartVideoOrientation),
+                notificationsEnabled = o.optBoolean("notificationsEnabled", d.notificationsEnabled),
+                notifyOnComplete = o.optBoolean("notifyOnComplete", d.notifyOnComplete),
+                notifyOnError = o.optBoolean("notifyOnError", d.notifyOnError),
+                backupIncludeDownloads = o.optBoolean("backupIncludeDownloads", d.backupIncludeDownloads),
+                lastBackupLabel = o.optString("lastBackupLabel", d.lastBackupLabel),
+                searchSources = sources,
+                autoDownloadEnabled = o.optBoolean("autoDownloadEnabled", d.autoDownloadEnabled),
+                autoDownloadWifiOnly = o.optBoolean("autoDownloadWifiOnly", d.autoDownloadWifiOnly),
+                subtitlesEnabled = o.optBoolean("subtitlesEnabled", d.subtitlesEnabled),
+                subtitlesLanguage = o.optString("subtitlesLanguage", d.subtitlesLanguage),
+                partsCount = o.optInt("partsCount", d.partsCount).coerceIn(1, 32),
+                chunksPerPart = o.optInt("chunksPerPart", d.chunksPerPart).coerceIn(1, 16),
+                autoRetry = o.optBoolean("autoRetry", d.autoRetry),
+                videoSiteMode = o.optString("videoSiteMode", d.videoSiteMode),
+                videoSiteQuality = o.optString("videoSiteQuality", d.videoSiteQuality),
+                speedLimitLabel = o.optString("speedLimitLabel", d.speedLimitLabel),
+                speedLimitBytesPerSec = o.optLong("speedLimitBytesPerSec", d.speedLimitBytesPerSec),
+                maxConcurrentDownloads = o.optInt("maxConcurrentDownloads", d.maxConcurrentDownloads).coerceIn(1, 8),
+                storagePath = o.optString("storagePath", d.storagePath),
+                askBeforeSave = o.optBoolean("askBeforeSave", d.askBeforeSave),
+                schedulingEnabled = o.optBoolean("schedulingEnabled", d.schedulingEnabled),
+                scheduleStartTime = o.optString("scheduleStartTime", d.scheduleStartTime),
+                scheduleEndTime = o.optString("scheduleEndTime", d.scheduleEndTime),
+                watchedUrls = watches,
+                clipboardWatch = o.optBoolean("clipboardWatch", d.clipboardWatch),
+                networkMode = o.optString("networkMode", d.networkMode),
+                meteredWarning = o.optBoolean("meteredWarning", d.meteredWarning),
+                pauseBelowBatteryPct = o.optInt("pauseBelowBatteryPct", d.pauseBelowBatteryPct).coerceIn(5, 50),
+                onlyWhenCharging = o.optBoolean("onlyWhenCharging", d.onlyWhenCharging),
+                vaultPin = o.optString("vaultPin", d.vaultPin)
+            )
+        }.getOrDefault(d)
+    }
+}

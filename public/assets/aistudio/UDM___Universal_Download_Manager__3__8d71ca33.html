@@ -1,0 +1,3432 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>UDM — Universal Download Manager</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-outer: #050505;
+      --bg-canvas: #0a0a0a;
+      --bg-surface: #141414;
+      --bg-surface-2: #1c1c1c;
+      --bg-input: #0d0d0d;
+      --bg-footer: #0f0f0f;
+      --border-subtle: #242424;
+      --border-strong: #323232;
+      --divider-hairline: rgba(255, 255, 255, 0.045);
+      --accent: #ff451a;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(255, 69, 26, 0.14);
+      --text-primary: #f5f5f5;
+      --text-secondary: #8a8a8a;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--bg-outer);
+      color: var(--text-primary);
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: stretch;
+      overflow-x: hidden;
+    }
+
+    .font-mono-num {
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Solid App Shell */
+    .app-shell {
+      width: 100%;
+      max-width: 440px;
+      min-height: 100vh;
+      background-color: var(--bg-canvas);
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      border-left: 1px solid var(--border-subtle);
+      border-right: 1px solid var(--border-subtle);
+    }
+
+    @media (max-width: 480px) {
+      .app-shell {
+        border-left: none;
+        border-right: none;
+      }
+    }
+
+    /* Diagonal Hatched Track */
+    .track-hatched {
+      background-color: var(--bg-surface-2);
+      background-image: repeating-linear-gradient(
+        -45deg,
+        transparent,
+        transparent 3px,
+        var(--border-subtle) 3px,
+        var(--border-subtle) 5px
+      );
+    }
+
+    /* Dotted Matrix Accent */
+    .dot-matrix-bg {
+      background-image: radial-gradient(var(--border-subtle) 1px, transparent 1px);
+      background-size: 8px 8px;
+    }
+
+    /* Solid Card Surface (No Glass) */
+    .bento-card {
+      background-color: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .bento-card-interactive {
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+    .bento-card-interactive:hover {
+      border-color: var(--accent);
+      background-color: var(--accent-soft);
+    }
+    .bento-card-interactive:active {
+      background-color: var(--accent-soft);
+      border-color: var(--accent);
+    }
+
+    /* Theme-accent tap/hover highlight for buttons & rows */
+    .tap-accent {
+      transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .tap-accent:hover,
+    .tap-accent:active,
+    button:active:not(.udm-switch):not(.accent-solid):not(.nav-btn) {
+      background-color: var(--accent-soft) !important;
+    }
+    .nav-btn:active,
+    .nav-btn:focus {
+      background-color: transparent !important;
+    }
+    .hairline-divide > :not([hidden]) ~ :not([hidden]) {
+      border-top: 1px solid var(--divider-hairline) !important;
+    }
+
+    .accent-solid {
+      background-color: var(--accent);
+      color: var(--accent-fg);
+    }
+
+    .accent-text {
+      color: var(--accent);
+    }
+
+    .accent-soft-box {
+      background-color: var(--accent-soft);
+      border-color: var(--accent);
+    }
+
+    /* Fixed Solid Footer */
+    .fixed-footer {
+      background-color: var(--bg-footer);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* Toggle Switch */
+    .udm-switch {
+      width: 42px;
+      height: 24px;
+      border-radius: 999px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-strong);
+      position: relative;
+      transition: background 0.18s ease, border-color 0.18s ease;
+      flex-shrink: 0;
+    }
+    .udm-switch.on {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .udm-switch-thumb {
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: #f5f5f5;
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .udm-switch.on .udm-switch-thumb {
+      transform: translateX(18px);
+      background: var(--accent-fg);
+    }
+
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+    .line-clamp-1 { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+    .line-clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .line-clamp-3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+
+    @keyframes sheetUp {
+      from { opacity: 0; transform: translateY(14px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .sheet-animate {
+      animation: sheetUp 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    @keyframes slideInLeft {
+      from { transform: translateX(-100%); }
+      to { transform: translateX(0); }
+    }
+    .drawer-left-animate {
+      animation: slideInLeft 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    @keyframes slideInRight {
+      from { transform: translateX(100%); }
+      to { transform: translateX(0); }
+    }
+    .drawer-right-animate {
+      animation: slideInRight 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+  </style>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Main View Container -->
+    <main id="main-content" class="flex-1 pb-24 overflow-y-auto"></main>
+
+    <!-- Floating Action Button (Transfers only) -->
+    <button
+      id="fab-add"
+      type="button"
+      aria-label="Add download"
+      class="fixed bottom-20 right-5 sm:right-[max(1.25rem,calc(50%-200px))] z-30 w-12 h-12 rounded-2xl accent-solid flex items-center justify-center shadow-lg transition-transform active:scale-95 hover:scale-105"
+    >
+      <i data-lucide="plus" class="w-5 h-5 stroke-[2.6]"></i>
+    </button>
+
+    <!-- Fixed Solid Bottom Footer (3 Tabs: Transfers, Browser, Settings) -->
+    <nav
+      aria-label="Primary Navigation"
+      class="fixed bottom-0 left-1/2 -translate-x-1/2 z-40 w-full max-w-[440px] fixed-footer px-3 py-2"
+    >
+      <div class="grid grid-cols-3 gap-1">
+        <button
+          type="button"
+          data-tab="transfers"
+          class="nav-btn flex flex-col items-center justify-center gap-1 py-1 px-2 rounded-xl text-[11px] font-semibold transition-all"
+        >
+          <span class="nav-pill px-4 py-1 rounded-full flex items-center justify-center">
+            <i data-lucide="arrow-up-down" class="w-4 h-4"></i>
+          </span>
+          <span>Transfers</span>
+        </button>
+        <button
+          type="button"
+          data-tab="browser"
+          class="nav-btn flex flex-col items-center justify-center gap-1 py-1 px-2 rounded-xl text-[11px] font-semibold transition-all"
+        >
+          <span class="nav-pill px-4 py-1 rounded-full flex items-center justify-center">
+            <i data-lucide="globe" class="w-4 h-4"></i>
+          </span>
+          <span>Browser</span>
+        </button>
+        <button
+          type="button"
+          data-tab="settings"
+          class="nav-btn flex flex-col items-center justify-center gap-1 py-1 px-2 rounded-xl text-[11px] font-semibold transition-all"
+        >
+          <span class="nav-pill px-4 py-1 rounded-full flex items-center justify-center">
+            <i data-lucide="settings" class="w-4 h-4"></i>
+          </span>
+          <span>Settings</span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Center Solid Modal -->
+    <div id="modal-backdrop" class="fixed inset-0 z-50 hidden bg-black/80 flex items-center justify-center p-4">
+      <div id="modal-panel" class="w-full max-w-[404px] bento-card rounded-3xl p-5 sheet-animate max-h-[84vh] overflow-y-auto">
+        <div class="flex items-center justify-between gap-3 mb-4">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div id="modal-icon-wrap" class="w-9 h-9 rounded-xl accent-soft-box border accent-text flex items-center justify-center shrink-0"></div>
+            <div class="min-w-0">
+              <h2 id="modal-title" class="text-base font-bold truncate" style="color: var(--text-primary)"></h2>
+              <p id="modal-subtitle" class="text-xs truncate" style="color: var(--text-secondary)"></p>
+            </div>
+          </div>
+          <button id="modal-close" type="button" aria-label="Close" class="w-8 h-8 rounded-full flex items-center justify-center transition" style="background: var(--bg-surface-2); color: var(--text-secondary)">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+        <div id="modal-body" class="space-y-3"></div>
+      </div>
+    </div>
+
+    <!-- Side Drawer Overlay (Left = Tabs, Right = Browser Menu) -->
+    <div id="drawer-backdrop" class="fixed top-0 left-0 right-0 bottom-[61px] z-50 hidden bg-black/75 flex justify-center">
+      <div class="w-full max-w-[440px] h-full relative overflow-hidden">
+        <div id="drawer-panel" class="h-full flex flex-col" style="background-color: var(--bg-surface); border-color: var(--border-subtle)"></div>
+      </div>
+    </div>
+
+    <!-- Solid Toast Notification -->
+    <div id="toast" class="fixed top-4 left-1/2 -translate-x-1/2 z-[60] pointer-events-none opacity-0 transition-all duration-200">
+      <div class="px-4 py-2 rounded-full text-xs font-medium shadow-xl flex items-center gap-2 border" style="background-color: var(--bg-surface-2); border-color: var(--accent); color: var(--text-primary)">
+        <span class="w-2 h-2 rounded-full" style="background-color: var(--accent)"></span>
+        <span id="toast-text"></span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const ACCENTS = {
+      Orange: { hex: '#ff451a', fg: '#ffffff', soft: 'rgba(255, 69, 26, 0.14)' },
+      Lime:   { hex: '#b8f53d', fg: '#080a08', soft: 'rgba(184, 245, 61, 0.14)' },
+      Cyan:   { hex: '#1ce8ff', fg: '#061214', soft: 'rgba(28, 232, 255, 0.14)' },
+      Pink:   { hex: '#ff4da6', fg: '#ffffff', soft: 'rgba(255, 77, 166, 0.14)' },
+      Violet: { hex: '#a78bfa', fg: '#0b0814', soft: 'rgba(167, 139, 250, 0.15)' },
+      Blue:   { hex: '#4f96ff', fg: '#ffffff', soft: 'rgba(79, 150, 255, 0.15)' },
+      Amber:  { hex: '#fbbf24', fg: '#141004', soft: 'rgba(251, 191, 36, 0.14)' },
+      Mint:   { hex: '#4ade80', fg: '#06140b', soft: 'rgba(74, 222, 128, 0.14)' }
+    };
+
+    const MODES = {
+      OLED:   { outer: '#030303', canvas: '#0a0a0a', surface: '#141414', surface2: '#1c1c1c', input: '#0d0d0d', footer: '#0f0f0f', border: '#242424', border2: '#323232', hairline: 'rgba(255,255,255,0.045)', text: '#f5f5f5', muted: '#8a8a8a' },
+      Dim:    { outer: '#0b0e12', canvas: '#12161c', surface: '#1a2029', surface2: '#232b36', input: '#151a22', footer: '#161b22', border: '#2a3340', border2: '#394557', hairline: 'rgba(255,255,255,0.055)', text: '#f1f5f9', muted: '#94a3b8' },
+      Light:  { outer: '#e5e7eb', canvas: '#f4f4f5', surface: '#ffffff', surface2: '#f0f0f2', input: '#f8f8fa', footer: '#ffffff', border: '#e2e2e6', border2: '#cfcfd6', hairline: 'rgba(0,0,0,0.06)', text: '#111111', muted: '#66666e' },
+      System: { outer: '#050505', canvas: '#0a0a0a', surface: '#141414', surface2: '#1c1c1c', input: '#0d0d0d', footer: '#0f0f0f', border: '#242424', border2: '#323232', hairline: 'rgba(255,255,255,0.045)', text: '#f5f5f5', muted: '#8a8a8a' }
+    };
+
+    const state = {
+      activeTab: 'transfers',
+      settingsPage: 'main', // 'main' | 'appearance' | 'browser' | 'browser_general' | 'browser_popups' | 'browser_more'
+      transferFilter: 'All',
+      transferSearchOpen: false,
+      transferSearchQuery: '',
+      transferSortNewest: true,
+      settingsSearchQuery: '',
+
+      transfers: [
+        {
+          id: 't1',
+          name: 'Ubuntu-24.04.1-Desktop-amd64.iso',
+          downloadedMB: 113.1,
+          totalMB: 443.2,
+          speedMBps: 2.4,
+          status: 'Downloading',
+          url: 'https://releases.ubuntu.com/24.04/ubuntu-24.04.1-desktop-amd64.iso'
+        },
+        {
+          id: 't2',
+          name: 'Design-System-UI-Kit-v4.zip',
+          downloadedMB: 269.9,
+          totalMB: 555.0,
+          speedMBps: 1.2,
+          status: 'Downloading',
+          url: 'https://cdn.example.com/assets/design-system-v4.zip'
+        },
+        {
+          id: 't3',
+          name: 'Alpine-Expedition-4K-HDR.mp4',
+          downloadedMB: 175.5,
+          totalMB: 175.5,
+          speedMBps: 0,
+          status: 'Finished',
+          url: 'https://media.example.com/alpine-4k.mp4'
+        },
+        {
+          id: 't4',
+          name: 'Studio-Audio-Mastering-Pack.mp4',
+          downloadedMB: 268.5,
+          totalMB: 268.5,
+          speedMBps: 0,
+          status: 'Finished',
+          url: 'https://media.example.com/mastering-pack.mp4'
+        },
+        {
+          id: 't5',
+          name: 'Archive-Workspace-Snapshot.tar.gz',
+          downloadedMB: 84.0,
+          totalMB: 320.0,
+          speedMBps: 0,
+          status: 'Paused',
+          url: 'https://files.example.com/snapshot.tar.gz'
+        }
+      ],
+
+      browser: {
+        tabs: [
+          { id: 'tab1', title: 'New Tab', subtitle: 'Start Page', url: '', incognito: false }
+        ],
+        activeTabId: 'tab1',
+        incognitoMode: false,
+        addressInput: '',
+        bookmarks: [],
+        history: [],
+        shields: { blocked: 227, popups: 1, trackers: 31 },
+        cloudflareDns: true,
+        disableAdblockOnSite: false,
+        filesFilter: 'All',
+        hideSmallFiles: true
+      },
+
+      settings: {
+        about: { version: '1.5', build: '15042' },
+        updates: { frequency: 'Checks daily', autoCheck: true, lastChecked: 'Today, 12:38 AM' },
+        stats: { totalDownloadedGB: 14.8, completedCount: 28, avgSpeedMBps: 3.1 },
+        tips: { showOnboardingTips: true },
+
+        // Appearance (Mode, Accent, Transfers layout — NO Font)
+        appearance: {
+          mode: 'OLED',
+          accent: 'Orange',
+          downloadPage: 'Compact', // 'Compact' | 'Detailed'
+          nameLines: '2', // '1' | '2' | '3' | 'Full'
+          speedTotals: false,
+          showFileIcons: true
+        },
+
+        assistant: { enabled: false, mode: 'Experimental' },
+
+        // Browser Settings (General, Start page, Privacy, Pop-ups & Ads, More)
+        browser: {
+          searchEngine: 'Google',
+          customSearchEngines: [],
+          textSizePct: 100,
+          darkPages: true,
+          desktopSiteByDefault: false,
+          startPage: 'Often visited sites · Bookmarks',
+          privateBrowsingDefault: false,
+          saveHistory: true,
+          adBlocking: true,
+          filterListsCount: 17,
+          allowedSites: [],
+          popupPolicy: 'Ask me', // 'Ask me' | 'Always block' | 'Always allow'
+          blockAds: true,
+          blockPopups: true,
+          httpsOnly: true,
+          // More
+          hideSmallFilesInFindVideos: true,
+          minVideoFileSize: '1 MB',
+          defaultFilesCategory: 'Video',
+          cloudflareDns: true,
+          tryHttpsFirst: true,
+          pullToRefresh: true,
+          autoRotateFullscreen: true,
+          smartVideoOrientation: false
+        },
+
+        notifications: { enabled: true, onComplete: true, onError: true },
+        backup: { includeDownloads: true, lastBackup: 'Never' },
+
+        searchSources: [
+          { name: 'Direct Media Index', enabled: true },
+          { name: 'Open Archive Hub', enabled: true },
+          { name: 'Mirror Sync Directory', enabled: true },
+          { name: 'Podcast & Audio Feeds', enabled: true },
+          { name: 'Document Repository', enabled: true },
+          { name: 'Public Software Mirrors', enabled: true }
+        ],
+        autoDownload: { enabled: false, wifiOnly: true },
+        subtitles: { enabled: true, language: 'English (EN)' },
+
+        addingAndFinishing: { parts: 8, chunks: 6, autoRetry: true },
+        videoSites: { mode: 'Video', quality: '1080p' },
+        speedAndSlots: { speedLimit: 'Unlimited', maxConcurrent: 3 },
+        storage: { path: 'Download/UDM', askBeforeSave: false },
+        scheduling: { enabled: false, startTime: '01:00', endTime: '06:00' },
+        watches: { items: [], clipboardWatch: false },
+
+        network: { mode: 'Any network', meteredWarning: true },
+        power: { pauseBelowPct: 20, onlyWhenCharging: false }
+      }
+    };
+
+    function applyThemeVariables() {
+      const m = MODES[state.settings.appearance.mode] || MODES.OLED;
+      const a = ACCENTS[state.settings.appearance.accent] || ACCENTS.Orange;
+      const r = document.documentElement.style;
+      r.setProperty('--bg-outer', m.outer);
+      r.setProperty('--bg-canvas', m.canvas);
+      r.setProperty('--bg-surface', m.surface);
+      r.setProperty('--bg-surface-2', m.surface2);
+      r.setProperty('--bg-input', m.input);
+      r.setProperty('--bg-footer', m.footer);
+      r.setProperty('--border-subtle', m.border);
+      r.setProperty('--border-strong', m.border2);
+      r.setProperty('--divider-hairline', m.hairline);
+      r.setProperty('--text-primary', m.text);
+      r.setProperty('--text-secondary', m.muted);
+      r.setProperty('--accent', a.hex);
+      r.setProperty('--accent-fg', a.fg);
+      r.setProperty('--accent-soft', a.soft);
+    }
+
+    function showToast(msg) {
+      const toast = document.getElementById('toast');
+      const txt = document.getElementById('toast-text');
+      txt.textContent = msg;
+      toast.classList.remove('opacity-0');
+      toast.classList.add('opacity-100');
+      clearTimeout(window._toastTimer);
+      window._toastTimer = setTimeout(() => {
+        toast.classList.remove('opacity-100');
+        toast.classList.add('opacity-0');
+      }, 2200);
+    }
+
+    function formatEta(t) {
+      if (t.status !== 'Downloading' || t.speedMBps <= 0) return '';
+      const remMB = Math.max(0, t.totalMB - t.downloadedMB);
+      const sec = Math.ceil(remMB / t.speedMBps);
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return m > 0 ? `${m}m ${s}s` : `${s}s`;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    setInterval(() => {
+      let changed = false;
+      state.transfers.forEach((t) => {
+        if (t.status === 'Downloading') {
+          changed = true;
+          const delta = t.speedMBps * 0.6;
+          t.downloadedMB = Math.min(t.totalMB, +(t.downloadedMB + delta).toFixed(1));
+          if (t.downloadedMB >= t.totalMB) {
+            t.status = 'Finished';
+            t.speedMBps = 0;
+            showToast(`Finished: ${t.name}`);
+          }
+        }
+      });
+      if (changed && state.activeTab === 'transfers') {
+        renderTransfersListOnly();
+      }
+    }, 1000);
+
+    function updateNavUI() {
+      document.querySelectorAll('.nav-btn').forEach((btn) => {
+        const isActive = btn.dataset.tab === state.activeTab;
+        const pill = btn.querySelector('.nav-pill');
+        pill.style.background = '';
+        pill.style.color = '';
+        if (isActive) {
+          btn.className = 'nav-btn flex flex-col items-center justify-center gap-1 py-1 px-2 rounded-xl text-[11px] font-bold transition-all';
+          btn.style.color = 'var(--accent)';
+          pill.className = 'nav-pill px-4 py-1 rounded-full flex items-center justify-center accent-solid';
+        } else {
+          btn.className = 'nav-btn flex flex-col items-center justify-center gap-1 py-1 px-2 rounded-xl text-[11px] font-medium transition-all';
+          btn.style.color = 'var(--text-secondary)';
+          pill.className = 'nav-pill px-4 py-1 rounded-full flex items-center justify-center';
+          pill.style.background = 'transparent';
+          pill.style.color = 'var(--text-secondary)';
+        }
+      });
+
+      const fab = document.getElementById('fab-add');
+      if (state.activeTab === 'transfers') {
+        fab.classList.remove('hidden');
+      } else {
+        fab.classList.add('hidden');
+      }
+    }
+
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.tab === 'settings' && state.activeTab === 'settings') {
+          state.settingsPage = 'main';
+        }
+        state.activeTab = btn.dataset.tab;
+        render();
+      });
+    });
+
+    // --- Center Modal System ---
+    const modalBackdrop = document.getElementById('modal-backdrop');
+    const modalTitle = document.getElementById('modal-title');
+    const modalSubtitle = document.getElementById('modal-subtitle');
+    const modalIconWrap = document.getElementById('modal-icon-wrap');
+    const modalBody = document.getElementById('modal-body');
+
+    function openModal({ title, subtitle, icon, bodyHtml, onMount }) {
+      modalTitle.textContent = title;
+      modalSubtitle.textContent = subtitle || '';
+      modalIconWrap.innerHTML = `<i data-lucide="${icon}" class="w-4 h-4"></i>`;
+      modalBody.innerHTML = bodyHtml;
+      modalBackdrop.classList.remove('hidden');
+      lucide.createIcons();
+      if (onMount) onMount();
+    }
+
+    function closeModal() {
+      modalBackdrop.classList.add('hidden');
+    }
+
+    document.getElementById('modal-close').addEventListener('click', closeModal);
+    modalBackdrop.addEventListener('click', (e) => {
+      if (e.target === modalBackdrop) closeModal();
+    });
+
+    // --- Side Drawer System ---
+    const drawerBackdrop = document.getElementById('drawer-backdrop');
+    const drawerPanel = document.getElementById('drawer-panel');
+    let currentDrawerSide = 'left';
+
+    function openDrawer({ side, widthClass, html, onMount }) {
+      currentDrawerSide = side;
+      drawerPanel.style.transform = '';
+      drawerPanel.style.transition = '';
+      drawerPanel.className = `h-full flex flex-col absolute top-0 bottom-0 ${widthClass || 'w-1/2'} ${
+        side === 'left'
+          ? 'left-0 border-r drawer-left-animate'
+          : 'right-0 border-l drawer-right-animate'
+      }`;
+      drawerPanel.style.backgroundColor = 'var(--bg-surface)';
+      drawerPanel.style.borderColor = 'var(--border-subtle)';
+      drawerPanel.innerHTML = html;
+      drawerBackdrop.classList.remove('hidden');
+      lucide.createIcons();
+      if (onMount) onMount();
+    }
+
+    function closeDrawer() {
+      drawerPanel.style.transform = '';
+      drawerPanel.style.transition = '';
+      drawerBackdrop.classList.add('hidden');
+    }
+
+    drawerBackdrop.addEventListener('click', (e) => {
+      if (e.target === drawerBackdrop || e.target.parentElement === drawerBackdrop) {
+        closeDrawer();
+      }
+    });
+
+    // Swipe / drag drawer back to close
+    (function setupDrawerSwipeClose() {
+      let startX = 0, startY = 0, dragging = false, currentDx = 0;
+      const onStart = (x, y) => {
+        if (drawerBackdrop.classList.contains('hidden')) return;
+        startX = x; startY = y; dragging = true; currentDx = 0;
+        drawerPanel.style.transition = 'none';
+      };
+      const onMove = (x, y) => {
+        if (!dragging) return;
+        const dx = x - startX;
+        const dy = y - startY;
+        if (Math.abs(dy) > Math.abs(dx) && Math.abs(dx) < 12) return;
+        if (currentDrawerSide === 'left' && dx < 0) {
+          currentDx = dx;
+          drawerPanel.style.transform = `translateX(${dx}px)`;
+        } else if (currentDrawerSide === 'right' && dx > 0) {
+          currentDx = dx;
+          drawerPanel.style.transform = `translateX(${dx}px)`;
+        }
+      };
+      const onEnd = () => {
+        if (!dragging) return;
+        dragging = false;
+        drawerPanel.style.transition = 'transform 0.18s ease';
+        if ((currentDrawerSide === 'left' && currentDx < -42) || (currentDrawerSide === 'right' && currentDx > 42)) {
+          closeDrawer();
+        } else {
+          drawerPanel.style.transform = '';
+        }
+        currentDx = 0;
+      };
+      drawerBackdrop.addEventListener('touchstart', (e) => onStart(e.touches[0].clientX, e.touches[0].clientY), { passive: true });
+      drawerBackdrop.addEventListener('touchmove', (e) => onMove(e.touches[0].clientX, e.touches[0].clientY), { passive: true });
+      drawerBackdrop.addEventListener('touchend', onEnd);
+      drawerBackdrop.addEventListener('pointerdown', (e) => { if (e.pointerType === 'mouse') onStart(e.clientX, e.clientY); });
+      drawerBackdrop.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') onMove(e.clientX, e.clientY); });
+      drawerBackdrop.addEventListener('pointerup', (e) => { if (e.pointerType === 'mouse') onEnd(); });
+    })();
+
+    // Swipe right on Browser main area to pull out Tabs drawer
+    (function setupBrowserSwipeOpen() {
+      const mainEl = document.getElementById('main-content');
+      let sx = 0, sy = 0, tracking = false;
+      const start = (x, y) => {
+        if (state.activeTab !== 'browser' || !drawerBackdrop.classList.contains('hidden')) return;
+        sx = x; sy = y; tracking = true;
+      };
+      const end = (x, y) => {
+        if (!tracking) return;
+        tracking = false;
+        const dx = x - sx;
+        const dy = y - sy;
+        if (dx > 50 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+          openBrowserTabsDrawer();
+        }
+      };
+      mainEl.addEventListener('touchstart', (e) => start(e.touches[0].clientX, e.touches[0].clientY), { passive: true });
+      mainEl.addEventListener('touchend', (e) => end(e.changedTouches[0].clientX, e.changedTouches[0].clientY), { passive: true });
+      mainEl.addEventListener('pointerdown', (e) => { if (e.pointerType === 'mouse') start(e.clientX, e.clientY); });
+      mainEl.addEventListener('pointerup', (e) => { if (e.pointerType === 'mouse') end(e.clientX, e.clientY); });
+    })();
+
+    // --- TRANSFERS VIEW ---
+    function getFilteredTransfers() {
+      let list = [...state.transfers];
+      if (state.transferFilter !== 'All') {
+        list = list.filter((t) => t.status === state.transferFilter);
+      }
+      if (state.transferSearchQuery.trim()) {
+        const q = state.transferSearchQuery.toLowerCase();
+        list = list.filter((t) => t.name.toLowerCase().includes(q));
+      }
+      if (!state.transferSortNewest) {
+        list.reverse();
+      }
+      return list;
+    }
+
+    function renderTransfersCardsHtml() {
+      const list = getFilteredTransfers();
+      const appSet = state.settings.appearance;
+      const lineClass =
+        appSet.nameLines === '1'
+          ? 'line-clamp-1'
+          : appSet.nameLines === '2'
+          ? 'line-clamp-2'
+          : appSet.nameLines === '3'
+          ? 'line-clamp-3'
+          : 'break-words';
+
+      if (list.length === 0) {
+        return `
+          <div class="bento-card dot-matrix-bg rounded-2xl p-6 text-center">
+            <div class="w-10 h-10 rounded-xl flex items-center justify-center mx-auto mb-2.5" style="background: var(--bg-surface-2); color: var(--text-secondary)">
+              <i data-lucide="inbox" class="w-4 h-4"></i>
+            </div>
+            <p class="text-sm font-semibold">No transfers found</p>
+            <p class="text-xs mt-0.5" style="color: var(--text-secondary)">Tap + to add a new download link.</p>
+          </div>
+        `;
+      }
+
+      return list
+        .map((t) => {
+          const pct = t.totalMB > 0 ? Math.min(100, Math.round((t.downloadedMB / t.totalMB) * 100)) : 0;
+          const isDownloading = t.status === 'Downloading';
+          const isFinished = t.status === 'Finished';
+
+          const barBg = isFinished
+            ? 'var(--text-primary)'
+            : isDownloading
+            ? 'var(--accent)'
+            : 'var(--text-secondary)';
+
+          const leftMeta =
+            appSet.downloadPage === 'Compact'
+              ? isFinished
+                ? `${t.totalMB.toFixed(1)} MB &bull; Finished`
+                : isDownloading
+                ? `${t.speedMBps.toFixed(1)} MB/s &bull; ${formatEta(t)}`
+                : `Paused`
+              : isFinished
+              ? `${t.totalMB.toFixed(1)} MB &bull; Finished`
+              : isDownloading
+              ? `${t.downloadedMB.toFixed(1)} / ${t.totalMB.toFixed(1)} MB &bull; ${t.speedMBps.toFixed(1)} MB/s &bull; ${formatEta(t)}`
+              : `${t.downloadedMB.toFixed(1)} / ${t.totalMB.toFixed(1)} MB &bull; Paused`;
+
+          const actionIcon = isDownloading ? 'pause' : !isFinished ? 'play' : '';
+
+          return `
+            <div class="bento-card bento-card-interactive rounded-2xl px-3.5 py-2.5" data-transfer-id="${t.id}">
+              <div class="flex items-center gap-2.5">
+                ${
+                  appSet.showFileIcons
+                    ? `<div class="w-8 h-8 rounded-xl border flex items-center justify-center shrink-0" style="${
+                        isDownloading
+                          ? 'background: var(--accent-soft); border-color: var(--accent); color: var(--accent)'
+                          : 'background: var(--bg-surface-2); border-color: var(--border-subtle); color: var(--text-primary)'
+                      }">
+                        <i data-lucide="${isFinished ? 'check' : 'file-down'}" class="w-4 h-4"></i>
+                      </div>`
+                    : ''
+                }
+                <div class="flex-1 min-w-0">
+                  <p class="text-[13px] font-semibold leading-snug ${lineClass}">${escapeHtml(t.name)}</p>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  ${
+                    actionIcon
+                      ? `<button type="button" data-action="toggle-transfer" data-id="${t.id}" aria-label="${isDownloading ? 'Pause' : 'Resume'}" class="w-7 h-7 rounded-lg flex items-center justify-center transition" style="background: var(--bg-surface-2); color: ${isDownloading ? 'var(--accent)' : 'var(--text-primary)'}">
+                          <i data-lucide="${actionIcon}" class="w-3.5 h-3.5"></i>
+                        </button>`
+                      : ''
+                  }
+                  <button type="button" data-action="menu-transfer" data-id="${t.id}" aria-label="More options" class="w-7 h-7 rounded-lg flex items-center justify-center transition" style="color: var(--text-secondary)">
+                    <i data-lucide="more-vertical" class="w-3.5 h-3.5"></i>
+                  </button>
+                </div>
+              </div>
+
+              <div class="mt-2 h-1.5 w-full rounded-full track-hatched overflow-hidden">
+                <div class="h-full rounded-full transition-all duration-300" style="width: ${pct}%; background-color: ${barBg}"></div>
+              </div>
+
+              <div class="mt-1.5 flex items-center justify-between gap-2 text-[11px] font-mono-num">
+                <span class="truncate" style="color: var(--text-secondary)">${leftMeta}</span>
+                <span class="font-bold shrink-0" style="color: ${isDownloading ? 'var(--accent)' : isFinished ? 'var(--text-primary)' : 'var(--text-secondary)'}">${pct}%</span>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    function renderTransfersListOnly() {
+      const container = document.getElementById('transfers-list');
+      if (!container) return;
+      container.innerHTML = renderTransfersCardsHtml();
+      const speedBar = document.getElementById('speed-totals-bar');
+      if (speedBar) {
+        const totalSpeed = state.transfers
+          .filter((t) => t.status === 'Downloading')
+          .reduce((acc, t) => acc + t.speedMBps, 0);
+        const speedEl = document.getElementById('total-speed-val');
+        if (speedEl) speedEl.textContent = `${totalSpeed.toFixed(1)} MB/s`;
+      }
+      lucide.createIcons();
+      bindTransferCardEvents();
+    }
+
+    function bindTransferCardEvents() {
+      document.querySelectorAll('[data-action="toggle-transfer"]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const item = state.transfers.find((t) => t.id === btn.dataset.id);
+          if (!item || item.status === 'Finished') return;
+          if (item.status === 'Downloading') {
+            item.status = 'Paused';
+            item.speedMBps = 0;
+          } else {
+            item.status = 'Downloading';
+            item.speedMBps = +(1.5 + Math.random() * 2.2).toFixed(1);
+          }
+          renderTransfersListOnly();
+        });
+      });
+
+      document.querySelectorAll('[data-action="menu-transfer"]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const item = state.transfers.find((t) => t.id === btn.dataset.id);
+          if (!item) return;
+          openModal({
+            title: item.name,
+            subtitle: `${item.totalMB.toFixed(1)} MB • ${item.status}`,
+            icon: 'more-vertical',
+            bodyHtml: `
+              <div class="rounded-2xl overflow-hidden hairline-divide border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <button type="button" data-tm="open" class="w-full px-4 py-2.5 text-left text-sm font-medium tap-accent">Open</button>
+                <button type="button" data-tm="share" class="w-full px-4 py-2.5 text-left text-sm font-medium tap-accent">Share</button>
+                <button type="button" data-tm="folder" class="w-full px-4 py-2.5 text-left text-sm font-medium tap-accent">Open folder</button>
+                <button type="button" data-tm="redownload" class="w-full px-4 py-2.5 text-left text-sm font-medium tap-accent">Redownload</button>
+                <button type="button" data-tm="redownload_opts" class="w-full px-4 py-2.5 text-left text-sm font-medium tap-accent">Redownload with additional options</button>
+                <button type="button" data-tm="copy_link" class="w-full px-4 py-2.5 text-left text-sm font-medium tap-accent">Copy download link</button>
+                <button type="button" data-tm="rename" class="w-full px-4 py-2.5 text-left text-sm font-medium tap-accent">Copy/Move/Rename file(s)</button>
+                <button type="button" data-tm="properties" class="w-full px-4 py-2.5 text-left text-sm font-medium tap-accent">Properties</button>
+                <button type="button" data-tm="remove" class="w-full px-4 py-2.5 text-left text-sm font-medium text-red-400 tap-accent">Remove</button>
+                <button type="button" data-tm="delete_remove" class="w-full px-4 py-2.5 text-left text-sm font-medium text-red-400 tap-accent">Delete file &amp; remove</button>
+              </div>
+            `,
+            onMount: () => {
+              document.querySelectorAll('[data-tm]').forEach((actBtn) => {
+                actBtn.addEventListener('click', () => {
+                  const act = actBtn.dataset.tm;
+                  if (act === 'open') {
+                    closeModal();
+                    showToast(item.status === 'Finished' ? `Opening ${item.name}` : 'Download not finished yet');
+                  } else if (act === 'share') {
+                    navigator.clipboard?.writeText(item.url).catch(() => {});
+                    closeModal();
+                    showToast(`Ready to share: ${item.name}`);
+                  } else if (act === 'folder') {
+                    closeModal();
+                    showToast(`Folder: ${state.settings.storage.path}`);
+                  } else if (act === 'redownload') {
+                    item.downloadedMB = 0;
+                    item.status = 'Downloading';
+                    item.speedMBps = +(1.8 + Math.random() * 2.2).toFixed(1);
+                    closeModal();
+                    renderTransfersListOnly();
+                    showToast(`Redownloading ${item.name}`);
+                  } else if (act === 'redownload_opts') {
+                    openModal({
+                      title: 'Redownload options',
+                      subtitle: item.name,
+                      icon: 'sliders',
+                      bodyHtml: `
+                        <form id="rdl-opts-form" class="space-y-3">
+                          <div>
+                            <label class="block text-xs mb-1" style="color: var(--text-secondary)">File name</label>
+                            <input id="rdl-name" type="text" value="${escapeHtml(item.name)}" class="w-full px-3 py-2 rounded-xl border text-xs focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+                          </div>
+                          <div>
+                            <label class="block text-xs mb-1" style="color: var(--text-secondary)">Save folder</label>
+                            <input id="rdl-path" type="text" value="${escapeHtml(state.settings.storage.path)}" class="w-full px-3 py-2 rounded-xl border text-xs font-mono-num focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+                          </div>
+                          <button type="submit" class="w-full py-2.5 rounded-xl accent-solid text-xs font-bold">Start Redownload</button>
+                        </form>
+                      `,
+                      onMount: () => {
+                        document.getElementById('rdl-opts-form').addEventListener('submit', (e) => {
+                          e.preventDefault();
+                          item.name = document.getElementById('rdl-name').value.trim() || item.name;
+                          item.downloadedMB = 0;
+                          item.status = 'Downloading';
+                          item.speedMBps = 2.4;
+                          closeModal();
+                          renderTransfersListOnly();
+                          showToast('Redownload started');
+                        });
+                      }
+                    });
+                  } else if (act === 'copy_link') {
+                    navigator.clipboard?.writeText(item.url).catch(() => {});
+                    closeModal();
+                    showToast('Download link copied');
+                  } else if (act === 'rename') {
+                    openModal({
+                      title: 'Copy/Move/Rename',
+                      subtitle: item.name,
+                      icon: 'folder',
+                      bodyHtml: `
+                        <form id="rename-form" class="space-y-3">
+                          <input id="ren-name" type="text" value="${escapeHtml(item.name)}" class="w-full px-3 py-2 rounded-xl border text-xs focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+                          <button type="submit" class="w-full py-2.5 rounded-xl accent-solid text-xs font-bold">Save</button>
+                        </form>
+                      `,
+                      onMount: () => {
+                        document.getElementById('rename-form').addEventListener('submit', (e) => {
+                          e.preventDefault();
+                          const v = document.getElementById('ren-name').value.trim();
+                          if (v) item.name = v;
+                          closeModal();
+                          renderTransfersListOnly();
+                          showToast('File updated');
+                        });
+                      }
+                    });
+                  } else if (act === 'properties') {
+                    openModal({
+                      title: 'Properties',
+                      subtitle: item.name,
+                      icon: 'info',
+                      bodyHtml: `
+                        <div class="p-3.5 rounded-2xl border space-y-2 text-xs" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                          <div class="flex justify-between gap-2"><span style="color: var(--text-secondary)">Status</span><span class="font-semibold">${item.status}</span></div>
+                          <div class="flex justify-between gap-2"><span style="color: var(--text-secondary)">Size</span><span class="font-mono-num">${item.downloadedMB.toFixed(1)} / ${item.totalMB.toFixed(1)} MB</span></div>
+                          <div class="flex justify-between gap-2"><span style="color: var(--text-secondary)">Path</span><span class="font-mono-num">${escapeHtml(state.settings.storage.path)}</span></div>
+                          <div class="pt-1 border-t" style="border-color: var(--border-subtle)">
+                            <p class="mb-1" style="color: var(--text-secondary)">URL</p>
+                            <p class="font-mono-num break-all text-[11px]">${escapeHtml(item.url)}</p>
+                          </div>
+                        </div>
+                      `
+                    });
+                  } else if (act === 'remove') {
+                    state.transfers = state.transfers.filter((x) => x.id !== item.id);
+                    closeModal();
+                    renderTransfersListOnly();
+                    showToast('Removed from list');
+                  } else if (act === 'delete_remove') {
+                    state.transfers = state.transfers.filter((x) => x.id !== item.id);
+                    closeModal();
+                    renderTransfersListOnly();
+                    showToast('File deleted & removed');
+                  }
+                });
+              });
+            }
+          });
+        });
+      });
+    }
+
+    function renderTransfers() {
+      const filters = ['All', 'Downloading', 'Paused', 'Finished'];
+      const main = document.getElementById('main-content');
+      const totalSpeed = state.transfers
+        .filter((t) => t.status === 'Downloading')
+        .reduce((acc, t) => acc + t.speedMBps, 0);
+
+      main.innerHTML = `
+        <header class="px-5 pt-5 pb-3 flex items-center justify-between">
+          <div class="flex items-center gap-2.5">
+            <div class="w-9 h-9 rounded-xl accent-solid flex items-center justify-center">
+              <i data-lucide="zap" class="w-5 h-5 stroke-[2.5]"></i>
+            </div>
+            <div>
+              <h1 class="text-base font-extrabold tracking-[0.16em] leading-none">UDM<span class="accent-text">&deg;</span></h1>
+              <p class="text-[11px] mt-0.5" style="color: var(--text-secondary)">Download Manager</p>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <button id="btn-sort-transfers" type="button" aria-label="Sort transfers" class="w-9 h-9 rounded-xl bento-card flex items-center justify-center transition" style="color: var(--text-secondary)">
+              <i data-lucide="arrow-up-down" class="w-4 h-4"></i>
+            </button>
+            <button id="btn-search-transfers" type="button" aria-label="Search transfers" class="w-9 h-9 rounded-xl bento-card flex items-center justify-center transition" style="color: ${state.transferSearchOpen ? 'var(--accent)' : 'var(--text-secondary)'}; border-color: ${state.transferSearchOpen ? 'var(--accent)' : 'var(--border-subtle)'}">
+              <i data-lucide="search" class="w-4 h-4"></i>
+            </button>
+          </div>
+        </header>
+
+        ${
+          state.transferSearchOpen
+            ? `<div class="px-5 pb-3">
+                <div class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl bento-card">
+                  <i data-lucide="search" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                  <input id="transfer-search-input" type="text" value="${escapeHtml(state.transferSearchQuery)}" placeholder="Filter transfers..." class="w-full bg-transparent text-sm focus:outline-none" style="color: var(--text-primary)" />
+                  ${
+                    state.transferSearchQuery
+                      ? `<button id="clear-transfer-search" type="button" style="color: var(--text-secondary)"><i data-lucide="x" class="w-4 h-4"></i></button>`
+                      : ''
+                  }
+                </div>
+              </div>`
+            : ''
+        }
+
+        <div class="px-5 pb-3">
+          <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar p-1 rounded-full bento-card">
+            ${filters
+              .map((f) => {
+                const active = state.transferFilter === f;
+                return `<button type="button" data-filter="${f}" class="filter-pill flex-1 py-1.5 px-3 rounded-full text-xs font-semibold whitespace-nowrap transition-all ${
+                  active ? 'accent-solid' : ''
+                }" style="${active ? '' : 'color: var(--text-secondary)'}">${f}</button>`;
+              })
+              .join('')}
+          </div>
+        </div>
+
+        ${
+          state.settings.appearance.speedTotals
+            ? `<div id="speed-totals-bar" class="px-5 pb-3">
+                <div class="bento-card rounded-2xl px-3.5 py-2 flex items-center justify-between text-xs">
+                  <div class="flex items-center gap-2">
+                    <i data-lucide="arrow-down" class="w-3.5 h-3.5 accent-text"></i>
+                    <span id="total-speed-val" class="font-mono-num font-bold">${totalSpeed.toFixed(1)} MB/s</span>
+                  </div>
+                  <button id="btn-pause-all" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold" style="background: var(--bg-surface-2); color: var(--text-primary)">
+                    Pause all
+                  </button>
+                </div>
+              </div>`
+            : ''
+        }
+
+        <section id="transfers-list" class="px-5 space-y-2">
+          ${renderTransfersCardsHtml()}
+        </section>
+      `;
+
+      lucide.createIcons();
+      bindTransferCardEvents();
+
+      const pauseAllBtn = document.getElementById('btn-pause-all');
+      if (pauseAllBtn) {
+        pauseAllBtn.addEventListener('click', () => {
+          state.transfers.forEach((t) => {
+            if (t.status === 'Downloading') {
+              t.status = 'Paused';
+              t.speedMBps = 0;
+            }
+          });
+          renderTransfersListOnly();
+          showToast('All active downloads paused');
+        });
+      }
+
+      document.querySelectorAll('.filter-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.transferFilter = btn.dataset.filter;
+          renderTransfers();
+        });
+      });
+
+      document.getElementById('btn-sort-transfers').addEventListener('click', () => {
+        state.transferSortNewest = !state.transferSortNewest;
+        renderTransfersListOnly();
+        showToast(state.transferSortNewest ? 'Sorted: Newest first' : 'Sorted: Oldest first');
+      });
+
+      document.getElementById('btn-search-transfers').addEventListener('click', () => {
+        state.transferSearchOpen = !state.transferSearchOpen;
+        if (!state.transferSearchOpen) state.transferSearchQuery = '';
+        renderTransfers();
+      });
+
+      const searchInput = document.getElementById('transfer-search-input');
+      if (searchInput) {
+        searchInput.focus();
+        searchInput.addEventListener('input', (e) => {
+          state.transferSearchQuery = e.target.value;
+          renderTransfersListOnly();
+        });
+      }
+
+      const clearBtn = document.getElementById('clear-transfer-search');
+      if (clearBtn) {
+        clearBtn.addEventListener('click', () => {
+          state.transferSearchQuery = '';
+          renderTransfers();
+        });
+      }
+    }
+
+    document.getElementById('fab-add').addEventListener('click', () => {
+      openModal({
+        title: 'New Download',
+        subtitle: `Save to ${state.settings.storage.path}`,
+        icon: 'plus',
+        bodyHtml: `
+          <form id="add-download-form" class="space-y-3">
+            <div>
+              <label class="block text-xs font-medium mb-1.5" style="color: var(--text-secondary)">Download URL</label>
+              <input id="new-dl-url" type="url" required placeholder="https://example.com/file.zip" class="w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium mb-1.5" style="color: var(--text-secondary)">File name (optional)</label>
+              <input id="new-dl-name" type="text" placeholder="custom-archive.zip" class="w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+            </div>
+            <button type="submit" class="w-full py-3 rounded-2xl accent-solid text-sm font-bold transition active:scale-[0.99]">
+              Start Download
+            </button>
+          </form>
+        `,
+        onMount: () => {
+          document.getElementById('new-dl-url').focus();
+          document.getElementById('add-download-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const url = document.getElementById('new-dl-url').value.trim();
+            let name = document.getElementById('new-dl-name').value.trim();
+            if (!name) {
+              try {
+                const u = new URL(url);
+                name = u.pathname.split('/').filter(Boolean).pop() || 'download-file.bin';
+              } catch {
+                name = 'download-file.bin';
+              }
+            }
+            const totalMB = +(120 + Math.random() * 480).toFixed(1);
+            state.transfers.unshift({
+              id: 't' + Date.now(),
+              name,
+              downloadedMB: 0,
+              totalMB,
+              speedMBps: +(1.8 + Math.random() * 2.5).toFixed(1),
+              status: 'Downloading',
+              url
+            });
+            closeModal();
+            renderTransfers();
+            showToast(`Started: ${name}`);
+          });
+        }
+      });
+    });
+
+    // --- BROWSER VIEW + DRAWERS + FILES POPUP ---
+    function getActiveBrowserTab() {
+      return state.browser.tabs.find((t) => t.id === state.browser.activeTabId) || state.browser.tabs[0];
+    }
+
+    function openBrowserTabsDrawer() {
+      const b = state.browser;
+      openDrawer({
+        side: 'left',
+        widthClass: 'w-[72%]',
+        html: `
+          <div class="p-4 pt-5 flex items-center justify-between border-b" style="border-color: var(--border-subtle)">
+            <h2 class="text-base font-bold">Tabs <span class="font-normal" style="color: var(--text-secondary)">(${b.tabs.length})</span></h2>
+            <div class="flex items-center gap-2">
+              <button id="td-incognito" type="button" aria-label="Toggle incognito" class="w-8 h-8 rounded-xl flex items-center justify-center transition" style="${b.incognitoMode ? 'background: var(--accent-soft); color: var(--accent)' : 'color: var(--text-secondary)'}">
+                <i data-lucide="eye-off" class="w-4 h-4"></i>
+              </button>
+              <button id="td-add-tab" type="button" aria-label="New tab" class="w-8 h-8 rounded-xl flex items-center justify-center accent-text transition">
+                <i data-lucide="plus" class="w-5 h-5"></i>
+              </button>
+            </div>
+          </div>
+
+          <div class="px-4 py-2.5 text-[11px] leading-snug" style="color: var(--text-secondary)">
+            Tap to switch &bull; Long-press to reorder &bull; Swipe left to close
+          </div>
+
+          <div class="flex-1 overflow-y-auto px-3 space-y-2">
+            ${b.tabs
+              .map((tab) => {
+                const active = tab.id === b.activeTabId;
+                return `
+                  <div class="flex items-center justify-between gap-2.5 p-2.5 rounded-2xl border transition" style="background: ${active ? 'var(--bg-surface-2)' : 'var(--bg-surface)'}; border-color: ${active ? 'var(--accent)' : 'var(--border-subtle)'}">
+                    <button type="button" data-switch-tab="${tab.id}" class="flex items-center gap-3 flex-1 min-w-0 text-left">
+                      <div class="w-8 h-8 rounded-xl flex items-center justify-center shrink-0" style="${active ? 'background: var(--accent-soft); color: var(--accent)' : 'background: var(--bg-surface-2); color: var(--text-secondary)'}">
+                        <i data-lucide="${tab.incognito ? 'eye-off' : 'globe'}" class="w-4 h-4"></i>
+                      </div>
+                      <div class="min-w-0">
+                        <p class="text-sm font-semibold truncate">${escapeHtml(tab.title)}</p>
+                        <p class="text-xs truncate" style="color: var(--text-secondary)">${escapeHtml(tab.subtitle)}</p>
+                      </div>
+                    </button>
+                    <button type="button" data-close-tab="${tab.id}" aria-label="Close tab" class="w-7 h-7 rounded-lg flex items-center justify-center shrink-0" style="color: var(--text-secondary)">
+                      <i data-lucide="x" class="w-4 h-4"></i>
+                    </button>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+
+          <div class="px-4 py-3.5 border-t flex items-center justify-between text-xs font-semibold" style="border-color: var(--border-subtle)">
+            <button id="td-close-others" type="button" style="color: var(--text-secondary)">Close others</button>
+            <button id="td-close-all" type="button" class="accent-text">Close all</button>
+          </div>
+        `,
+        onMount: () => {
+          document.getElementById('td-incognito').addEventListener('click', () => {
+            b.incognitoMode = !b.incognitoMode;
+            openBrowserTabsDrawer();
+            showToast(b.incognitoMode ? 'Incognito mode on' : 'Incognito mode off');
+          });
+          document.getElementById('td-add-tab').addEventListener('click', () => {
+            const newId = 'tab' + Date.now();
+            b.tabs.push({ id: newId, title: 'New Tab', subtitle: b.incognitoMode ? 'Incognito' : 'Start Page', url: '', incognito: b.incognitoMode });
+            b.activeTabId = newId;
+            b.addressInput = '';
+            closeDrawer();
+            renderBrowser();
+          });
+          document.querySelectorAll('[data-switch-tab]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              b.activeTabId = btn.dataset.switchTab;
+              b.addressInput = getActiveBrowserTab().url || '';
+              closeDrawer();
+              renderBrowser();
+            });
+          });
+          document.querySelectorAll('[data-close-tab]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const id = btn.dataset.closeTab;
+              if (b.tabs.length === 1) {
+                b.tabs[0] = { id: 'tab' + Date.now(), title: 'New Tab', subtitle: 'Start Page', url: '', incognito: false };
+                b.activeTabId = b.tabs[0].id;
+                b.addressInput = '';
+              } else {
+                b.tabs = b.tabs.filter((t) => t.id !== id);
+                if (b.activeTabId === id) {
+                  b.activeTabId = b.tabs[0].id;
+                  b.addressInput = b.tabs[0].url || '';
+                }
+              }
+              openBrowserTabsDrawer();
+              renderBrowser();
+            });
+          });
+          document.getElementById('td-close-others').addEventListener('click', () => {
+            b.tabs = [getActiveBrowserTab()];
+            openBrowserTabsDrawer();
+            renderBrowser();
+          });
+          document.getElementById('td-close-all').addEventListener('click', () => {
+            const fresh = { id: 'tab' + Date.now(), title: 'New Tab', subtitle: 'Start Page', url: '', incognito: false };
+            b.tabs = [fresh];
+            b.activeTabId = fresh.id;
+            b.addressInput = '';
+            closeDrawer();
+            renderBrowser();
+          });
+        }
+      });
+    }
+
+    function openBrowserFilesPopup() {
+      const b = state.browser;
+      const bs = state.settings.browser;
+      const activeTab = getActiveBrowserTab();
+      const hasPage = Boolean(activeTab && activeTab.url);
+
+      if (!b.filesFilterInitialized) {
+        b.filesFilter = bs.defaultFilesCategory || 'Video';
+        b.hideSmallFiles = bs.hideSmallFilesInFindVideos;
+        b.filesFilterInitialized = true;
+      }
+
+      const detectedFiles = hasPage
+        ? [
+            { id: 'f1', name: 'stream-1080p-master.mp4', type: 'Video', sizeMB: 142.4 },
+            { id: 'f2', name: 'hero-preview-banner.webp', type: 'Image', sizeMB: 0.4 },
+            { id: 'f3', name: 'podcast-track-audio.mp3', type: 'Audio', sizeMB: 18.2 }
+          ]
+        : [];
+
+      const visibleFiles = detectedFiles.filter((f) => {
+        if (b.hideSmallFiles && f.sizeMB < 1) return false;
+        if (b.filesFilter !== 'All' && f.type !== b.filesFilter) return false;
+        return true;
+      });
+
+      const counts = {
+        All: detectedFiles.filter((f) => !b.hideSmallFiles || f.sizeMB >= 1).length,
+        Video: detectedFiles.filter((f) => f.type === 'Video' && (!b.hideSmallFiles || f.sizeMB >= 1)).length,
+        Image: detectedFiles.filter((f) => f.type === 'Image' && (!b.hideSmallFiles || f.sizeMB >= 1)).length,
+        Audio: detectedFiles.filter((f) => f.type === 'Audio' && (!b.hideSmallFiles || f.sizeMB >= 1)).length
+      };
+
+      openModal({
+        title: 'Files',
+        subtitle: `${visibleFiles.length} found on this page`,
+        icon: 'download',
+        bodyHtml: `
+          <div class="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+            ${['All', 'Video', 'Image', 'Audio']
+              .map((cat) => {
+                const active = b.filesFilter === cat;
+                return `
+                  <button type="button" data-file-cat="${cat}" class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full border text-xs font-semibold whitespace-nowrap transition ${active ? 'accent-soft-box' : ''}" style="${active ? 'color: var(--text-primary)' : 'background: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-secondary)'}">
+                    <span>${cat}</span>
+                    ${cat === 'All' || cat === 'Video' ? `<span class="px-1.5 rounded-full text-[10px] ${active ? 'accent-solid' : ''}" style="${active ? '' : 'background: var(--bg-surface-2); color: var(--text-secondary)'}">${counts[cat]}</span>` : ''}
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+
+          <button id="btn-hide-small" type="button" class="px-4 py-2 rounded-full border text-xs font-semibold transition ${b.hideSmallFiles ? 'accent-soft-box' : ''}" style="${b.hideSmallFiles ? 'color: var(--text-primary)' : 'background: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-secondary)'}">
+            Hide small files (&lt; ${escapeHtml(bs.minVideoFileSize)})
+          </button>
+
+          ${
+            visibleFiles.length === 0
+              ? `
+                <div class="rounded-2xl dot-matrix-bg border p-6 text-center space-y-2" style="background-color: var(--bg-input); border-color: var(--border-subtle)">
+                  <div class="w-10 h-10 rounded-xl flex items-center justify-center mx-auto" style="background: var(--bg-surface-2); color: var(--text-secondary)">
+                    <i data-lucide="download" class="w-5 h-5"></i>
+                  </div>
+                  <p class="text-sm font-semibold">No files detected yet</p>
+                  <p class="text-xs leading-relaxed" style="color: var(--text-secondary)">Open a webpage first to detect downloadable files.</p>
+                </div>
+              `
+              : `
+                <div class="space-y-2">
+                  ${visibleFiles
+                    .map(
+                      (f) => `
+                      <div class="flex items-center justify-between gap-3 p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                        <div class="min-w-0">
+                          <p class="text-xs font-semibold truncate">${escapeHtml(f.name)}</p>
+                          <p class="text-[11px] font-mono-num" style="color: var(--text-secondary)">${f.type} &bull; ${f.sizeMB.toFixed(1)} MB</p>
+                        </div>
+                        <button type="button" data-dl-detected="${f.id}" class="px-3 py-1.5 rounded-xl accent-solid text-xs font-bold shrink-0">
+                          Download
+                        </button>
+                      </div>
+                    `
+                    )
+                    .join('')}
+                </div>
+              `
+          }
+        `,
+        onMount: () => {
+          lucide.createIcons();
+          document.querySelectorAll('[data-file-cat]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              b.filesFilter = btn.dataset.fileCat;
+              openBrowserFilesPopup();
+            });
+          });
+          document.getElementById('btn-hide-small').addEventListener('click', () => {
+            b.hideSmallFiles = !b.hideSmallFiles;
+            openBrowserFilesPopup();
+          });
+          document.querySelectorAll('[data-dl-detected]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const file = detectedFiles.find((x) => x.id === btn.dataset.dlDetected);
+              if (!file) return;
+              state.transfers.unshift({
+                id: 't' + Date.now(),
+                name: file.name,
+                downloadedMB: 0,
+                totalMB: file.sizeMB,
+                speedMBps: 2.6,
+                status: 'Downloading',
+                url: activeTab.url
+              });
+              closeModal();
+              showToast(`Downloading: ${file.name}`);
+            });
+          });
+        }
+      });
+    }
+
+    function openBrowserMenuDrawer() {
+      const b = state.browser;
+      const s = state.settings;
+      const activeTab = getActiveBrowserTab();
+      const isBookmarked = activeTab && activeTab.url && b.bookmarks.some((bm) => bm.url === activeTab.url);
+
+      const switchHtml = (elId, checked) => `
+        <button type="button" id="${elId}" role="switch" aria-checked="${checked}" class="udm-switch ${checked ? 'on' : ''}">
+          <span class="udm-switch-thumb"></span>
+        </button>
+      `;
+
+      openDrawer({
+        side: 'right',
+        widthClass: 'w-[74%]',
+        html: `
+          <div class="px-4 pt-5 pb-3 flex items-center justify-between border-b" style="border-color: var(--border-subtle)">
+            <button id="bm-back" type="button" aria-label="Back" class="w-8 h-8 rounded-xl flex items-center justify-center" style="color: var(--text-secondary)">
+              <i data-lucide="arrow-left" class="w-4 h-4"></i>
+            </button>
+            <button id="bm-fwd" type="button" aria-label="Forward" class="w-8 h-8 rounded-xl flex items-center justify-center" style="color: var(--text-secondary)">
+              <i data-lucide="arrow-right" class="w-4 h-4"></i>
+            </button>
+            <button id="bm-refresh" type="button" aria-label="Refresh" class="w-8 h-8 rounded-xl flex items-center justify-center">
+              <i data-lucide="rotate-cw" class="w-4 h-4"></i>
+            </button>
+            <button id="bm-bookmark" type="button" aria-label="Bookmark" class="w-8 h-8 rounded-xl flex items-center justify-center accent-text">
+              <i data-lucide="bookmark" class="w-4 h-4"></i>
+            </button>
+            <button id="bm-share" type="button" aria-label="Share" class="w-8 h-8 rounded-xl flex items-center justify-center">
+              <i data-lucide="share-2" class="w-4 h-4"></i>
+            </button>
+          </div>
+
+          <div class="px-4 py-2.5 border-b text-[11px] font-mono-num flex items-center gap-1.5 truncate" style="border-color: var(--border-subtle)">
+            <span class="accent-text">Shields: ${b.shields.blocked} b...</span>
+            <span style="color: var(--text-secondary)">${b.shields.popups} popups &bull; ${b.shields.trackers} trackers</span>
+          </div>
+
+          <div class="flex-1 overflow-y-auto hairline-divide">
+            <div class="py-1.5">
+              <button id="menu-new-tab" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="plus" class="w-4 h-4" style="color: var(--text-secondary)"></i>
+                <span>New Tab</span>
+              </button>
+              <button id="menu-incognito" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="eye-off" class="w-4 h-4" style="color: ${b.incognitoMode ? 'var(--accent)' : 'var(--text-secondary)'}"></i>
+                <span>Anonymous / Incognito Browsing</span>
+              </button>
+              <button id="menu-bookmarks" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="bookmark" class="w-4 h-4" style="color: var(--text-secondary)"></i>
+                <span>Bookmarks</span>
+              </button>
+              <button id="menu-history" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="history" class="w-4 h-4" style="color: var(--text-secondary)"></i>
+                <span>History</span>
+              </button>
+              <div class="w-full px-4 py-3 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3.5">
+                  <i data-lucide="server" class="w-4 h-4 accent-text"></i>
+                  <div>
+                    <p class="text-sm leading-tight">Cloudflare DNS</p>
+                    <p class="text-xs accent-text font-mono-num">1.1.1.1</p>
+                  </div>
+                </div>
+                ${switchHtml('sw-cf-dns', s.browser.cloudflareDns)}
+              </div>
+              <button id="menu-passwords" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="key" class="w-4 h-4" style="color: var(--text-secondary)"></i>
+                <span>Password Manager</span>
+              </button>
+            </div>
+
+            <div class="py-1.5">
+              <div class="w-full px-4 py-3 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3.5">
+                  <i data-lucide="shield" class="w-4 h-4 accent-text"></i>
+                  <span class="text-sm">Block Ads</span>
+                </div>
+                ${switchHtml('sw-menu-ads', s.browser.adBlocking)}
+              </div>
+              <div class="w-full px-4 py-3 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3.5">
+                  <i data-lucide="shield-alert" class="w-4 h-4 accent-text"></i>
+                  <span class="text-sm">Block Pop-up Ads</span>
+                </div>
+                ${switchHtml('sw-menu-popups', s.browser.blockPopups)}
+              </div>
+              <div class="w-full px-4 py-3 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3.5 min-w-0">
+                  <i data-lucide="shield-off" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                  <span class="text-sm leading-snug">Disable Adblocker on This Website</span>
+                </div>
+                ${switchHtml('sw-menu-disable-site', b.disableAdblockOnSite)}
+              </div>
+            </div>
+
+            <div class="py-1.5">
+              <button id="menu-capture" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="film" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                <span>Capture Audio/Video</span>
+              </button>
+              <button id="menu-resources" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="file-text" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                <span>View Page Resources</span>
+              </button>
+              <button id="menu-hide-el" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="eye-off" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                <span>Hide Element</span>
+              </button>
+              <button id="menu-find-page" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="file-search" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                <span>Find in Page</span>
+              </button>
+              <div class="w-full px-4 py-3 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3.5 min-w-0">
+                  <i data-lucide="monitor" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                  <span class="text-sm">Desktop Site</span>
+                </div>
+                ${switchHtml('sw-menu-desktop', s.browser.desktopSite)}
+              </div>
+              <button id="menu-copy-link" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="copy" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                <span>Copy Link</span>
+              </button>
+              <button id="menu-open-app" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="external-link" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                <span>Open in App</span>
+              </button>
+            </div>
+
+            <div class="py-1.5">
+              <button id="menu-remember-exit" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left">
+                <i data-lucide="save" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                <span class="leading-snug">Remember Tabs &amp; Exit Browser/App</span>
+              </button>
+              <button id="menu-exit-app" type="button" class="w-full px-4 py-3 flex items-center gap-3.5 text-sm text-left text-rose-500">
+                <i data-lucide="log-out" class="w-4 h-4 shrink-0 text-rose-500"></i>
+                <span class="font-medium">Exit Browser/App</span>
+              </button>
+            </div>
+          </div>
+        `,
+        onMount: () => {
+          document.getElementById('bm-back').addEventListener('click', () => {
+            if (activeTab && activeTab.url) {
+              activeTab.url = '';
+              activeTab.title = 'New Tab';
+              activeTab.subtitle = 'Start Page';
+              b.addressInput = '';
+              closeDrawer();
+              renderBrowser();
+            }
+          });
+          document.getElementById('bm-fwd').addEventListener('click', () => closeDrawer());
+          document.getElementById('bm-refresh').addEventListener('click', () => {
+            closeDrawer();
+            showToast('Page refreshed');
+          });
+          document.getElementById('bm-bookmark').addEventListener('click', () => {
+            if (!activeTab || !activeTab.url) {
+              showToast('Open a page first');
+              closeDrawer();
+              return;
+            }
+            if (!isBookmarked) {
+              b.bookmarks.unshift({ title: activeTab.title, url: activeTab.url });
+              showToast('Bookmark saved');
+            } else {
+              b.bookmarks = b.bookmarks.filter((bm) => bm.url !== activeTab.url);
+              showToast('Bookmark removed');
+            }
+            closeDrawer();
+            renderBrowser();
+          });
+          document.getElementById('bm-share').addEventListener('click', () => {
+            navigator.clipboard?.writeText(activeTab?.url || 'UDM Browser').catch(() => {});
+            closeDrawer();
+            showToast('Link copied to share');
+          });
+          document.getElementById('menu-new-tab').addEventListener('click', () => {
+            const newId = 'tab' + Date.now();
+            b.tabs.push({ id: newId, title: 'New Tab', subtitle: 'Start Page', url: '', incognito: false });
+            b.activeTabId = newId;
+            b.addressInput = '';
+            closeDrawer();
+            renderBrowser();
+          });
+          document.getElementById('menu-incognito').addEventListener('click', () => {
+            b.incognitoMode = !b.incognitoMode;
+            const newId = 'tab' + Date.now();
+            b.tabs.push({ id: newId, title: 'Incognito Tab', subtitle: 'Private Browsing', url: '', incognito: true });
+            b.activeTabId = newId;
+            b.addressInput = '';
+            closeDrawer();
+            renderBrowser();
+            showToast('Incognito tab opened');
+          });
+          document.getElementById('menu-bookmarks').addEventListener('click', () => {
+            if (activeTab) {
+              activeTab.url = '';
+              activeTab.title = 'New Tab';
+              activeTab.subtitle = 'Start Page';
+              b.addressInput = '';
+            }
+            closeDrawer();
+            renderBrowser();
+          });
+          document.getElementById('menu-history').addEventListener('click', () => {
+            closeDrawer();
+            openModal({
+              title: 'History',
+              subtitle: `${b.history.length} visited pages`,
+              icon: 'history',
+              bodyHtml: b.history.length
+                ? `<div class="space-y-2">${b.history
+                    .map(
+                      (h) => `<div class="p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                        <p class="text-xs font-semibold truncate">${escapeHtml(h.title)}</p>
+                        <p class="text-[11px] font-mono-num truncate" style="color: var(--text-secondary)">${escapeHtml(h.url)}</p>
+                      </div>`
+                    )
+                    .join('')}</div>`
+                : `<p class="text-xs text-center py-4" style="color: var(--text-secondary)">No browsing history yet.</p>`
+            });
+          });
+          document.getElementById('sw-cf-dns').addEventListener('click', () => {
+            s.browser.cloudflareDns = !s.browser.cloudflareDns;
+            openBrowserMenuDrawer();
+          });
+          document.getElementById('menu-passwords').addEventListener('click', () => {
+            closeDrawer();
+            showToast('Password Manager is locked');
+          });
+          document.getElementById('sw-menu-ads').addEventListener('click', () => {
+            s.browser.adBlocking = !s.browser.adBlocking;
+            openBrowserMenuDrawer();
+          });
+          document.getElementById('sw-menu-popups').addEventListener('click', () => {
+            s.browser.blockPopups = !s.browser.blockPopups;
+            openBrowserMenuDrawer();
+          });
+          document.getElementById('sw-menu-disable-site').addEventListener('click', () => {
+            b.disableAdblockOnSite = !b.disableAdblockOnSite;
+            openBrowserMenuDrawer();
+          });
+          document.getElementById('menu-capture').addEventListener('click', () => {
+            closeDrawer();
+            openBrowserFilesPopup();
+          });
+          document.getElementById('menu-resources').addEventListener('click', () => {
+            closeDrawer();
+            openBrowserFilesPopup();
+          });
+          document.getElementById('menu-hide-el').addEventListener('click', () => {
+            closeDrawer();
+            showToast('Element picker ready');
+          });
+          document.getElementById('menu-find-page').addEventListener('click', () => {
+            closeDrawer();
+            openModal({
+              title: 'Find in Page',
+              subtitle: activeTab?.title || 'Start Page',
+              icon: 'file-search',
+              bodyHtml: `
+                <div class="space-y-3">
+                  <input id="fip-input" type="text" placeholder="Search text on page..." class="w-full px-3.5 py-2.5 rounded-2xl border text-sm focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+                  <p id="fip-result" class="text-xs" style="color: var(--text-secondary)">Type a keyword to find matches.</p>
+                </div>
+              `,
+              onMount: () => {
+                const inp = document.getElementById('fip-input');
+                const res = document.getElementById('fip-result');
+                inp.focus();
+                inp.addEventListener('input', () => {
+                  const q = inp.value.trim();
+                  if (!q) {
+                    res.textContent = 'Type a keyword to find matches.';
+                  } else {
+                    const count = Math.max(1, (q.length % 4) + 1);
+                    res.textContent = `${count} match${count > 1 ? 'es' : ''} found for "${q}"`;
+                  }
+                });
+              }
+            });
+          });
+          document.getElementById('sw-menu-desktop').addEventListener('click', () => {
+            s.browser.desktopSite = !s.browser.desktopSite;
+            openBrowserMenuDrawer();
+            showToast(`Desktop Site ${s.browser.desktopSite ? 'on' : 'off'}`);
+          });
+          document.getElementById('menu-copy-link').addEventListener('click', () => {
+            const url = activeTab?.url || 'https://start.udm.app';
+            if (navigator.clipboard?.writeText) {
+              navigator.clipboard.writeText(url).catch(() => {});
+            } else {
+              const ta = document.createElement('textarea');
+              ta.value = url;
+              document.body.appendChild(ta);
+              ta.select();
+              try { document.execCommand('copy'); } catch (_) {}
+              ta.remove();
+            }
+            closeDrawer();
+            showToast('Link copied');
+          });
+          document.getElementById('menu-open-app').addEventListener('click', () => {
+            closeDrawer();
+            showToast(activeTab?.url ? 'Opening in external app...' : 'No active page URL');
+          });
+          document.getElementById('menu-remember-exit').addEventListener('click', () => {
+            closeDrawer();
+            switchTab('transfers');
+            showToast('Tabs remembered • Exited Browser');
+          });
+          document.getElementById('menu-exit-app').addEventListener('click', () => {
+            closeDrawer();
+            switchTab('transfers');
+            showToast('Exited Browser');
+          });
+        }
+      });
+    }
+
+    function renderBrowser() {
+      const main = document.getElementById('main-content');
+      const b = state.browser;
+      const bs = state.settings.browser;
+      const activeTab = getActiveBrowserTab();
+      const hasPage = Boolean(activeTab && activeTab.url);
+
+      main.innerHTML = `
+        <header class="px-4 pt-5 pb-3 flex items-center gap-2.5">
+          <button id="browser-tabs-btn" type="button" class="w-9 h-9 rounded-xl bento-card flex items-center justify-center text-xs font-bold shrink-0 transition">
+            ${b.tabs.length}
+          </button>
+
+          <form id="browser-addr-form" class="flex-1 flex items-center gap-2 px-3.5 py-2 rounded-full bento-card transition">
+            <i data-lucide="search" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+            <input id="browser-addr-input" type="text" value="${escapeHtml(b.addressInput)}" placeholder="Search with ${escapeHtml(bs.searchEngine)} or type address" class="w-full bg-transparent text-sm focus:outline-none" style="color: var(--text-primary)" />
+          </form>
+
+          <button id="browser-dl-btn" type="button" aria-label="Detected Files" class="w-9 h-9 rounded-xl bento-card flex items-center justify-center shrink-0 transition" style="color: var(--text-secondary)">
+            <i data-lucide="download" class="w-4 h-4"></i>
+          </button>
+
+          <button id="browser-menu-btn" type="button" aria-label="Page menu" class="w-9 h-9 rounded-xl bento-card flex items-center justify-center shrink-0 transition" style="color: var(--text-secondary)">
+            <i data-lucide="more-vertical" class="w-4 h-4"></i>
+          </button>
+        </header>
+
+        <section class="px-5 pt-6">
+          ${
+            hasPage
+              ? `
+                <div class="bento-card rounded-3xl p-5 space-y-4">
+                  <div class="flex items-center justify-between gap-3">
+                    <div class="min-w-0">
+                      <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold mb-1.5 accent-soft-box border accent-text">
+                        <span class="w-1.5 h-1.5 rounded-full" style="background: var(--accent)"></span>
+                        ${bs.adBlocking && !b.disableAdblockOnSite ? 'Ads blocked' : 'Standard mode'} &bull; ${bs.textSizePct}%
+                      </span>
+                      <h2 class="text-base font-bold truncate">${escapeHtml(activeTab.title)}</h2>
+                      <p class="text-xs font-mono-num truncate" style="color: var(--text-secondary)">${escapeHtml(activeTab.url)}</p>
+                    </div>
+                    <button id="browser-home-btn" type="button" class="px-3 py-1.5 rounded-xl text-xs font-semibold shrink-0" style="background: var(--bg-surface-2)">
+                      Close
+                    </button>
+                  </div>
+                  <div class="p-4 rounded-2xl border leading-relaxed" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary); font-size: ${Math.round(12 * (bs.textSizePct / 100))}px">
+                    Page loaded in UDM Browser (${bs.searchEngine}). Tap the download icon to inspect detected files or the 3-dot menu for shields &amp; bookmarks.
+                  </div>
+                </div>
+              `
+              : b.bookmarks.length === 0
+              ? `
+                <div class="pt-20 pb-12 flex flex-col items-center text-center px-6">
+                  <div class="w-14 h-14 rounded-2xl bento-card dot-matrix-bg flex items-center justify-center mb-4" style="color: var(--text-secondary)">
+                    <i data-lucide="bookmark" class="w-6 h-6"></i>
+                  </div>
+                  <h2 class="text-lg font-bold">No bookmarks yet</h2>
+                  <p class="text-sm mt-1.5 max-w-[260px] leading-relaxed" style="color: var(--text-secondary)">
+                    Open a page, then choose Bookmark from the page menu.
+                  </p>
+                </div>
+              `
+              : `
+                <div class="space-y-2">
+                  <p class="text-xs font-semibold uppercase tracking-wider px-1" style="color: var(--text-secondary)">Bookmarks</p>
+                  ${b.bookmarks
+                    .map(
+                      (bm, idx) => `
+                        <div class="bento-card bento-card-interactive rounded-2xl p-3 flex items-center justify-between gap-3">
+                          <button type="button" data-open-bookmark="${idx}" class="flex items-center gap-3 min-w-0 flex-1 text-left">
+                            <div class="w-8 h-8 rounded-xl accent-soft-box border accent-text flex items-center justify-center shrink-0">
+                              <i data-lucide="bookmark" class="w-4 h-4"></i>
+                            </div>
+                            <div class="min-w-0">
+                              <p class="text-sm font-semibold truncate">${escapeHtml(bm.title)}</p>
+                              <p class="text-xs truncate font-mono-num" style="color: var(--text-secondary)">${escapeHtml(bm.url)}</p>
+                            </div>
+                          </button>
+                          <button type="button" data-del-bookmark="${idx}" aria-label="Remove bookmark" class="w-8 h-8 rounded-xl flex items-center justify-center" style="color: var(--text-secondary)">
+                            <i data-lucide="trash-2" class="w-4 h-4"></i>
+                          </button>
+                        </div>
+                      `
+                    )
+                    .join('')}
+                </div>
+              `
+          }
+        </section>
+      `;
+
+      lucide.createIcons();
+
+      document.getElementById('browser-tabs-btn').addEventListener('click', openBrowserTabsDrawer);
+      document.getElementById('browser-dl-btn').addEventListener('click', openBrowserFilesPopup);
+      document.getElementById('browser-menu-btn').addEventListener('click', openBrowserMenuDrawer);
+
+      document.getElementById('browser-addr-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const val = document.getElementById('browser-addr-input').value.trim();
+        if (!val) return;
+        const url = val.startsWith('http') ? val : `https://${val.includes('.') ? val : `google.com/search?q=${encodeURIComponent(val)}`}`;
+        b.addressInput = val;
+        activeTab.title = val;
+        activeTab.subtitle = url;
+        activeTab.url = url;
+        if (!activeTab.incognito && bs.saveHistory) {
+          b.history.unshift({ title: val, url });
+        }
+        renderBrowser();
+      });
+
+      const homeBtn = document.getElementById('browser-home-btn');
+      if (homeBtn) {
+        homeBtn.addEventListener('click', () => {
+          activeTab.url = '';
+          activeTab.title = 'New Tab';
+          activeTab.subtitle = 'Start Page';
+          b.addressInput = '';
+          renderBrowser();
+        });
+      }
+
+      document.querySelectorAll('[data-open-bookmark]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const bm = b.bookmarks[Number(btn.dataset.openBookmark)];
+          if (bm) {
+            activeTab.title = bm.title;
+            activeTab.subtitle = bm.url;
+            activeTab.url = bm.url;
+            b.addressInput = bm.url;
+            renderBrowser();
+          }
+        });
+      });
+
+      document.querySelectorAll('[data-del-bookmark]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          b.bookmarks.splice(Number(btn.dataset.delBookmark), 1);
+          renderBrowser();
+          showToast('Bookmark removed');
+        });
+      });
+    }
+
+    // --- SETTINGS VIEW + SUB-PAGES (Appearance, Browser, General, Pop-ups, More) ---
+    function switchHtml(elId, checked) {
+      return `
+        <button type="button" id="${elId}" role="switch" aria-checked="${checked}" class="udm-switch ${checked ? 'on' : ''}">
+          <span class="udm-switch-thumb"></span>
+        </button>
+      `;
+    }
+
+    function renderSettingsSubHeader(title, backTarget) {
+      return `
+        <header class="px-5 pt-5 pb-3 flex items-center gap-3 sticky top-0 z-20 border-b" style="background: var(--bg-canvas); border-color: var(--border-subtle)">
+          <button id="settings-back-btn" data-back="${backTarget}" type="button" aria-label="Back" class="w-9 h-9 rounded-xl bento-card flex items-center justify-center">
+            <i data-lucide="arrow-left" class="w-4 h-4"></i>
+          </button>
+          <h1 class="text-lg font-bold tracking-tight">${escapeHtml(title)}</h1>
+        </header>
+      `;
+    }
+
+    // 1) Appearance Sub-page (Mode + 8 Accents + Transfers Layout — NO Font)
+    function renderAppearancePage() {
+      const a = state.settings.appearance;
+      const main = document.getElementById('main-content');
+
+      main.innerHTML = `
+        ${renderSettingsSubHeader('Appearance', 'main')}
+        <div class="px-5 pt-4 space-y-5 pb-6">
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Mode</p>
+            <div class="grid grid-cols-4 gap-1 p-1 rounded-full bento-card">
+              ${['OLED', 'Dim', 'Light', 'System']
+                .map((m) => {
+                  const active = a.mode === m;
+                  return `<button type="button" data-app-mode="${m}" class="py-2 rounded-full text-xs font-semibold transition ${active ? 'accent-solid' : ''}" style="${active ? '' : 'color: var(--text-secondary)'}">${m}</button>`;
+                })
+                .join('')}
+            </div>
+            <p class="text-[11px] mt-2 px-1" style="color: var(--text-secondary)">System follows your phone's dark or light setting.</p>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Accent</p>
+            <div class="bento-card rounded-3xl p-4 grid grid-cols-4 gap-y-4 gap-x-2">
+              ${Object.entries(ACCENTS)
+                .map(([name, info]) => {
+                  const active = a.accent === name;
+                  return `
+                    <button type="button" data-app-accent="${name}" class="flex flex-col items-center gap-1.5">
+                      <span class="w-11 h-11 rounded-2xl flex items-center justify-center border-2 transition" style="background-color: ${info.hex}; border-color: ${active ? 'var(--text-primary)' : 'transparent'}; color: ${info.fg}">
+                        ${active ? '<i data-lucide="check" class="w-5 h-5 stroke-[2.6]"></i>' : ''}
+                      </span>
+                      <span class="text-[11px] font-medium" style="color: ${active ? 'var(--text-primary)' : 'var(--text-secondary)'}">${name}</span>
+                    </button>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Transfers</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <button id="btn-dl-page-style" type="button" class="w-full p-4 flex items-center justify-between gap-3 text-left">
+                <div>
+                  <p class="text-sm font-medium">Download page</p>
+                  <p class="text-xs mt-0.5" style="color: var(--text-secondary)">${a.downloadPage}: ${a.downloadPage === 'Compact' ? 'speed and time left' : 'full size, speed and ETA'}</p>
+                </div>
+                <span class="px-3 py-1 rounded-xl border text-xs font-semibold" style="background: var(--bg-surface-2); border-color: var(--border-strong)">${a.downloadPage}</span>
+              </button>
+
+              <div class="p-4 space-y-2.5">
+                <p class="text-sm font-medium">Transfer name lines</p>
+                <div class="flex items-center gap-2">
+                  ${['1', '2', '3', 'Full']
+                    .map((l) => {
+                      const active = a.nameLines === l;
+                      return `<button type="button" data-name-lines="${l}" class="px-3.5 py-1.5 rounded-full border text-xs font-semibold transition ${active ? 'accent-soft-box' : ''}" style="${active ? 'color: var(--text-primary)' : 'background: var(--bg-surface-2); border-color: var(--border-subtle); color: var(--text-secondary)'}">${l === 'Full' ? 'Full name' : l}</button>`;
+                    })
+                    .join('')}
+                </div>
+                <p class="text-xs leading-relaxed" style="color: var(--text-secondary)">How many lines a long name can use on each card in Transfers. Full name shows all of it.</p>
+              </div>
+
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Speed totals</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Shows total download and upload speed above your transfers, with Pause all.</p>
+                </div>
+                ${switchHtml('sw-speed-totals', a.speedTotals)}
+              </div>
+
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Show file type icons in Transfers</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Show an icon for the kind of file on each download.</p>
+                </div>
+                ${switchHtml('sw-file-icons', a.showFileIcons)}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      lucide.createIcons();
+
+      document.getElementById('settings-back-btn').addEventListener('click', () => {
+        state.settingsPage = 'main';
+        renderSettings();
+      });
+
+      document.querySelectorAll('[data-app-mode]').forEach((b) => {
+        b.addEventListener('click', () => {
+          a.mode = b.dataset.appMode;
+          applyThemeVariables();
+          renderSettings();
+        });
+      });
+
+      document.querySelectorAll('[data-app-accent]').forEach((b) => {
+        b.addEventListener('click', () => {
+          a.accent = b.dataset.appAccent;
+          applyThemeVariables();
+          renderSettings();
+        });
+      });
+
+      document.getElementById('btn-dl-page-style').addEventListener('click', () => {
+        a.downloadPage = a.downloadPage === 'Compact' ? 'Detailed' : 'Compact';
+        renderAppearancePage();
+      });
+
+      document.querySelectorAll('[data-name-lines]').forEach((b) => {
+        b.addEventListener('click', () => {
+          a.nameLines = b.dataset.nameLines;
+          renderAppearancePage();
+        });
+      });
+
+      document.getElementById('sw-speed-totals').addEventListener('click', () => {
+        a.speedTotals = !a.speedTotals;
+        renderAppearancePage();
+      });
+
+      document.getElementById('sw-file-icons').addEventListener('click', () => {
+        a.showFileIcons = !a.showFileIcons;
+        renderAppearancePage();
+      });
+    }
+
+    // 2) Browser Main Settings Sub-page
+    function renderBrowserSettingsPage() {
+      const bs = state.settings.browser;
+      const main = document.getElementById('main-content');
+
+      main.innerHTML = `
+        ${renderSettingsSubHeader('Browser', 'main')}
+        <div class="px-5 pt-4 space-y-5 pb-6">
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Browsing</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <button id="bs-general" type="button" class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left">
+                <div class="flex items-center gap-3 min-w-0">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)"><i data-lucide="settings" class="w-4 h-4"></i></div>
+                  <div class="min-w-0">
+                    <p class="text-sm font-medium">General</p>
+                    <p class="text-xs truncate" style="color: var(--text-secondary)">${escapeHtml(bs.searchEngine)} &middot; Text ${bs.textSizePct}% &middot; Dark pages ${bs.darkPages ? 'on' : 'off'}</p>
+                  </div>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+              </button>
+
+              <button id="bs-start-page" type="button" class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left">
+                <div class="flex items-center gap-3 min-w-0">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)"><i data-lucide="layout-grid" class="w-4 h-4"></i></div>
+                  <div class="min-w-0">
+                    <p class="text-sm font-medium">Start page</p>
+                    <p class="text-xs truncate" style="color: var(--text-secondary)">${escapeHtml(bs.startPage)}</p>
+                  </div>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Privacy and safety</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <button id="bs-privacy" type="button" class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left">
+                <div class="flex items-center gap-3 min-w-0">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)"><i data-lucide="lock" class="w-4 h-4"></i></div>
+                  <div class="min-w-0">
+                    <p class="text-sm font-medium">Privacy and site data</p>
+                    <p class="text-xs truncate" style="color: var(--text-secondary)">Private browsing ${bs.privateBrowsingDefault ? 'on' : 'off'} &middot; History ${bs.saveHistory ? 'saved' : 'off'}</p>
+                  </div>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+              </button>
+
+              <button id="bs-popups" type="button" class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left">
+                <div class="flex items-center gap-3 min-w-0">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)"><i data-lucide="shield" class="w-4 h-4"></i></div>
+                  <div class="min-w-0">
+                    <p class="text-sm font-medium">Pop-ups and redirects</p>
+                    <p class="text-xs truncate" style="color: var(--text-secondary)">${bs.adBlocking ? 'Ads blocked' : 'Ads allowed'} &middot; Pop-ups: ${escapeHtml(bs.popupPolicy)}</p>
+                  </div>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Your pages</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <button id="bs-bookmarks" type="button" class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left">
+                <div class="flex items-center gap-3">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)"><i data-lucide="bookmark" class="w-4 h-4"></i></div>
+                  <span class="text-sm font-medium">Bookmarks</span>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4" style="color: var(--text-secondary)"></i>
+              </button>
+
+              <button id="bs-history" type="button" class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left">
+                <div class="flex items-center gap-3">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)"><i data-lucide="history" class="w-4 h-4"></i></div>
+                  <span class="text-sm font-medium">History</span>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4" style="color: var(--text-secondary)"></i>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">More</p>
+            <div class="bento-card rounded-3xl overflow-hidden">
+              <button id="bs-more" type="button" class="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left">
+                <div class="flex items-center gap-3">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)"><i data-lucide="sliders" class="w-4 h-4"></i></div>
+                  <span class="text-sm font-medium">More</span>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4" style="color: var(--text-secondary)"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      lucide.createIcons();
+
+      document.getElementById('settings-back-btn').addEventListener('click', () => {
+        state.settingsPage = 'main';
+        renderSettings();
+      });
+
+      document.getElementById('bs-general').addEventListener('click', () => {
+        state.settingsPage = 'browser_general';
+        renderSettings();
+      });
+
+      document.getElementById('bs-start-page').addEventListener('click', () => {
+        const opts = ['Often visited sites · Bookmarks', 'Bookmarks only', 'Blank page'];
+        openModal({
+          title: 'Start page',
+          subtitle: bs.startPage,
+          icon: 'layout-grid',
+          bodyHtml: `<div class="space-y-2">${opts
+            .map(
+              (o) => `<button type="button" data-sp-opt="${o}" class="w-full flex items-center justify-between p-3 rounded-2xl border text-xs font-semibold ${bs.startPage === o ? 'accent-soft-box' : ''}" style="${bs.startPage === o ? '' : 'background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary)'}"><span>${o}</span>${bs.startPage === o ? '<i data-lucide="check" class="w-4 h-4 accent-text"></i>' : ''}</button>`
+            )
+            .join('')}</div>`,
+          onMount: () => {
+            lucide.createIcons();
+            document.querySelectorAll('[data-sp-opt]').forEach((b) => {
+              b.addEventListener('click', () => {
+                bs.startPage = b.dataset.spOpt;
+                closeModal();
+                renderBrowserSettingsPage();
+              });
+            });
+          }
+        });
+      });
+
+      document.getElementById('bs-privacy').addEventListener('click', () => {
+        openModal({
+          title: 'Privacy and site data',
+          subtitle: 'Browsing privacy',
+          icon: 'lock',
+          bodyHtml: `
+            <div class="space-y-2.5">
+              <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <span class="text-sm font-medium">Private browsing by default</span>
+                ${switchHtml('sw-priv-def', bs.privateBrowsingDefault)}
+              </div>
+              <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <span class="text-sm font-medium">Save browsing history</span>
+                ${switchHtml('sw-save-hist', bs.saveHistory)}
+              </div>
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('sw-priv-def').addEventListener('click', () => {
+              bs.privateBrowsingDefault = !bs.privateBrowsingDefault;
+              closeModal();
+              document.getElementById('bs-privacy').click();
+              renderBrowserSettingsPage();
+            });
+            document.getElementById('sw-save-hist').addEventListener('click', () => {
+              bs.saveHistory = !bs.saveHistory;
+              closeModal();
+              document.getElementById('bs-privacy').click();
+              renderBrowserSettingsPage();
+            });
+          }
+        });
+      });
+
+      document.getElementById('bs-popups').addEventListener('click', () => {
+        state.settingsPage = 'browser_popups';
+        renderSettings();
+      });
+
+      document.getElementById('bs-bookmarks').addEventListener('click', () => {
+        state.activeTab = 'browser';
+        render();
+      });
+
+      document.getElementById('bs-history').addEventListener('click', () => {
+        const hist = state.browser.history;
+        openModal({
+          title: 'History',
+          subtitle: `${hist.length} visited pages`,
+          icon: 'history',
+          bodyHtml: hist.length
+            ? `<div class="space-y-2">${hist
+                .map(
+                  (h) => `<div class="p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                    <p class="text-xs font-semibold truncate">${escapeHtml(h.title)}</p>
+                    <p class="text-[11px] font-mono-num truncate" style="color: var(--text-secondary)">${escapeHtml(h.url)}</p>
+                  </div>`
+                )
+                .join('')}</div><button id="btn-clr-hist" type="button" class="w-full py-2.5 rounded-xl bg-[#2a1414] border border-[#4a2020] text-xs font-semibold text-red-400">Clear history</button>`
+            : `<p class="text-xs text-center py-4" style="color: var(--text-secondary)">No browsing history yet.</p>`,
+          onMount: () => {
+            const clr = document.getElementById('btn-clr-hist');
+            if (clr) {
+              clr.addEventListener('click', () => {
+                state.browser.history = [];
+                closeModal();
+                showToast('History cleared');
+              });
+            }
+          }
+        });
+      });
+
+      document.getElementById('bs-more').addEventListener('click', () => {
+        state.settingsPage = 'browser_more';
+        renderSettings();
+      });
+    }
+
+    // 3) Browser -> General Sub-page
+    function renderBrowserGeneralPage() {
+      const bs = state.settings.browser;
+      const engines = [
+        { name: 'DuckDuckGo', url: 'html.duckduckgo.com' },
+        { name: 'Google', url: 'www.google.com' },
+        { name: 'Bing', url: 'www.bing.com' },
+        { name: 'Brave', url: 'search.brave.com' },
+        ...bs.customSearchEngines
+      ];
+      const sizes = [80, 90, 100, 115, 130, 150, 175, 200];
+      const main = document.getElementById('main-content');
+
+      main.innerHTML = `
+        ${renderSettingsSubHeader('General', 'browser')}
+        <div class="px-5 pt-4 space-y-5 pb-6">
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Search engine</p>
+            <div class="space-y-2">
+              ${engines
+                .map((eng) => {
+                  const active = bs.searchEngine === eng.name;
+                  return `
+                    <button type="button" data-se="${escapeHtml(eng.name)}" class="w-full bento-card rounded-2xl p-3.5 flex items-center justify-between gap-3 text-left transition ${active ? 'accent-soft-box' : ''}">
+                      <div class="flex items-center gap-3 min-w-0">
+                        <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)">
+                          <i data-lucide="search" class="w-4 h-4"></i>
+                        </div>
+                        <div class="min-w-0">
+                          <p class="text-sm font-semibold truncate">${escapeHtml(eng.name)}</p>
+                          <p class="text-xs font-mono-num truncate" style="color: var(--text-secondary)">${escapeHtml(eng.url)}</p>
+                        </div>
+                      </div>
+                      <span class="w-5 h-5 rounded-md border flex items-center justify-center shrink-0" style="border-color: ${active ? 'var(--accent)' : 'var(--border-strong)'}; color: var(--accent)">
+                        ${active ? '<i data-lucide="square" class="w-3 h-3 fill-current"></i>' : ''}
+                      </span>
+                    </button>
+                  `;
+                })
+                .join('')}
+
+              <button id="btn-add-se" type="button" class="w-full bento-card rounded-2xl p-3.5 flex items-center justify-between gap-3 text-left">
+                <div class="flex items-center gap-3 min-w-0">
+                  <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)">
+                    <i data-lucide="plus" class="w-4 h-4"></i>
+                  </div>
+                  <div class="min-w-0">
+                    <p class="text-sm font-semibold">Add search engine</p>
+                    <p class="text-xs truncate" style="color: var(--text-secondary)">Use a site such as SearXNG or Kagi.</p>
+                  </div>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+              </button>
+            </div>
+            <p class="text-[11px] mt-2 px-1" style="color: var(--text-secondary)">Used when you type words instead of an address.</p>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Text size</p>
+            <div class="bento-card rounded-3xl p-4 space-y-3.5">
+              <div class="flex items-center justify-between">
+                <span class="text-sm font-medium">Text size</span>
+                <span class="text-sm font-bold font-mono-num accent-text">${bs.textSizePct}%</span>
+              </div>
+              <input id="rng-text-size" type="range" min="80" max="200" step="5" value="${bs.textSizePct}" class="w-full" style="accent-color: var(--accent)" />
+              <div class="grid grid-cols-4 gap-2">
+                ${sizes
+                  .map((sz) => {
+                    const active = bs.textSizePct === sz;
+                    return `<button type="button" data-tsize="${sz}" class="py-1.5 rounded-full border text-xs font-semibold font-mono-num ${active ? 'accent-soft-box' : ''}" style="${active ? 'color: var(--text-primary)' : 'background: var(--bg-surface-2); border-color: var(--border-subtle); color: var(--text-secondary)'}">${sz}%</button>`;
+                  })
+                  .join('')}
+              </div>
+              <p class="pt-1 leading-relaxed" style="color: var(--text-secondary); font-size: ${Math.round(13 * (bs.textSizePct / 100))}px">
+                The quick brown fox jumps over the lazy dog.
+              </p>
+            </div>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Pages</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Dark pages</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Darken pages that only have a light look, when UDM is dark.</p>
+                </div>
+                ${switchHtml('sw-dark-pages', bs.darkPages)}
+              </div>
+
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Desktop site by default</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Ask sites for their desktop version by default.</p>
+                </div>
+                ${switchHtml('sw-desktop-site', bs.desktopSiteByDefault)}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      lucide.createIcons();
+
+      document.getElementById('settings-back-btn').addEventListener('click', () => {
+        state.settingsPage = 'browser';
+        renderSettings();
+      });
+
+      document.querySelectorAll('[data-se]').forEach((b) => {
+        b.addEventListener('click', () => {
+          bs.searchEngine = b.dataset.se;
+          renderBrowserGeneralPage();
+        });
+      });
+
+      document.getElementById('btn-add-se').addEventListener('click', () => {
+        openModal({
+          title: 'Add search engine',
+          subtitle: 'Custom search URL',
+          icon: 'plus',
+          bodyHtml: `
+            <form id="custom-se-form" class="space-y-3">
+              <input id="cse-name" type="text" required placeholder="Name (e.g. Kagi)" class="w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+              <input id="cse-url" type="text" required placeholder="kagi.com/search?q=%s" class="w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+              <button type="submit" class="w-full py-2.5 rounded-2xl accent-solid text-xs font-bold">Add engine</button>
+            </form>
+          `,
+          onMount: () => {
+            document.getElementById('custom-se-form').addEventListener('submit', (e) => {
+              e.preventDefault();
+              const name = document.getElementById('cse-name').value.trim();
+              const url = document.getElementById('cse-url').value.trim();
+              if (!name || !url) return;
+              bs.customSearchEngines.push({ name, url });
+              bs.searchEngine = name;
+              closeModal();
+              renderBrowserGeneralPage();
+            });
+          }
+        });
+      });
+
+      document.getElementById('rng-text-size').addEventListener('input', (e) => {
+        bs.textSizePct = Number(e.target.value);
+        renderBrowserGeneralPage();
+      });
+
+      document.querySelectorAll('[data-tsize]').forEach((b) => {
+        b.addEventListener('click', () => {
+          bs.textSizePct = Number(b.dataset.tsize);
+          renderBrowserGeneralPage();
+        });
+      });
+
+      document.getElementById('sw-dark-pages').addEventListener('click', () => {
+        bs.darkPages = !bs.darkPages;
+        renderBrowserGeneralPage();
+      });
+
+      document.getElementById('sw-desktop-site').addEventListener('click', () => {
+        bs.desktopSiteByDefault = !bs.desktopSiteByDefault;
+        renderBrowserGeneralPage();
+      });
+    }
+
+    // 4) Browser -> Pop-ups and redirects / Ads Sub-page (`1000056599.jpg`)
+    function renderBrowserPopupsPage() {
+      const bs = state.settings.browser;
+      const policies = [
+        { id: 'Ask me', desc: 'A card asks before a pop-up opens.', icon: 'bell' },
+        { id: 'Always block', desc: 'Pop-ups never open. Site settings and Blocked pop-ups count them.', icon: 'shield' },
+        { id: 'Always allow', desc: 'Pop-ups open in a new tab.', icon: 'external-link' }
+      ];
+      const main = document.getElementById('main-content');
+
+      main.innerHTML = `
+        ${renderSettingsSubHeader('Ads and pop-ups', 'browser')}
+        <div class="px-5 pt-4 space-y-5 pb-6">
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Ads</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Ad blocking</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Blocks ads and trackers on the pages you open.</p>
+                </div>
+                ${switchHtml('sw-ad-blocking', bs.adBlocking)}
+              </div>
+
+              <button id="btn-filter-lists" type="button" class="w-full p-4 flex items-center justify-between gap-3 text-left">
+                <div>
+                  <p class="text-sm font-medium">Filter lists</p>
+                  <p class="text-xs mt-0.5" style="color: var(--text-secondary)">${bs.filterListsCount} lists on, built-in rules ready</p>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+              </button>
+
+              <button id="btn-allowed-sites" type="button" class="w-full p-4 flex items-center justify-between gap-3 text-left">
+                <p class="text-sm font-medium">Allowed sites</p>
+                <div class="flex items-center gap-2">
+                  <span class="text-xs" style="color: var(--text-secondary)">${bs.allowedSites.length ? bs.allowedSites.length : 'None'}</span>
+                  <i data-lucide="chevron-right" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                </div>
+              </button>
+            </div>
+            <p class="text-[11px] mt-2 px-1" style="color: var(--text-secondary)">Turn blocking off for one site from the page's &vellip; menu.</p>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Pop-ups and redirects</p>
+            <div class="space-y-2">
+              ${policies
+                .map((p) => {
+                  const active = bs.popupPolicy === p.id;
+                  return `
+                    <button type="button" data-pop-pol="${p.id}" class="w-full bento-card rounded-2xl p-3.5 flex items-center justify-between gap-3 text-left transition ${active ? 'accent-soft-box' : ''}">
+                      <div class="flex items-center gap-3 min-w-0">
+                        <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); color: var(--text-secondary)">
+                          <i data-lucide="${p.icon}" class="w-4 h-4"></i>
+                        </div>
+                        <div class="min-w-0">
+                          <p class="text-sm font-semibold">${p.id}</p>
+                          <p class="text-xs leading-snug" style="color: var(--text-secondary)">${p.desc}</p>
+                        </div>
+                      </div>
+                      <span class="w-5 h-5 rounded-md border flex items-center justify-center shrink-0" style="border-color: ${active ? 'var(--accent)' : 'var(--border-strong)'}; color: var(--accent)">
+                        ${active ? '<i data-lucide="square" class="w-3 h-3 fill-current"></i>' : ''}
+                      </span>
+                    </button>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+        </div>
+      `;
+
+      lucide.createIcons();
+
+      document.getElementById('settings-back-btn').addEventListener('click', () => {
+        state.settingsPage = 'browser';
+        renderSettings();
+      });
+
+      document.getElementById('sw-ad-blocking').addEventListener('click', () => {
+        bs.adBlocking = !bs.adBlocking;
+        renderBrowserPopupsPage();
+      });
+
+      document.getElementById('btn-filter-lists').addEventListener('click', () => {
+        showToast(`${bs.filterListsCount} built-in filter lists active`);
+      });
+
+      document.getElementById('btn-allowed-sites').addEventListener('click', () => {
+        openModal({
+          title: 'Allowed sites',
+          subtitle: 'Sites where ads are allowed',
+          icon: 'globe',
+          bodyHtml: `
+            <form id="allow-site-form" class="flex gap-2">
+              <input id="allow-site-input" type="text" placeholder="example.com" class="flex-1 px-3 py-2 rounded-xl border text-xs focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+              <button type="submit" class="px-3.5 py-2 rounded-xl accent-solid text-xs font-bold">Add</button>
+            </form>
+            ${
+              bs.allowedSites.length
+                ? `<div class="space-y-1.5">${bs.allowedSites
+                    .map(
+                      (site, idx) => `<div class="flex items-center justify-between px-3 py-2 rounded-xl text-xs" style="background: var(--bg-surface-2)">
+                        <span>${escapeHtml(site)}</span>
+                        <button type="button" data-del-asite="${idx}" style="color: var(--text-secondary)">&times;</button>
+                      </div>`
+                    )
+                    .join('')}</div>`
+                : `<p class="text-xs text-center py-2" style="color: var(--text-secondary)">No allowed sites</p>`
+            }
+          `,
+          onMount: () => {
+            document.getElementById('allow-site-form').addEventListener('submit', (e) => {
+              e.preventDefault();
+              const v = document.getElementById('allow-site-input').value.trim();
+              if (!v) return;
+              bs.allowedSites.push(v);
+              closeModal();
+              document.getElementById('btn-allowed-sites').click();
+              renderBrowserPopupsPage();
+            });
+            document.querySelectorAll('[data-del-asite]').forEach((b) => {
+              b.addEventListener('click', () => {
+                bs.allowedSites.splice(Number(b.dataset.delAsite), 1);
+                closeModal();
+                renderBrowserPopupsPage();
+              });
+            });
+          }
+        });
+      });
+
+      document.querySelectorAll('[data-pop-pol]').forEach((b) => {
+        b.addEventListener('click', () => {
+          bs.popupPolicy = b.dataset.popPol;
+          renderBrowserPopupsPage();
+        });
+      });
+    }
+
+    // 5) Browser -> More Sub-page (`1000056600.jpg`, `1000056601.jpg`)
+    function renderBrowserMorePage() {
+      const bs = state.settings.browser;
+      const minSizes = ['256 KB', '512 KB', '1 MB', '2 MB', '5 MB', '10 MB', '25 MB', '50 MB', 'Custom'];
+      const cats = ['Video', 'All', 'Image', 'Audio'];
+      const main = document.getElementById('main-content');
+
+      main.innerHTML = `
+        ${renderSettingsSubHeader('More', 'browser')}
+        <div class="px-5 pt-4 space-y-5 pb-6">
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Found files</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Hide small files in Find videos</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Hides video and audio under ${escapeHtml(bs.minVideoFileSize)} and images under 50 KB in the list of found files.</p>
+                </div>
+                ${switchHtml('sw-hide-small-fv', bs.hideSmallFilesInFindVideos)}
+              </div>
+
+              <div class="p-4 space-y-2.5">
+                <p class="text-sm font-medium">Minimum video &amp; file size</p>
+                <p class="text-xs leading-relaxed" style="color: var(--text-secondary)">Current threshold: ${escapeHtml(bs.minVideoFileSize)}. Files below this size are hidden when filtering is on.</p>
+                <div class="flex flex-wrap gap-2 pt-1">
+                  ${minSizes
+                    .map((sz) => {
+                      const active = bs.minVideoFileSize === sz;
+                      return `<button type="button" data-min-sz="${sz}" class="px-3.5 py-1.5 rounded-full border text-xs font-semibold transition ${active ? 'accent-soft-box' : ''}" style="${active ? 'color: var(--text-primary)' : 'background: var(--bg-surface-2); border-color: var(--border-subtle); color: var(--text-secondary)'}">${sz}</button>`;
+                    })
+                    .join('')}
+                </div>
+              </div>
+
+              <div class="p-4 space-y-2.5">
+                <p class="text-sm font-medium">Default category in Files</p>
+                <p class="text-xs leading-relaxed" style="color: var(--text-secondary)">Initial filter selected when opening detected page files.</p>
+                <div class="flex flex-wrap gap-2 pt-1">
+                  ${cats
+                    .map((c) => {
+                      const active = bs.defaultFilesCategory === c;
+                      return `<button type="button" data-def-cat="${c}" class="px-4 py-1.5 rounded-full border text-xs font-semibold transition ${active ? 'accent-soft-box' : ''}" style="${active ? 'color: var(--text-primary)' : 'background: var(--bg-surface-2); border-color: var(--border-subtle); color: var(--text-secondary)'}">${c}</button>`;
+                    })
+                    .join('')}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Security</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Cloudflare DNS (1.1.1.1)</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Resolves browser pages and downloads using encrypted Cloudflare 1.1.1.1 DNS.</p>
+                </div>
+                ${switchHtml('sw-more-cf', bs.cloudflareDns)}
+              </div>
+
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Try https first</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Opens the secure version of a site when there is one.</p>
+                </div>
+                ${switchHtml('sw-more-https', bs.tryHttpsFirst)}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Navigation</p>
+            <div class="bento-card rounded-3xl p-4 flex items-center justify-between gap-3">
+              <div class="pr-2">
+                <p class="text-sm font-medium">Pull to refresh page</p>
+                <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Swipe down at the top of a web page in Browser to reload it.</p>
+              </div>
+              ${switchHtml('sw-more-ptr', bs.pullToRefresh)}
+            </div>
+          </div>
+
+          <div>
+            <p class="text-xs font-semibold mb-2 px-1" style="color: var(--text-secondary)">Video &amp; fullscreen</p>
+            <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Auto-rotate fullscreen video</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Follow phone orientation in fullscreen (portrait stays portrait, landscape rotates).</p>
+                </div>
+                ${switchHtml('sw-more-rot', bs.autoRotateFullscreen)}
+              </div>
+
+              <div class="p-4 flex items-center justify-between gap-3">
+                <div class="pr-2">
+                  <p class="text-sm font-medium">Smart video orientation</p>
+                  <p class="text-xs mt-0.5 leading-relaxed" style="color: var(--text-secondary)">Automatically open landscape videos in landscape and portrait videos in portrait.</p>
+                </div>
+                ${switchHtml('sw-more-smart', bs.smartVideoOrientation)}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      lucide.createIcons();
+
+      document.getElementById('settings-back-btn').addEventListener('click', () => {
+        state.settingsPage = 'browser';
+        renderSettings();
+      });
+
+      document.getElementById('sw-hide-small-fv').addEventListener('click', () => {
+        bs.hideSmallFilesInFindVideos = !bs.hideSmallFilesInFindVideos;
+        state.browser.hideSmallFiles = bs.hideSmallFilesInFindVideos;
+        renderBrowserMorePage();
+      });
+
+      document.querySelectorAll('[data-min-sz]').forEach((b) => {
+        b.addEventListener('click', () => {
+          bs.minVideoFileSize = b.dataset.minSz;
+          renderBrowserMorePage();
+        });
+      });
+
+      document.querySelectorAll('[data-def-cat]').forEach((b) => {
+        b.addEventListener('click', () => {
+          bs.defaultFilesCategory = b.dataset.defCat;
+          state.browser.filesFilter = bs.defaultFilesCategory;
+          renderBrowserMorePage();
+        });
+      });
+
+      document.getElementById('sw-more-cf').addEventListener('click', () => {
+        bs.cloudflareDns = !bs.cloudflareDns;
+        renderBrowserMorePage();
+      });
+
+      document.getElementById('sw-more-https').addEventListener('click', () => {
+        bs.tryHttpsFirst = !bs.tryHttpsFirst;
+        renderBrowserMorePage();
+      });
+
+      document.getElementById('sw-more-ptr').addEventListener('click', () => {
+        bs.pullToRefresh = !bs.pullToRefresh;
+        renderBrowserMorePage();
+      });
+
+      document.getElementById('sw-more-rot').addEventListener('click', () => {
+        bs.autoRotateFullscreen = !bs.autoRotateFullscreen;
+        renderBrowserMorePage();
+      });
+
+      document.getElementById('sw-more-smart').addEventListener('click', () => {
+        bs.smartVideoOrientation = !bs.smartVideoOrientation;
+        renderBrowserMorePage();
+      });
+    }
+
+    // Main Settings Catalog
+    function getSettingsCatalog() {
+      const s = state.settings;
+      const onSources = s.searchSources.filter((x) => x.enabled).length;
+
+      return [
+        {
+          section: 'App',
+          items: [
+            { id: 'about', label: 'About', icon: 'info', value: s.about.version },
+            { id: 'updates', label: 'Updates', icon: 'download', value: s.updates.frequency },
+            { id: 'stats', label: 'Stats', icon: 'layout-grid', value: 'Your downloads, by...' },
+            { id: 'tips', label: 'Tips', icon: 'lightbulb', value: 'Guides to what UDM...' }
+          ]
+        },
+        {
+          section: 'General',
+          items: [
+            { id: 'appearance', label: 'Appearance', icon: 'palette', value: `${s.appearance.mode} \u00b7 ${s.appearance.accent}` },
+            { id: 'assistant', label: 'Assistant', icon: 'sparkles', value: `${s.assistant.mode} \u00b7 ${s.assistant.enabled ? 'On' : 'Off'}` },
+            {
+              id: 'browser',
+              label: 'Browser',
+              icon: 'globe',
+              value: `${s.browser.searchEngine} \u00b7 ${s.browser.textSizePct}%`
+            },
+            { id: 'notifications', label: 'Notifications', icon: 'bell', value: s.notifications.enabled ? 'On' : 'Off' },
+            { id: 'backup', label: 'Backup and restore', icon: 'upload', value: s.backup.includeDownloads ? 'Settings and downl...' : 'Settings only' }
+          ]
+        },
+        {
+          section: 'Finding things',
+          items: [
+            { id: 'search_sources', label: 'Search sources', icon: 'search', value: `${onSources} on` },
+            { id: 'auto_download', label: 'Auto-download', icon: 'rss', value: s.autoDownload.enabled ? 'On' : 'Off' },
+            { id: 'subtitles', label: 'Subtitles', icon: 'captions', value: s.subtitles.enabled ? 'On' : 'Off' }
+          ]
+        },
+        {
+          section: 'Transfers',
+          items: [
+            { id: 'adding_finishing', label: 'Adding and finishing', icon: 'folder-plus', value: `${s.addingAndFinishing.parts} parts \u00b7 ${s.addingAndFinishing.chunks} chunks` },
+            { id: 'video_sites', label: 'Video sites', icon: 'video', value: `${s.videoSites.mode} \u00b7 ${s.videoSites.quality}` },
+            { id: 'speed_slots', label: 'Speed and slots', icon: 'gauge', value: `${s.speedAndSlots.speedLimit} \u00b7 ${s.speedAndSlots.maxConcurrent} at a ti...` },
+            { id: 'storage', label: 'Storage', icon: 'folder', value: s.storage.path },
+            { id: 'scheduling', label: 'Scheduling', icon: 'clock', value: s.scheduling.enabled ? `${s.scheduling.startTime}\u2013${s.scheduling.endTime}` : 'Off' },
+            { id: 'watches', label: 'Watches', icon: 'calendar', value: s.watches.items.length ? `${s.watches.items.length} active` : 'None' }
+          ]
+        },
+        {
+          section: 'Network and power',
+          items: [
+            { id: 'network', label: 'Network', icon: 'wifi', value: s.network.mode },
+            { id: 'power', label: 'Power', icon: 'battery', value: `Pause below ${s.power.pauseBelowPct}%` }
+          ]
+        }
+      ];
+    }
+
+    function openSettingModal(id) {
+      if (id === 'appearance') {
+        state.settingsPage = 'appearance';
+        renderSettings();
+        return;
+      }
+      if (id === 'browser') {
+        state.settingsPage = 'browser';
+        renderSettings();
+        return;
+      }
+
+      const s = state.settings;
+
+      if (id === 'about') {
+        openModal({
+          title: 'About UDM',
+          subtitle: `Version ${s.about.version} (Build ${s.about.build})`,
+          icon: 'info',
+          bodyHtml: `
+            <div class="p-4 rounded-2xl border space-y-2 text-xs" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <div class="flex justify-between"><span style="color: var(--text-secondary)">App</span><span class="font-semibold">UDM Universal Download Manager</span></div>
+              <div class="flex justify-between"><span style="color: var(--text-secondary)">Version</span><span class="accent-text font-mono-num">${s.about.version}</span></div>
+              <div class="flex justify-between"><span style="color: var(--text-secondary)">Engine</span><span class="font-mono-num">Multi-part HTTP/S</span></div>
+            </div>
+          `
+        });
+      } else if (id === 'updates') {
+        const opts = ['Checks daily', 'Checks weekly', 'Manual only'];
+        openModal({
+          title: 'Updates',
+          subtitle: `Last checked: ${s.updates.lastChecked}`,
+          icon: 'download',
+          bodyHtml: `
+            <div class="space-y-2">
+              ${opts
+                .map(
+                  (opt) => `
+                  <button type="button" data-upd-opt="${opt}" class="w-full flex items-center justify-between p-3 rounded-2xl border transition ${s.updates.frequency === opt ? 'accent-soft-box' : ''}" style="${s.updates.frequency === opt ? '' : 'background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary)'}">
+                    <span class="text-sm font-medium">${opt}</span>
+                    ${s.updates.frequency === opt ? '<i data-lucide="check" class="w-4 h-4 accent-text"></i>' : ''}
+                  </button>`
+                )
+                .join('')}
+            </div>
+            <button id="btn-check-now" type="button" class="w-full py-2.5 rounded-2xl accent-solid text-xs font-bold mt-2">Check for updates now</button>
+          `,
+          onMount: () => {
+            lucide.createIcons();
+            document.querySelectorAll('[data-upd-opt]').forEach((b) => {
+              b.addEventListener('click', () => {
+                s.updates.frequency = b.dataset.updOpt;
+                closeModal();
+                renderSettings();
+              });
+            });
+            document.getElementById('btn-check-now').addEventListener('click', () => {
+              s.updates.lastChecked = 'Just now';
+              closeModal();
+              renderSettings();
+              showToast('UDM 1.5 is up to date');
+            });
+          }
+        });
+      } else if (id === 'stats') {
+        const finished = state.transfers.filter((t) => t.status === 'Finished').length;
+        openModal({
+          title: 'Stats',
+          subtitle: 'Your downloads, by volume & speed',
+          icon: 'layout-grid',
+          bodyHtml: `
+            <div class="grid grid-cols-3 gap-2.5">
+              <div class="p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <p class="text-[11px]" style="color: var(--text-secondary)">TOTAL</p>
+                <p class="text-base font-bold accent-text font-mono-num mt-1">${s.stats.totalDownloadedGB} GB</p>
+              </div>
+              <div class="p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <p class="text-[11px]" style="color: var(--text-secondary)">COMPLETED</p>
+                <p class="text-base font-bold font-mono-num mt-1">${s.stats.completedCount + finished}</p>
+              </div>
+              <div class="p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <p class="text-[11px]" style="color: var(--text-secondary)">AVG SPEED</p>
+                <p class="text-base font-bold font-mono-num mt-1">${s.stats.avgSpeedMBps} MB/s</p>
+              </div>
+            </div>
+          `
+        });
+      } else if (id === 'tips') {
+        openModal({
+          title: 'Tips',
+          subtitle: 'Guides to what UDM can do',
+          icon: 'lightbulb',
+          bodyHtml: `
+            <div class="space-y-2.5 text-xs" style="color: var(--text-secondary)">
+              <div class="p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <p class="font-semibold mb-1" style="color: var(--text-primary)">Multi-part acceleration</p>
+                <p>Increase parts &amp; chunks in Transfers settings for faster direct HTTP downloads.</p>
+              </div>
+              <div class="p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <p class="font-semibold mb-1" style="color: var(--text-primary)">Built-in ad-free Browser</p>
+                <p>Browse pages with ads &amp; pop-ups blocked and bookmark pages from the page menu.</p>
+              </div>
+            </div>
+          `
+        });
+      } else if (id === 'assistant') {
+        openModal({
+          title: 'Assistant',
+          subtitle: `${s.assistant.mode} · ${s.assistant.enabled ? 'On' : 'Off'}`,
+          icon: 'sparkles',
+          bodyHtml: `
+            <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <div>
+                <p class="text-sm font-semibold">Enable Assistant</p>
+                <p class="text-xs" style="color: var(--text-secondary)">Smart link &amp; filename suggestions</p>
+              </div>
+              ${switchHtml('sw-assistant', s.assistant.enabled)}
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('sw-assistant').addEventListener('click', () => {
+              s.assistant.enabled = !s.assistant.enabled;
+              openSettingModal('assistant');
+              renderSettings();
+            });
+          }
+        });
+      } else if (id === 'notifications') {
+        openModal({
+          title: 'Notifications',
+          subtitle: s.notifications.enabled ? 'On' : 'Off',
+          icon: 'bell',
+          bodyHtml: `
+            <div class="space-y-2.5">
+              <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <span class="text-sm font-medium">Allow notifications</span>
+                ${switchHtml('sw-notif', s.notifications.enabled)}
+              </div>
+              <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <span class="text-sm font-medium">Download completed</span>
+                ${switchHtml('sw-notif-done', s.notifications.onComplete)}
+              </div>
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('sw-notif').addEventListener('click', () => {
+              s.notifications.enabled = !s.notifications.enabled;
+              openSettingModal('notifications');
+              renderSettings();
+            });
+            document.getElementById('sw-notif-done').addEventListener('click', () => {
+              s.notifications.onComplete = !s.notifications.onComplete;
+              openSettingModal('notifications');
+              renderSettings();
+            });
+          }
+        });
+      } else if (id === 'backup') {
+        openModal({
+          title: 'Backup and restore',
+          subtitle: `Last backup: ${s.backup.lastBackup}`,
+          icon: 'upload',
+          bodyHtml: `
+            <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <span class="text-sm font-medium">Include downloads list</span>
+              ${switchHtml('sw-bkp-dl', s.backup.includeDownloads)}
+            </div>
+            <div class="grid grid-cols-2 gap-2 pt-1">
+              <button id="btn-export-bkp" type="button" class="py-2.5 rounded-xl accent-solid text-xs font-bold">Export backup</button>
+              <button id="btn-restore-bkp" type="button" class="py-2.5 rounded-xl text-xs font-semibold" style="background: var(--bg-surface-2)">Restore</button>
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('sw-bkp-dl').addEventListener('click', () => {
+              s.backup.includeDownloads = !s.backup.includeDownloads;
+              openSettingModal('backup');
+              renderSettings();
+            });
+            document.getElementById('btn-export-bkp').addEventListener('click', () => {
+              s.backup.lastBackup = 'Just now';
+              closeModal();
+              renderSettings();
+              showToast('Backup exported');
+            });
+            document.getElementById('btn-restore-bkp').addEventListener('click', () => {
+              closeModal();
+              showToast('Settings restored');
+            });
+          }
+        });
+      } else if (id === 'search_sources') {
+        openModal({
+          title: 'Search sources',
+          subtitle: `${s.searchSources.filter((x) => x.enabled).length} of ${s.searchSources.length} enabled`,
+          icon: 'search',
+          bodyHtml: `
+            <div class="space-y-2">
+              ${s.searchSources
+                .map(
+                  (src, idx) => `
+                  <div class="flex items-center justify-between p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                    <span class="text-sm font-medium">${escapeHtml(src.name)}</span>
+                    ${switchHtml(`sw-src-${idx}`, src.enabled)}
+                  </div>`
+                )
+                .join('')}
+            </div>
+          `,
+          onMount: () => {
+            s.searchSources.forEach((src, idx) => {
+              document.getElementById(`sw-src-${idx}`).addEventListener('click', () => {
+                src.enabled = !src.enabled;
+                openSettingModal('search_sources');
+                renderSettings();
+              });
+            });
+          }
+        });
+      } else if (id === 'auto_download') {
+        openModal({
+          title: 'Auto-download',
+          subtitle: s.autoDownload.enabled ? 'On' : 'Off',
+          icon: 'rss',
+          bodyHtml: `
+            <div class="space-y-2.5">
+              <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <span class="text-sm font-medium">Enable auto-download</span>
+                ${switchHtml('sw-autodl', s.autoDownload.enabled)}
+              </div>
+              <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <span class="text-sm font-medium">Wi-Fi only</span>
+                ${switchHtml('sw-autodl-wifi', s.autoDownload.wifiOnly)}
+              </div>
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('sw-autodl').addEventListener('click', () => {
+              s.autoDownload.enabled = !s.autoDownload.enabled;
+              openSettingModal('auto_download');
+              renderSettings();
+            });
+            document.getElementById('sw-autodl-wifi').addEventListener('click', () => {
+              s.autoDownload.wifiOnly = !s.autoDownload.wifiOnly;
+              openSettingModal('auto_download');
+              renderSettings();
+            });
+          }
+        });
+      } else if (id === 'subtitles') {
+        const langs = ['English (EN)', 'Urdu (UR)', 'Spanish (ES)', 'Arabic (AR)'];
+        openModal({
+          title: 'Subtitles',
+          subtitle: `${s.subtitles.enabled ? 'On' : 'Off'} · ${s.subtitles.language}`,
+          icon: 'captions',
+          bodyHtml: `
+            <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <span class="text-sm font-medium">Fetch subtitles automatically</span>
+              ${switchHtml('sw-sub', s.subtitles.enabled)}
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              ${langs
+                .map(
+                  (l) => `<button type="button" data-sub-lang="${l}" class="py-2 px-3 rounded-xl border text-xs font-medium ${s.subtitles.language === l ? 'accent-soft-box' : ''}" style="${s.subtitles.language === l ? '' : 'background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary)'}">${l}</button>`
+                )
+                .join('')}
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('sw-sub').addEventListener('click', () => {
+              s.subtitles.enabled = !s.subtitles.enabled;
+              openSettingModal('subtitles');
+              renderSettings();
+            });
+            document.querySelectorAll('[data-sub-lang]').forEach((b) => {
+              b.addEventListener('click', () => {
+                s.subtitles.language = b.dataset.subLang;
+                openSettingModal('subtitles');
+                renderSettings();
+              });
+            });
+          }
+        });
+      } else if (id === 'adding_finishing') {
+        openModal({
+          title: 'Adding and finishing',
+          subtitle: `${s.addingAndFinishing.parts} parts · ${s.addingAndFinishing.chunks} chunks`,
+          icon: 'folder-plus',
+          bodyHtml: `
+            <div class="space-y-3">
+              <div class="p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <div class="flex justify-between text-xs mb-2">
+                  <span class="font-medium">Download parts</span>
+                  <span class="accent-text font-mono-num font-bold">${s.addingAndFinishing.parts}</span>
+                </div>
+                <input id="rng-parts" type="range" min="1" max="16" value="${s.addingAndFinishing.parts}" class="w-full" style="accent-color: var(--accent)" />
+              </div>
+              <div class="p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <div class="flex justify-between text-xs mb-2">
+                  <span class="font-medium">Concurrent chunks</span>
+                  <span class="accent-text font-mono-num font-bold">${s.addingAndFinishing.chunks}</span>
+                </div>
+                <input id="rng-chunks" type="range" min="1" max="12" value="${s.addingAndFinishing.chunks}" class="w-full" style="accent-color: var(--accent)" />
+              </div>
+              <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <span class="text-sm font-medium">Auto-retry failed parts</span>
+                ${switchHtml('sw-retry', s.addingAndFinishing.autoRetry)}
+              </div>
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('rng-parts').addEventListener('input', (e) => {
+              s.addingAndFinishing.parts = Number(e.target.value);
+              openSettingModal('adding_finishing');
+              renderSettings();
+            });
+            document.getElementById('rng-chunks').addEventListener('input', (e) => {
+              s.addingAndFinishing.chunks = Number(e.target.value);
+              openSettingModal('adding_finishing');
+              renderSettings();
+            });
+            document.getElementById('sw-retry').addEventListener('click', () => {
+              s.addingAndFinishing.autoRetry = !s.addingAndFinishing.autoRetry;
+              openSettingModal('adding_finishing');
+              renderSettings();
+            });
+          }
+        });
+      } else if (id === 'video_sites') {
+        const quals = ['2160p', '1080p', '720p', '480p'];
+        openModal({
+          title: 'Video sites',
+          subtitle: `${s.videoSites.mode} · ${s.videoSites.quality}`,
+          icon: 'video',
+          bodyHtml: `
+            <div class="grid grid-cols-2 gap-2">
+              ${['Video', 'Audio']
+                .map(
+                  (m) => `<button type="button" data-vmode="${m}" class="py-2.5 rounded-xl border text-xs font-semibold ${s.videoSites.mode === m ? 'accent-soft-box' : ''}" style="${s.videoSites.mode === m ? '' : 'background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary)'}">${m}</button>`
+                )
+                .join('')}
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              ${quals
+                .map(
+                  (q) => `<button type="button" data-vqual="${q}" class="py-2.5 rounded-xl border text-xs font-semibold font-mono-num ${s.videoSites.quality === q ? 'accent-soft-box' : ''}" style="${s.videoSites.quality === q ? '' : 'background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary)'}">${q}</button>`
+                )
+                .join('')}
+            </div>
+          `,
+          onMount: () => {
+            document.querySelectorAll('[data-vmode]').forEach((b) => {
+              b.addEventListener('click', () => {
+                s.videoSites.mode = b.dataset.vmode;
+                openSettingModal('video_sites');
+                renderSettings();
+              });
+            });
+            document.querySelectorAll('[data-vqual]').forEach((b) => {
+              b.addEventListener('click', () => {
+                s.videoSites.quality = b.dataset.vqual;
+                openSettingModal('video_sites');
+                renderSettings();
+              });
+            });
+          }
+        });
+
+      } else if (id === 'speed_slots') {
+        const limits = ['Unlimited', '10 MB/s', '5 MB/s', '2 MB/s'];
+        openModal({
+          title: 'Speed and slots',
+          subtitle: `${s.speedAndSlots.speedLimit} · ${s.speedAndSlots.maxConcurrent} at a time`,
+          icon: 'gauge',
+          bodyHtml: `
+            <div class="grid grid-cols-2 gap-2">
+              ${limits
+                .map(
+                  (l) => `<button type="button" data-slim="${l}" class="py-2.5 rounded-xl border text-xs font-semibold ${s.speedAndSlots.speedLimit === l ? 'accent-soft-box' : ''}" style="${s.speedAndSlots.speedLimit === l ? '' : 'background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary)'}">${l}</button>`
+                )
+                .join('')}
+            </div>
+            <div class="p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <div class="flex justify-between text-xs mb-2">
+                <span class="font-medium">Concurrent transfers</span>
+                <span class="accent-text font-mono-num font-bold">${s.speedAndSlots.maxConcurrent}</span>
+              </div>
+              <input id="rng-slots" type="range" min="1" max="8" value="${s.speedAndSlots.maxConcurrent}" class="w-full" style="accent-color: var(--accent)" />
+            </div>
+          `,
+          onMount: () => {
+            document.querySelectorAll('[data-slim]').forEach((b) => {
+              b.addEventListener('click', () => {
+                s.speedAndSlots.speedLimit = b.dataset.slim;
+                openSettingModal('speed_slots');
+                renderSettings();
+              });
+            });
+            document.getElementById('rng-slots').addEventListener('input', (e) => {
+              s.speedAndSlots.maxConcurrent = Number(e.target.value);
+              openSettingModal('speed_slots');
+              renderSettings();
+            });
+          }
+        });
+      } else if (id === 'storage') {
+        const paths = ['Download/UDM', 'Download/Media', 'SDCard/UDM'];
+        openModal({
+          title: 'Storage',
+          subtitle: s.storage.path,
+          icon: 'folder',
+          bodyHtml: `
+            <div class="space-y-2">
+              ${paths
+                .map(
+                  (p) => `<button type="button" data-spath="${p}" class="w-full flex items-center justify-between p-3 rounded-2xl border text-xs font-mono-num ${s.storage.path === p ? 'accent-soft-box' : ''}" style="${s.storage.path === p ? '' : 'background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary)'}"><span>${p}</span>${s.storage.path === p ? '<i data-lucide="check" class="w-4 h-4 accent-text"></i>' : ''}</button>`
+                )
+                .join('')}
+            </div>
+          `,
+          onMount: () => {
+            lucide.createIcons();
+            document.querySelectorAll('[data-spath]').forEach((b) => {
+              b.addEventListener('click', () => {
+                s.storage.path = b.dataset.spath;
+                openSettingModal('storage');
+                renderSettings();
+              });
+            });
+          }
+        });
+      } else if (id === 'scheduling') {
+        openModal({
+          title: 'Scheduling',
+          subtitle: s.scheduling.enabled ? `${s.scheduling.startTime} – ${s.scheduling.endTime}` : 'Off',
+          icon: 'clock',
+          bodyHtml: `
+            <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <span class="text-sm font-medium">Enable download schedule</span>
+              ${switchHtml('sw-sched', s.scheduling.enabled)}
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div class="p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <label class="block text-[11px] mb-1" style="color: var(--text-secondary)">Start</label>
+                <input id="sched-start" type="time" value="${s.scheduling.startTime}" class="w-full bg-transparent text-sm font-mono-num focus:outline-none" />
+              </div>
+              <div class="p-3 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+                <label class="block text-[11px] mb-1" style="color: var(--text-secondary)">End</label>
+                <input id="sched-end" type="time" value="${s.scheduling.endTime}" class="w-full bg-transparent text-sm font-mono-num focus:outline-none" />
+              </div>
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('sw-sched').addEventListener('click', () => {
+              s.scheduling.enabled = !s.scheduling.enabled;
+              openSettingModal('scheduling');
+              renderSettings();
+            });
+            document.getElementById('sched-start').addEventListener('change', (e) => {
+              s.scheduling.startTime = e.target.value;
+              renderSettings();
+            });
+            document.getElementById('sched-end').addEventListener('change', (e) => {
+              s.scheduling.endTime = e.target.value;
+              renderSettings();
+            });
+          }
+        });
+      } else if (id === 'watches') {
+        openModal({
+          title: 'Watches',
+          subtitle: s.watches.items.length ? `${s.watches.items.length} active` : 'None',
+          icon: 'calendar',
+          bodyHtml: `
+            <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <span class="text-sm font-medium">Clipboard link monitor</span>
+              ${switchHtml('sw-clip', s.watches.clipboardWatch)}
+            </div>
+            <form id="watch-form" class="flex gap-2">
+              <input id="watch-url" type="text" placeholder="Add feed or folder watch..." class="flex-1 px-3 py-2 rounded-xl border text-xs focus:outline-none" style="background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-primary)" />
+              <button type="submit" class="px-3.5 py-2 rounded-xl accent-solid text-xs font-bold">Add</button>
+            </form>
+            ${
+              s.watches.items.length
+                ? `<div class="space-y-1.5">${s.watches.items
+                    .map(
+                      (w, i) => `<div class="flex items-center justify-between px-3 py-2 rounded-xl text-xs" style="background: var(--bg-surface-2)">
+                        <span class="truncate">${escapeHtml(w)}</span>
+                        <button type="button" data-del-watch="${i}" class="ml-2" style="color: var(--text-secondary)">&times;</button>
+                      </div>`
+                    )
+                    .join('')}</div>`
+                : `<p class="text-xs text-center py-2" style="color: var(--text-secondary)">No active watches</p>`
+            }
+          `,
+          onMount: () => {
+            document.getElementById('sw-clip').addEventListener('click', () => {
+              s.watches.clipboardWatch = !s.watches.clipboardWatch;
+              openSettingModal('watches');
+              renderSettings();
+            });
+            document.getElementById('watch-form').addEventListener('submit', (e) => {
+              e.preventDefault();
+              const v = document.getElementById('watch-url').value.trim();
+              if (!v) return;
+              s.watches.items.push(v);
+              openSettingModal('watches');
+              renderSettings();
+            });
+            document.querySelectorAll('[data-del-watch]').forEach((b) => {
+              b.addEventListener('click', () => {
+                s.watches.items.splice(Number(b.dataset.delWatch), 1);
+                openSettingModal('watches');
+                renderSettings();
+              });
+            });
+          }
+        });
+      } else if (id === 'network') {
+        const modes = ['Any network', 'Wi-Fi only', 'Unmetered only'];
+        openModal({
+          title: 'Network',
+          subtitle: s.network.mode,
+          icon: 'wifi',
+          bodyHtml: `
+            <div class="space-y-2">
+              ${modes
+                .map(
+                  (m) => `<button type="button" data-nmode="${m}" class="w-full flex items-center justify-between p-3 rounded-2xl border text-sm font-medium ${s.network.mode === m ? 'accent-soft-box' : ''}" style="${s.network.mode === m ? '' : 'background: var(--bg-input); border-color: var(--border-subtle); color: var(--text-secondary)'}"><span>${m}</span>${s.network.mode === m ? '<i data-lucide="check" class="w-4 h-4 accent-text"></i>' : ''}</button>`
+                )
+                .join('')}
+            </div>
+          `,
+          onMount: () => {
+            lucide.createIcons();
+            document.querySelectorAll('[data-nmode]').forEach((b) => {
+              b.addEventListener('click', () => {
+                s.network.mode = b.dataset.nmode;
+                openSettingModal('network');
+                renderSettings();
+              });
+            });
+          }
+        });
+      } else if (id === 'power') {
+        openModal({
+          title: 'Power',
+          subtitle: `Pause below ${s.power.pauseBelowPct}%`,
+          icon: 'battery',
+          bodyHtml: `
+            <div class="p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <div class="flex justify-between text-xs mb-2">
+                <span class="font-medium">Pause transfers below battery</span>
+                <span class="accent-text font-mono-num font-bold">${s.power.pauseBelowPct}%</span>
+              </div>
+              <input id="rng-batt" type="range" min="5" max="50" step="5" value="${s.power.pauseBelowPct}" class="w-full" style="accent-color: var(--accent)" />
+            </div>
+            <div class="flex items-center justify-between p-3.5 rounded-2xl border" style="background: var(--bg-input); border-color: var(--border-subtle)">
+              <span class="text-sm font-medium">Download only while charging</span>
+              ${switchHtml('sw-charge', s.power.onlyWhenCharging)}
+            </div>
+          `,
+          onMount: () => {
+            document.getElementById('rng-batt').addEventListener('input', (e) => {
+              s.power.pauseBelowPct = Number(e.target.value);
+              openSettingModal('power');
+              renderSettings();
+            });
+            document.getElementById('sw-charge').addEventListener('click', () => {
+              s.power.onlyWhenCharging = !s.power.onlyWhenCharging;
+              openSettingModal('power');
+              renderSettings();
+            });
+          }
+        });
+      }
+    }
+
+    function renderSettings() {
+      if (state.settingsPage === 'appearance') return renderAppearancePage();
+      if (state.settingsPage === 'browser') return renderBrowserSettingsPage();
+      if (state.settingsPage === 'browser_general') return renderBrowserGeneralPage();
+      if (state.settingsPage === 'browser_popups') return renderBrowserPopupsPage();
+      if (state.settingsPage === 'browser_more') return renderBrowserMorePage();
+
+      const main = document.getElementById('main-content');
+      const catalog = getSettingsCatalog();
+      const q = state.settingsSearchQuery.trim().toLowerCase();
+
+      const filteredCatalog = catalog
+        .map((group) => ({
+          ...group,
+          items: group.items.filter(
+            (item) =>
+              !q ||
+              item.label.toLowerCase().includes(q) ||
+              item.value.toLowerCase().includes(q) ||
+              group.section.toLowerCase().includes(q)
+          )
+        }))
+        .filter((group) => group.items.length > 0);
+
+      main.innerHTML = `
+        <header class="px-5 pt-6 pb-3">
+          <h1 class="text-xl font-extrabold tracking-[0.12em]">SETTINGS<span class="accent-text">.</span></h1>
+          <div class="mt-3.5 flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bento-card transition">
+            <i data-lucide="search" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+            <input id="settings-search" type="text" value="${escapeHtml(state.settingsSearchQuery)}" placeholder="Search settings" class="w-full bg-transparent text-sm focus:outline-none" style="color: var(--text-primary)" />
+            ${
+              state.settingsSearchQuery
+                ? `<button id="clear-settings-search" type="button" style="color: var(--text-secondary)"><i data-lucide="x" class="w-4 h-4"></i></button>`
+                : ''
+            }
+          </div>
+        </header>
+
+        <div class="px-5 space-y-4 pb-4">
+          ${
+            filteredCatalog.length === 0
+              ? `<div class="bento-card rounded-2xl p-6 text-center text-sm" style="color: var(--text-secondary)">No matching settings found.</div>`
+              : filteredCatalog
+                  .map(
+                    (group) => `
+                  <div>
+                    <h2 class="text-xs font-semibold px-1 mb-2" style="color: var(--text-secondary)">${escapeHtml(group.section)}</h2>
+                    <div class="bento-card rounded-3xl overflow-hidden hairline-divide">
+                      ${group.items
+                        .map(
+                          (item) => `
+                          <button type="button" data-setting-id="${item.id}" class="w-full flex items-center justify-between gap-3 px-4 py-3 transition text-left">
+                            <div class="flex items-center gap-3 min-w-0">
+                              <div class="w-8 h-8 rounded-xl border flex items-center justify-center shrink-0" style="background: var(--bg-surface-2); border-color: var(--border-subtle); color: var(--text-primary)">
+                                <i data-lucide="${item.icon}" class="w-4 h-4"></i>
+                              </div>
+                              <span class="text-sm font-medium truncate">${escapeHtml(item.label)}</span>
+                            </div>
+                            <div class="flex items-center gap-2 shrink-0 max-w-[46%]">
+                              <span class="text-xs truncate" style="color: var(--text-secondary)">${escapeHtml(item.value)}</span>
+                              <i data-lucide="chevron-right" class="w-4 h-4 shrink-0" style="color: var(--text-secondary)"></i>
+                            </div>
+                          </button>`
+                        )
+                        .join('')}
+                    </div>
+                  </div>`
+                  )
+                  .join('')
+          }
+        </div>
+      `;
+
+      lucide.createIcons();
+
+      const searchEl = document.getElementById('settings-search');
+      searchEl.addEventListener('input', (e) => {
+        state.settingsSearchQuery = e.target.value;
+        const pos = e.target.selectionStart;
+        renderSettings();
+        const nextInput = document.getElementById('settings-search');
+        nextInput.focus();
+        nextInput.setSelectionRange(pos, pos);
+      });
+
+      const clearBtn = document.getElementById('clear-settings-search');
+      if (clearBtn) {
+        clearBtn.addEventListener('click', () => {
+          state.settingsSearchQuery = '';
+          renderSettings();
+        });
+      }
+
+      document.querySelectorAll('[data-setting-id]').forEach((btn) => {
+        btn.addEventListener('click', () => openSettingModal(btn.dataset.settingId));
+      });
+    }
+
+    function render() {
+      applyThemeVariables();
+      updateNavUI();
+      if (state.activeTab === 'transfers') {
+        renderTransfers();
+      } else if (state.activeTab === 'browser') {
+        renderBrowser();
+      } else {
+        renderSettings();
+      }
+    }
+
+    render();
+  </script>
+</body>
+</html>
