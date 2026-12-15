@@ -1,0 +1,73 @@
+name: Build UDM APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: udm-android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager --install "platforms;android-36" "platforms;android-36-ext1" "build-tools;36.0.0"
+          yes | sdkmanager --licenses
+
+      - name: Generate temporary release signing keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "STORE_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/udm-release.jks" >> "$GITHUB_ENV"
+
+      - name: Create signing key
+        shell: bash
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$STORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            -alias upload \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=UDM Temporary CI Signing,O=UDM,C=PK"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build release APK
+        run: ./gradlew --no-daemon --stacktrace clean assembleRelease
+
+      - name: Run unit tests
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: UDM-release-APK
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
