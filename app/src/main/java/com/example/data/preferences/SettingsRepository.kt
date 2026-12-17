@@ -50,6 +50,18 @@ enum class PopupPolicy(val label: String) {
     ALWAYS_ALLOW("Always allow")
 }
 
+enum class ProtectionMode(val label: String, val description: String) {
+    STANDARD("Standard", "Balanced advertising, tracking, pop-up, and redirect protection."),
+    STRICT("Strict", "Aggressive ad/tracker blocking with stricter suspicious navigation rules."),
+    DISABLED("Disabled", "Protection turned off globally; use per-site settings as needed.")
+}
+
+enum class RedirectProtectionMode(val label: String, val description: String) {
+    STANDARD("Standard", "Intelligent detection with confirmation alert for suspicious redirects."),
+    STRICT("Strict", "More aggressive confirmation for unexpected JavaScript and cross-site redirects."),
+    DISABLED("Disabled", "Turn off redirect confirmation alerts; confirmed malware blocks remain active.")
+}
+
 data class CustomSearchEngine(
     val name: String,
     val urlTemplate: String
@@ -58,6 +70,27 @@ data class CustomSearchEngine(
 data class SearchSourceItem(
     val name: String,
     val enabled: Boolean
+)
+
+data class FilterListConfig(
+    val id: String,
+    val name: String,
+    val description: String,
+    val enabled: Boolean = true
+)
+
+val DEFAULT_FILTER_LISTS = listOf(
+    FilterListConfig("easylist", "EasyList", "Ads on most websites.", true),
+    FilterListConfig("ublock_filters", "uBlock Origin filters", "More ads and pop-ups that EasyList misses.", true),
+    FilterListConfig("adguard_mobile", "AdGuard Mobile & Base Ads", "Blocks mobile ad networks, app-install banners, and pop-ups.", true),
+    FilterListConfig("peter_lowe", "Peter Lowe's Ad & Tracking List", "Compact, high-precision host blocklist for ads and trackers.", true),
+    FilterListConfig("easyprivacy", "EasyPrivacy", "Trackers that follow you from site to site.", true),
+    FilterListConfig("ublock_privacy", "uBlock Origin privacy", "More trackers, and tracking added to links.", true),
+    FilterListConfig("ublock_badware", "uBlock Origin badware", "Sites known for scams and malware.", true),
+    FilterListConfig("ublock_annoyances", "uBlock Origin Annoyances", "Pop-up overlays, newsletter prompts, and floating boxes.", true),
+    FilterListConfig("ublock_unbreak", "uBlock Origin unbreak", "Lets through what sites need to work.", true),
+    FilterListConfig("ublock_quickfixes", "uBlock Origin quick fixes", "Fixes for sites the other lists break, often the same day.", true),
+    FilterListConfig("hagezi_pro", "HaGeZi Pro: trackers and telemetry", "Tracking, telemetry and ad servers that DNS blockers catch.", true)
 )
 
 data class UdmSettings(
@@ -93,9 +126,13 @@ data class UdmSettings(
     // Browser -> Privacy & Ads
     val privateBrowsingDefault: Boolean = false,
     val saveHistory: Boolean = true,
+    val protectionMode: ProtectionMode = ProtectionMode.STANDARD,
+    val redirectProtectionMode: RedirectProtectionMode = RedirectProtectionMode.STANDARD,
     val adBlocking: Boolean = true,
-    val filterListsCount: Int = 17,
+    val filterListsCount: Int = DEFAULT_FILTER_LISTS.size,
+    val filterLists: List<FilterListConfig> = DEFAULT_FILTER_LISTS,
     val allowedSites: List<String> = emptyList(),
+    val allowedRedirectPairs: Map<String, Set<String>> = emptyMap(),
     val popupPolicy: PopupPolicy = PopupPolicy.ASK_ME,
     val blockPopups: Boolean = true,
 
@@ -178,8 +215,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun exportJson(downloadsJson: JSONArray? = null): String {
         val current = getCurrent()
+        val sanitized = current.copy(vaultPin = "")
         val root = JSONObject()
-        root.put("settings", JSONObject(encodeSettings(current)))
+        root.put("settings", JSONObject(encodeSettings(sanitized)))
         if (downloadsJson != null && current.backupIncludeDownloads) {
             root.put("downloads", downloadsJson)
         }
@@ -253,9 +291,21 @@ class SettingsRepository(private val context: Context) {
         obj.put("startPageMode", s.startPageMode)
         obj.put("privateBrowsingDefault", s.privateBrowsingDefault)
         obj.put("saveHistory", s.saveHistory)
+        obj.put("protectionMode", s.protectionMode.name)
+        obj.put("redirectProtectionMode", s.redirectProtectionMode.name)
         obj.put("adBlocking", s.adBlocking)
-        obj.put("filterListsCount", s.filterListsCount)
+        obj.put("filterListsCount", s.filterLists.count { it.enabled })
+        obj.put("filterLists", JSONArray().apply {
+            s.filterLists.forEach {
+                put(JSONObject().put("id", it.id).put("enabled", it.enabled))
+            }
+        })
         obj.put("allowedSites", JSONArray(s.allowedSites))
+        obj.put("allowedRedirectPairs", JSONObject().apply {
+            s.allowedRedirectPairs.forEach { (src, targets) ->
+                put(src, JSONArray(targets.toList()))
+            }
+        })
         obj.put("popupPolicy", s.popupPolicy.name)
         obj.put("blockPopups", s.blockPopups)
         obj.put("hideSmallFilesInFindVideos", s.hideSmallFilesInFindVideos)
@@ -342,6 +392,39 @@ class SettingsRepository(private val context: Context) {
                 }
             }
 
+            val decodedFilterLists = if (o.has("filterLists")) {
+                val enabledById = mutableMapOf<String, Boolean>()
+                val arr = o.optJSONArray("filterLists")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        enabledById[item.optString("id")] = item.optBoolean("enabled", true)
+                    }
+                }
+                DEFAULT_FILTER_LISTS.map { def ->
+                    def.copy(enabled = enabledById[def.id] ?: def.enabled)
+                }
+            } else d.filterLists
+
+            val decodedRedirectPairs = buildMap<String, Set<String>> {
+                val pairsObj = o.optJSONObject("allowedRedirectPairs")
+                if (pairsObj != null) {
+                    val keys = pairsObj.keys()
+                    while (keys.hasNext()) {
+                        val src = keys.next()
+                        val arr = pairsObj.optJSONArray(src) ?: continue
+                        val targets = linkedSetOf<String>()
+                        for (i in 0 until arr.length()) {
+                            val t = arr.optString(i).trim().lowercase()
+                            if (t.isNotEmpty()) targets.add(t)
+                        }
+                        if (src.isNotBlank() && targets.isNotEmpty()) {
+                            put(src, targets)
+                        }
+                    }
+                }
+            }
+
             d.copy(
                 updateFrequency = o.optString("updateFrequency", d.updateFrequency),
                 lastCheckedUpdates = o.optString("lastCheckedUpdates", d.lastCheckedUpdates),
@@ -364,9 +447,17 @@ class SettingsRepository(private val context: Context) {
                 startPageMode = o.optString("startPageMode", d.startPageMode),
                 privateBrowsingDefault = o.optBoolean("privateBrowsingDefault", d.privateBrowsingDefault),
                 saveHistory = o.optBoolean("saveHistory", d.saveHistory),
+                protectionMode = runCatching { ProtectionMode.valueOf(o.optString("protectionMode")) }
+                    .getOrElse {
+                        if (o.has("adBlocking") && !o.optBoolean("adBlocking", true)) ProtectionMode.DISABLED else d.protectionMode
+                    },
+                redirectProtectionMode = runCatching { RedirectProtectionMode.valueOf(o.optString("redirectProtectionMode")) }
+                    .getOrDefault(d.redirectProtectionMode),
                 adBlocking = o.optBoolean("adBlocking", d.adBlocking),
-                filterListsCount = o.optInt("filterListsCount", d.filterListsCount),
+                filterListsCount = decodedFilterLists.count { it.enabled },
+                filterLists = decodedFilterLists,
                 allowedSites = allowed,
+                allowedRedirectPairs = decodedRedirectPairs,
                 popupPolicy = runCatching { PopupPolicy.valueOf(o.optString("popupPolicy")) }.getOrDefault(d.popupPolicy),
                 blockPopups = o.optBoolean("blockPopups", d.blockPopups),
                 hideSmallFilesInFindVideos = o.optBoolean("hideSmallFilesInFindVideos", d.hideSmallFilesInFindVideos),

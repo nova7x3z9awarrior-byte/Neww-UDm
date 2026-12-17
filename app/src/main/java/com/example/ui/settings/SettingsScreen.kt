@@ -54,6 +54,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -116,6 +117,7 @@ fun SettingsScreen(
         SettingsPage.BROWSER -> BrowserSettingsPage(settings, history, viewModel) { viewModel.setSettingsPage(SettingsPage.MAIN) }
         SettingsPage.BROWSER_GENERAL -> BrowserGeneralPage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER) }
         SettingsPage.BROWSER_POPUPS -> BrowserPopupsPage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER) }
+        SettingsPage.BROWSER_FILTER_LISTS -> FilterListsPage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER_POPUPS) }
         SettingsPage.BROWSER_MORE -> BrowserMorePage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER) }
         SettingsPage.MAIN -> MainSettingsList(viewModel, settings, transfers, modifier)
     }
@@ -408,9 +410,8 @@ private fun SettingDetailModal(
                 }
             Button(
                     onClick = {
-                        viewModel.updateSettings { it.copy(lastCheckedUpdates = "Just now") }
+                        viewModel.refreshFilterListsNow()
                         onDismiss()
-                        viewModel.showToast("UDM ${settings.appVersion} • ${viewModel.adBlockEngine.totalRuleCount} filter rules active")
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
                     shape = RoundedCornerShape(14.dp),
@@ -424,7 +425,7 @@ private fun SettingDetailModal(
             UdmDialogShell("Stats", "Your downloads, by volume & speed", Icons.Rounded.GridView, onDismiss) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StatBox("TOTAL", formatBytes(settings.totalDownloadedBytes), p.accent, Modifier.weight(1f))
-                    StatBox("COMPLETED", (settings.completedCount + finishedNow).toString(), p.textPrimary, Modifier.weight(1f))
+                    StatBox("COMPLETED", maxOf(settings.completedCount, finishedNow).toString(), p.textPrimary, Modifier.weight(1f))
                     StatBox("LIVE SPEED", if (activeSpeed > 0) "${activeSpeed / (1024 * 1024)} MB/s" else "0 MB/s", p.textPrimary, Modifier.weight(1f))
                 }
             }
@@ -714,9 +715,17 @@ private fun SettingDetailModal(
                         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(w, color = p.textPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = p.textSecondary, modifier = Modifier.size(16.dp).clickable {
-                            viewModel.updateSettings { it.copy(watchedUrls = it.watchedUrls - w) }
-                        })
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Remove",
+                            tint = p.textSecondary,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(16.dp)
+                                .clickable {
+                                    viewModel.updateSettings { it.copy(watchedUrls = it.watchedUrls - w) }
+                                }
+                        )
                     }
                 }
                 if (settings.watchedUrls.isNotEmpty()) {

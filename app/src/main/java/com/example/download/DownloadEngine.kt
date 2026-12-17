@@ -98,6 +98,29 @@ class DownloadEngine(
 
     val downloadsFlow: Flow<List<DownloadEntity>> = downloadDao.observeAll()
 
+    init {
+        scope.launch { recoverInterruptedDownloads() }
+    }
+
+    private suspend fun recoverInterruptedDownloads() {
+        val all = runCatching { downloadDao.getAllOnce() }.getOrDefault(emptyList())
+        var hasQueued = false
+        for (item in all) {
+            when (item.status) {
+                DownloadStatus.DOWNLOADING, DownloadStatus.MUXING -> {
+                    downloadDao.updateStatus(item.id, DownloadStatus.PAUSED, "Interrupted — tap Resume")
+                }
+                DownloadStatus.QUEUED -> {
+                    hasQueued = true
+                }
+                else -> Unit
+            }
+        }
+        if (hasQueued) {
+            scheduleNextFromQueue()
+        }
+    }
+
     private val activeDir: File
         get() = File(context.filesDir, "udm_active").apply { if (!exists()) mkdirs() }
 
@@ -284,6 +307,14 @@ class DownloadEngine(
         scope.launch {
             activeJobs.remove(id)?.cancel()
             val existing = downloadDao.getById(id) ?: return@launch
+            if (existing.status == DownloadStatus.FINISHED) {
+                if (existing.localPath.isNotBlank()) {
+                    runCatching { File(existing.localPath).delete() }
+                }
+                if (existing.contentUri.startsWith("content://")) {
+                    runCatching { context.contentResolver.delete(Uri.parse(existing.contentUri), null, null) }
+                }
+            }
             cleanupWorkingFiles(id)
             downloadDao.deleteChunks(id)
             val resolvedName = newName?.takeIf { it.isNotBlank() }?.let(::sanitizeFileName) ?: existing.fileName
@@ -320,10 +351,16 @@ class DownloadEngine(
     fun refreshUrlAndResume(id: String, newUrl: String, newHeaders: Map<String, String>) {
         scope.launch {
             activeJobs.remove(id)?.cancel()
+            val existing = downloadDao.getById(id)
+            val isHls = newUrl.lowercase().substringBefore('?').endsWith(".m3u8") ||
+                (existing?.isHls == true && !newUrl.lowercase().substringBefore('?').endsWith(".mp4"))
+            val mime = existing?.mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(inferFileName(newUrl, isHls))
             downloadDao.refreshUrl(
                 id = id,
                 newUrl = newUrl,
                 headersJson = encodeHeaders(newHeaders),
+                isHls = isHls,
+                mimeType = mime,
                 status = DownloadStatus.QUEUED
             )
             scheduleNextFromQueue()
@@ -525,7 +562,8 @@ class DownloadEngine(
         var lastTime = System.currentTimeMillis()
         var lastGuardCheckMs = System.currentTimeMillis()
 
-        hlsMuxer.downloadAndMuxToMp4(
+        val audioOnly = settings.videoSiteMode.equals("Audio", ignoreCase = true)
+        val muxResult = hlsMuxer.downloadAndMuxToMp4(
             playlistUrl = item.url,
             headers = headers,
             workDir = hlsWorkDir,
@@ -533,6 +571,7 @@ class DownloadEngine(
             preferredQuality = settings.videoSiteQuality,
             concurrency = if (item.useAdvanceMethod) item.partsCount.coerceIn(1, 32) else 1,
             httpClient = httpClient,
+            audioOnly = audioOnly,
             onProgress = { progress ->
                 val now = System.currentTimeMillis()
                 if (now - lastGuardCheckMs > 2500L) {
@@ -560,7 +599,20 @@ class DownloadEngine(
             }
         )
 
-        finalizeCompletedFile(item, outputPart)
+        val adjustedItem = when {
+            !muxResult.isMp4Container -> {
+                val baseName = item.fileName.substringBeforeLast('.')
+                val tsName = if (baseName.isNotBlank()) "$baseName.ts" else "${item.fileName}.ts"
+                item.copy(fileName = tsName, mimeType = "video/mp2t")
+            }
+            muxResult.isAudioOnly -> {
+                val baseName = item.fileName.substringBeforeLast('.')
+                val m4aName = if (baseName.isNotBlank()) "$baseName.m4a" else "${item.fileName}.m4a"
+                item.copy(fileName = m4aName, mimeType = "audio/mp4")
+            }
+            else -> item
+        }
+        finalizeCompletedFile(adjustedItem, muxResult.file)
         hlsWorkDir.deleteRecursively()
     }
 
@@ -1322,9 +1374,11 @@ class DownloadEngine(
             val ext = fileName.substringAfterLast('.', "").lowercase()
             return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
                 "mp4", "m4v" -> "video/mp4"
+                "ts" -> "video/mp2t"
                 "mkv" -> "video/x-matroska"
                 "webm" -> "video/webm"
                 "mp3" -> "audio/mpeg"
+                "aac" -> "audio/aac"
                 "m4a" -> "audio/mp4"
                 "pdf" -> "application/pdf"
                 "zip" -> "application/zip"

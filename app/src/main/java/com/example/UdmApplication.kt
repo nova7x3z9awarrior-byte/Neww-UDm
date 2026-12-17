@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import com.example.browser.AdBlockEngine
 import com.example.browser.MediaExtractorEngine
+import com.example.browser.RedirectProtectionEngine
 import com.example.browser.SearchSuggestionService
 import com.example.data.local.AppDatabase
 import com.example.data.preferences.SettingsRepository
@@ -31,6 +32,8 @@ class UdmApplication : Application() {
         private set
     lateinit var adBlockEngine: AdBlockEngine
         private set
+    lateinit var redirectProtectionEngine: RedirectProtectionEngine
+        private set
     lateinit var cloudflareDohDns: CloudflareDohDns
         private set
     lateinit var okHttpClient: OkHttpClient
@@ -46,7 +49,8 @@ class UdmApplication : Application() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
         settingsRepository = SettingsRepository(this)
-        adBlockEngine = AdBlockEngine()
+        adBlockEngine = AdBlockEngine(this)
+        redirectProtectionEngine = RedirectProtectionEngine(adBlockEngine)
         cloudflareDohDns = CloudflareDohDns { cloudflareDnsEnabled }
 
         okHttpClient = OkHttpClient.Builder()
@@ -70,6 +74,21 @@ class UdmApplication : Application() {
         appScope.launch {
             settingsRepository.settingsFlow.collectLatest { settings ->
                 cloudflareDnsEnabled = settings.cloudflareDns
+            }
+        }
+        appScope.launch {
+            val s = settingsRepository.getCurrent()
+            if (!s.updateFrequency.equals("Manual only", ignoreCase = true)) {
+                val intervalMs = if (s.updateFrequency.equals("Checks weekly", ignoreCase = true)) {
+                    7L * 24L * 60L * 60L * 1000L
+                } else {
+                    24L * 60L * 60L * 1000L
+                }
+                adBlockEngine.syncFilterLists(
+                    clientProvider = { okHttpClient },
+                    force = false,
+                    minIntervalMs = intervalMs
+                )
             }
         }
     }

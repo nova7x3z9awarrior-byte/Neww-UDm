@@ -66,7 +66,7 @@ class DownloadForegroundService : Service() {
             }
             else -> {
                 startForegroundWithSummary(1, 0L, -1)
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
     }
@@ -80,6 +80,9 @@ class DownloadForegroundService : Service() {
     }
 
     private fun updateNotification(count: Int, speedBytes: Long, progressPct: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, buildNotification(count, speedBytes, progressPct))
     }
@@ -97,7 +100,7 @@ class DownloadForegroundService : Service() {
         )
         val speedText = if (speedBytes > 0L) formatSpeed(speedBytes) else "Starting..."
         return NotificationCompat.Builder(this, CHANNEL_ACTIVE)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_download)
             .setContentTitle("Downloading $count file${if (count > 1) "s" else ""}")
             .setContentText(speedText)
             .setOngoing(true)
@@ -144,7 +147,7 @@ class DownloadForegroundService : Service() {
             ensureChannels(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setSmallIcon(R.drawable.ic_stat_download)
                 .setContentTitle("Download finished")
                 .setContentText(fileName)
                 .setAutoCancel(true)
@@ -161,7 +164,7 @@ class DownloadForegroundService : Service() {
             ensureChannels(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
-                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setSmallIcon(R.drawable.ic_stat_download)
                 .setContentTitle("Download failed: $fileName")
                 .setContentText(errorMsg.ifBlank { "Tap Transfers to retry or refresh link" })
                 .setAutoCancel(true)

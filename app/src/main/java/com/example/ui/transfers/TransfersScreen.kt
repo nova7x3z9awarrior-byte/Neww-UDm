@@ -1,9 +1,12 @@
 package com.example.ui.transfers
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -65,6 +68,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -210,6 +214,7 @@ fun TransfersScreen(
                     shape = RoundedCornerShape(12.dp),
                     onClick = { viewModel.toggleTransferSort() },
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .size(40.dp)
                         .testTag("sort_transfers_btn")
                 ) {
@@ -227,6 +232,7 @@ fun TransfersScreen(
                     borderColor = if (searchOpen) p.accent else p.borderSubtle,
                     onClick = { viewModel.toggleTransferSearch() },
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .size(40.dp)
                         .testTag("search_transfers_btn")
                 ) {
@@ -352,6 +358,7 @@ fun TransfersScreen(
                     }
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(8.dp))
                             .background(p.surface2)
                             .clickable { viewModel.pauseAllDownloads() }
@@ -879,6 +886,7 @@ private fun TransferItemCard(
                     if (!isFinished) {
                         Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(30.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(p.surface2)
@@ -896,6 +904,7 @@ private fun TransferItemCard(
                     }
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(30.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onOpenMenu() }
@@ -1097,6 +1106,7 @@ fun UdmDialogShell(
                     }
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(32.dp)
                             .clip(CircleShape)
                             .background(p.surface2)
@@ -1136,9 +1146,16 @@ private fun openCompletedItem(context: Context, viewModel: UdmViewModel, item: D
     }
 }
 
-fun copyToClipboard(context: Context, text: String) {
+fun copyToClipboard(context: Context, text: String, isSensitive: Boolean = false) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-    cm?.setPrimaryClip(ClipData.newPlainText("UDM", text))
+    val clip = ClipData.newPlainText("UDM", text).apply {
+        if (isSensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+    }
+    cm?.setPrimaryClip(clip)
 }
 
 fun formatBytes(bytes: Long): String {

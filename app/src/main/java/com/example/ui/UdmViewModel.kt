@@ -16,7 +16,11 @@ import com.example.browser.AdBlockEngine
 import com.example.browser.AddressSuggestion
 import com.example.browser.BlockVerdict
 import com.example.browser.DetectedMediaItem
+import com.example.browser.FilterUpdateState
 import com.example.browser.MediaCategory
+import com.example.browser.NavigationInitiation
+import com.example.browser.RedirectCategory
+import com.example.browser.RedirectProtectionEngine
 import com.example.browser.SubtitleTrack
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.DownloadEntity
@@ -24,13 +28,19 @@ import com.example.data.local.DownloadStatus
 import com.example.data.local.HistoryEntity
 import com.example.data.local.SavedCredentialEntity
 import com.example.data.preferences.CustomSearchEngine
+import com.example.data.preferences.DEFAULT_FILTER_LISTS
+import com.example.data.preferences.PopupPolicy
+import com.example.data.preferences.ProtectionMode
+import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.UdmSettings
 import com.example.download.DownloadEngine
 import com.example.download.DownloadMetadataProbe
 import com.example.download.DownloadRequestOptions
+import com.example.security.VaultCrypto
 import com.example.ui.components.MainNavTab
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,6 +67,7 @@ enum class SettingsPage {
     BROWSER,
     BROWSER_GENERAL,
     BROWSER_POPUPS,
+    BROWSER_FILTER_LISTS,
     BROWSER_MORE
 }
 
@@ -84,9 +95,15 @@ data class ShieldsStats(
 
 data class PendingRedirectRequest(
     val tabId: String,
+    val sourceUrl: String,
+    val sourceDomain: String,
     val targetUrl: String,
     val targetDomain: String,
-    val isPopup: Boolean
+    val isPopup: Boolean,
+    val reason: String = "Suspicious external redirect detected",
+    val riskScore: Int = 50,
+    val category: RedirectCategory = RedirectCategory.SUSPICIOUS_REDIRECT,
+    val initiationMethod: NavigationInitiation = NavigationInitiation.UNKNOWN
 )
 
 data class PlayerLaunchRequest(
@@ -115,12 +132,15 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     private val browserDao = app.database.browserDao()
     val settingsRepo = app.settingsRepository
     val adBlockEngine: AdBlockEngine = app.adBlockEngine
+    val redirectProtectionEngine: RedirectProtectionEngine = app.redirectProtectionEngine
     val mediaExtractor = app.mediaExtractorEngine
     val searchSuggestionService = app.searchSuggestionService
     val downloadEngine = app.downloadEngine
 
     val settings: StateFlow<UdmSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UdmSettings())
+
+    val filterUpdateState: StateFlow<FilterUpdateState> = adBlockEngine.filterUpdateState
 
     val transfers: StateFlow<List<DownloadEntity>> = downloadEngine.downloadsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -170,10 +190,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pendingRedirect = MutableStateFlow<PendingRedirectRequest?>(null)
     val pendingRedirect: StateFlow<PendingRedirectRequest?> = _pendingRedirect.asStateFlow()
+    private val pendingRedirectQueue = ArrayDeque<PendingRedirectRequest>()
 
-    // Allowed redirect pairs (sourceBaseDomain -> set of allowed targetBaseDomains)
+    // Write-through cache for Always-Allow pairs in case another navigation fires before DataStore emits
     private val sessionAllowedRedirects = ConcurrentHashMap<String, MutableSet<String>>()
-    private val oneTimeAllowedUrls = ConcurrentHashMap<String, Boolean>()
 
     // Link Refresh target download ID
     private val _refreshTargetDownloadId = MutableStateFlow<String?>(null)
@@ -208,9 +228,15 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     // WebView registry per tab (survives tab switches and main nav switches)
     private val webViews = ConcurrentHashMap<String, WebView>()
     private val webViewLoadedInitialUrl = ConcurrentHashMap<String, Boolean>()
+    private val _rendererGeneration = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val rendererGeneration: StateFlow<Map<String, Int>> = _rendererGeneration.asStateFlow()
 
     // Tracks tabs whose backward web history was exhausted during sequential Back navigation
     private val backExhaustedTabIds = mutableSetOf<String>()
+
+    // Tracks search result click transition grace period per tab
+    private val tabSearchGraceUntilMs = ConcurrentHashMap<String, Long>()
+    private val tabUserHistoryNavUntilMs = ConcurrentHashMap<String, Long>()
 
     // Auto-download deduplication within app session
     private val autoDownloadedUrls = ConcurrentHashMap<String, Boolean>()
@@ -285,6 +311,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             }
             SettingsPage.BROWSER_GENERAL, SettingsPage.BROWSER_POPUPS, SettingsPage.BROWSER_MORE -> {
                 _settingsPage.value = SettingsPage.BROWSER
+                true
+            }
+            SettingsPage.BROWSER_FILTER_LISTS -> {
+                _settingsPage.value = SettingsPage.BROWSER_POPUPS
                 true
             }
         }
@@ -463,6 +493,21 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onWebViewRendererCrashed(tabId: String) {
+        webViewLoadedInitialUrl.remove(tabId)
+        redirectProtectionEngine.clearTabState(tabId)
+        webViews.remove(tabId)?.let { dead ->
+            runCatching {
+                (dead.parent as? ViewGroup)?.removeView(dead)
+                dead.destroy()
+            }
+        }
+        _rendererGeneration.update { map ->
+            map + (tabId to ((map[tabId] ?: 0) + 1))
+        }
+        showToast("Page renderer recovered")
+    }
+
     fun markInitialUrlLoaded(tabId: String) {
         webViewLoadedInitialUrl[tabId] = true
     }
@@ -474,21 +519,34 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun getActiveTab(): BrowserTab =
         _browserTabs.value.firstOrNull { it.id == _activeBrowserTabId.value } ?: _browserTabs.value.first()
 
-    fun addBrowserTab(url: String = "", incognito: Boolean = _incognitoMode.value) {
+    fun addBrowserTab(
+        url: String = "",
+        incognito: Boolean = _incognitoMode.value,
+        switchToTab: Boolean = true
+    ) {
         val s = settings.value
+        val effectiveIncognito = incognito || s.privateBrowsingDefault
         val id = "tab_${UUID.randomUUID().toString().take(6)}"
         val resolved = if (url.isNotBlank()) buildAddressOrSearchUrl(url, s) else ""
+        if (resolved.isNotBlank()) {
+            redirectProtectionEngine.issueOneTimeApproval(id, resolved)
+            markUserInitiatedHistoryNav(id)
+        }
         val tab = BrowserTab(
             id = id,
-            title = if (resolved.isBlank()) (if (incognito) "Incognito Tab" else "New Tab") else url,
-            subtitle = if (resolved.isBlank()) (if (incognito) "Private Browsing" else "Start Page") else resolved,
+            title = if (resolved.isBlank()) (if (effectiveIncognito) "Incognito Tab" else "New Tab") else url,
+            subtitle = if (resolved.isBlank()) (if (effectiveIncognito) "Private Browsing" else "Start Page") else resolved,
             url = resolved,
-            incognito = incognito || s.privateBrowsingDefault,
+            incognito = effectiveIncognito,
             desktopSite = s.desktopSiteByDefault
         )
         backExhaustedTabIds.clear()
         _browserTabs.update { it + tab }
-        _activeBrowserTabId.value = id
+        if (switchToTab) {
+            _activeBrowserTabId.value = id
+        } else {
+            showToast("Opened in background tab")
+        }
     }
 
     fun switchBrowserTab(tabId: String) {
@@ -511,7 +569,11 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
         webViewLoadedInitialUrl.remove(tabId)
         backExhaustedTabIds.remove(tabId)
+        tabSearchGraceUntilMs.remove(tabId)
+        tabUserHistoryNavUntilMs.remove(tabId)
         mediaExtractor.clearForTab(tabId)
+        redirectProtectionEngine.clearTabState(tabId)
+        clearPendingRedirectsForTab(tabId)
 
         val currentTabs = _browserTabs.value
         val (remainingIds, nextActiveId) = TabNavigationLogic.resolveTabAfterClose(
@@ -520,7 +582,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             closingTabId = tabId
         )
         if (remainingIds.isEmpty() || nextActiveId == null) {
-            val fresh = BrowserTab(id = "tab_${UUID.randomUUID().toString().take(6)}", incognito = _incognitoMode.value)
+            val effectiveIncognito = _incognitoMode.value || settings.value.privateBrowsingDefault
+            val fresh = BrowserTab(
+                id = "tab_${UUID.randomUUID().toString().take(6)}",
+                title = if (effectiveIncognito) "Incognito Tab" else "New Tab",
+                subtitle = if (effectiveIncognito) "Private Browsing" else "Start Page",
+                incognito = effectiveIncognito,
+                desktopSite = settings.value.desktopSiteByDefault
+            )
             _browserTabs.value = listOf(fresh)
             _activeBrowserTabId.value = fresh.id
         } else {
@@ -528,7 +597,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             _browserTabs.value = remainingIds.mapNotNull { byId[it] }
             _activeBrowserTabId.value = nextActiveId
         }
-        if (closingTab?.incognito == true && _browserTabs.value.none { it.incognito }) {
+        if (closingTab?.incognito == true &&
+            _browserTabs.value.none { it.incognito } &&
+            _browserTabs.value.none { !it.incognito && it.url.isNotBlank() }
+        ) {
             clearIncognitoSessionStorage()
         }
     }
@@ -552,6 +624,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         val activeTab = getActiveTab()
         val wv = webViews[activeTab.id]
         if (wv != null && wv.canGoBack()) {
+            markUserInitiatedHistoryNav(activeTab.id)
             wv.goBack()
             return true
         }
@@ -594,9 +667,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 wv.destroy()
             }
             webViewLoadedInitialUrl.remove(t.id)
+            tabSearchGraceUntilMs.remove(t.id)
             mediaExtractor.clearForTab(t.id)
+            redirectProtectionEngine.clearTabState(t.id)
+            clearPendingRedirectsForTab(t.id)
         }
-        if (hadIncognitoClosed && !current.incognito) {
+        if (hadIncognitoClosed && !current.incognito && current.url.isBlank()) {
             clearIncognitoSessionStorage()
         }
         backExhaustedTabIds.clear()
@@ -616,13 +692,24 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 wv.destroy()
             }
             webViewLoadedInitialUrl.remove(t.id)
+            tabSearchGraceUntilMs.remove(t.id)
             mediaExtractor.clearForTab(t.id)
+            redirectProtectionEngine.clearTabState(t.id)
+            clearPendingRedirectsForTab(t.id)
         }
         if (hadIncognito) {
             clearIncognitoSessionStorage()
         }
         backExhaustedTabIds.clear()
-        val fresh = BrowserTab(id = "tab_${UUID.randomUUID().toString().take(6)}", incognito = false)
+        val s = settings.value
+        val freshIncognito = _incognitoMode.value || s.privateBrowsingDefault
+        val fresh = BrowserTab(
+            id = "tab_${UUID.randomUUID().toString().take(6)}",
+            title = if (freshIncognito) "Incognito Tab" else "New Tab",
+            subtitle = if (freshIncognito) "Private Browsing" else "Start Page",
+            incognito = freshIncognito,
+            desktopSite = s.desktopSiteByDefault
+        )
         _browserTabs.value = listOf(fresh)
         _activeBrowserTabId.value = fresh.id
     }
@@ -630,10 +717,21 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleIncognitoMode() {
         val next = !_incognitoMode.value
         _incognitoMode.value = next
-        if (!next && _browserTabs.value.none { it.incognito }) {
+        if (!next &&
+            _browserTabs.value.none { it.incognito } &&
+            _browserTabs.value.none { !it.incognito && it.url.isNotBlank() }
+        ) {
             clearIncognitoSessionStorage()
         }
         showToast(if (next) "Incognito mode on" else "Incognito mode off")
+    }
+
+    fun openBookmarksStartPage() {
+        val active = getActiveTab()
+        if (active.url.isNotBlank()) {
+            addBrowserTab(url = "", incognito = _incognitoMode.value)
+        }
+        _activeMainTab.value = MainNavTab.BROWSER
     }
 
     fun openUrlInActiveOrNewTab(input: String, newTab: Boolean = false) {
@@ -645,12 +743,18 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         backExhaustedTabIds.clear()
         val active = getActiveTab()
         mediaExtractor.clearForTab(active.id)
+        if (resolved.isNotBlank()) {
+            redirectProtectionEngine.issueOneTimeApproval(active.id, resolved)
+            markUserInitiatedHistoryNav(active.id)
+        }
         updateTab(active.id) {
-            it.copy(url = resolved, title = input, subtitle = resolved, isLoading = true)
+            it.copy(url = resolved, title = input, subtitle = resolved, isLoading = resolved.isNotBlank(), loadProgress = if (resolved.isNotBlank()) 10 else 0)
         }
         val wv = webViews[active.id]
         if (wv != null) {
             webViewLoadedInitialUrl[active.id] = true
+            wv.onResume()
+            wv.resumeTimers()
             wv.loadUrl(resolved)
         }
     }
@@ -702,7 +806,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             wv.destroy()
         }
         webViewLoadedInitialUrl.remove(tabId)
+        tabSearchGraceUntilMs.remove(tabId)
         mediaExtractor.clearForTab(tabId)
+        redirectProtectionEngine.clearTabState(tabId)
+        clearPendingRedirectsForTab(tabId)
         updateTab(tabId) {
             it.copy(
                 url = "",
@@ -731,55 +838,307 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Redirect & Popup Permission handling
-    fun consumeOneTimeAllowed(url: String): Boolean = oneTimeAllowedUrls.remove(url) != null
-
-    fun isRedirectAlreadyAllowed(fromUrl: String?, toUrl: String): Boolean {
-        val fromHost = adBlockEngine.extractHost(fromUrl.orEmpty())?.let(adBlockEngine::extractBaseDomain) ?: return false
-        val toHost = adBlockEngine.extractHost(toUrl)?.let(adBlockEngine::extractBaseDomain) ?: return false
-        return sessionAllowedRedirects[fromHost]?.contains(toHost) == true
+    fun toggleFilterList(id: String) {
+        adBlockEngine.clearVerdictCache()
+        updateSettings { s ->
+            val updated = s.filterLists.map { list ->
+                if (list.id == id) list.copy(enabled = !list.enabled) else list
+            }
+            s.copy(
+                filterLists = updated,
+                filterListsCount = updated.count { it.enabled }
+            )
+        }
     }
 
-    fun requestRedirectPermission(tabId: String, targetUrl: String, isPopup: Boolean) {
-        val domain = adBlockEngine.extractHost(targetUrl) ?: targetUrl.take(40)
-        _pendingRedirect.value = PendingRedirectRequest(
+    fun setProtectionMode(mode: ProtectionMode) {
+        adBlockEngine.clearVerdictCache()
+        redirectProtectionEngine.clearCaches()
+        updateSettings { s ->
+            when (mode) {
+                ProtectionMode.STANDARD -> s.copy(
+                    protectionMode = ProtectionMode.STANDARD,
+                    adBlocking = true,
+                    blockPopups = true,
+                    popupPolicy = if (s.popupPolicy == PopupPolicy.ALWAYS_ALLOW) PopupPolicy.ASK_ME else s.popupPolicy
+                )
+                ProtectionMode.STRICT -> s.copy(
+                    protectionMode = ProtectionMode.STRICT,
+                    adBlocking = true,
+                    blockPopups = true,
+                    popupPolicy = PopupPolicy.ALWAYS_BLOCK
+                )
+                ProtectionMode.DISABLED -> s.copy(
+                    protectionMode = ProtectionMode.DISABLED,
+                    adBlocking = false
+                )
+            }
+        }
+        showToast("Protection mode: ${mode.label}")
+    }
+
+    fun setRedirectProtectionMode(mode: RedirectProtectionMode) {
+        redirectProtectionEngine.clearCaches()
+        updateSettings { it.copy(redirectProtectionMode = mode) }
+        showToast("Redirect protection: ${mode.label}")
+    }
+
+    fun resetAdBlockingDefaults() {
+        adBlockEngine.clearVerdictCache()
+        redirectProtectionEngine.clearCaches()
+        sessionAllowedRedirects.clear()
+        updateSettings { s ->
+            s.copy(
+                protectionMode = ProtectionMode.STANDARD,
+                redirectProtectionMode = RedirectProtectionMode.STANDARD,
+                adBlocking = true,
+                popupPolicy = PopupPolicy.ASK_ME,
+                blockPopups = true,
+                filterLists = DEFAULT_FILTER_LISTS,
+                filterListsCount = DEFAULT_FILTER_LISTS.size,
+                allowedSites = emptyList(),
+                allowedRedirectPairs = emptyMap()
+            )
+        }
+        showToast("Ad-blocking & redirect defaults restored")
+    }
+
+    fun toggleSiteException(tabId: String, pageUrl: String) {
+        adBlockEngine.clearVerdictCache()
+        val host = adBlockEngine.extractHost(pageUrl)?.lowercase()?.removePrefix("www.")
+        val currentTab = _browserTabs.value.firstOrNull { it.id == tabId }
+        val wasDisabled = currentTab?.disableAdblockOnSite == true ||
+            (host != null && settings.value.allowedSites.any {
+                val c = it.lowercase().removePrefix("www.")
+                host == c || host.endsWith(".$c")
+            })
+        val nowDisabled = !wasDisabled
+        updateTab(tabId) { it.copy(disableAdblockOnSite = nowDisabled) }
+        if (!host.isNullOrBlank()) {
+            updateSettings { s ->
+                val updatedAllowed = if (nowDisabled) {
+                    (s.allowedSites + host).distinct()
+                } else {
+                    s.allowedSites.filterNot {
+                        val c = it.lowercase().removePrefix("www.")
+                        host == c || host.endsWith(".$c")
+                    }
+                }
+                s.copy(allowedSites = updatedAllowed)
+            }
+        }
+        webViews[tabId]?.reload()
+        showToast(if (nowDisabled) "Protection disabled on ${host ?: "this site"}" else "Protection enabled on ${host ?: "this site"}")
+    }
+
+    fun setPopupPolicy(policy: PopupPolicy) {
+        adBlockEngine.clearVerdictCache()
+        updateSettings {
+            it.copy(
+                popupPolicy = policy,
+                blockPopups = (policy != PopupPolicy.ALWAYS_ALLOW)
+            )
+        }
+    }
+
+    fun toggleBlockPopups() {
+        adBlockEngine.clearVerdictCache()
+        updateSettings { s ->
+            val nextBlock = !s.blockPopups
+            val nextPolicy = if (nextBlock) {
+                if (s.popupPolicy == PopupPolicy.ALWAYS_ALLOW) PopupPolicy.ASK_ME else s.popupPolicy
+            } else {
+                PopupPolicy.ALWAYS_ALLOW
+            }
+            s.copy(blockPopups = nextBlock, popupPolicy = nextPolicy)
+        }
+    }
+
+    fun addAllowedSite(site: String) {
+        val clean = site.trim().lowercase().removePrefix("https://").removePrefix("http://").substringBefore('/').removePrefix("www.")
+        if (clean.isBlank()) return
+        adBlockEngine.clearVerdictCache()
+        updateSettings { it.copy(allowedSites = (it.allowedSites + clean).distinct()) }
+    }
+
+    fun removeAllowedSite(site: String) {
+        adBlockEngine.clearVerdictCache()
+        updateSettings { it.copy(allowedSites = it.allowedSites - site) }
+    }
+
+    fun refreshFilterListsNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updated = adBlockEngine.syncFilterLists(clientProvider = { app.okHttpClient }, force = true)
+            settingsRepo.update { it.copy(lastCheckedUpdates = "Just now") }
+            showToast(if (updated) "Filter lists updated & cached" else "Filter lists checked (${adBlockEngine.totalRuleCount} rules active)")
+        }
+    }
+
+    // Search-click transition grace helpers
+    fun markSearchTransitionGrace(tabId: String, durationMs: Long = 4500L) {
+        tabSearchGraceUntilMs[tabId] = System.currentTimeMillis() + durationMs
+    }
+
+    fun isWithinSearchGrace(tabId: String): Boolean {
+        val until = tabSearchGraceUntilMs[tabId] ?: return false
+        return System.currentTimeMillis() <= until
+    }
+
+    fun markUserInitiatedHistoryNav(tabId: String, durationMs: Long = 3500L) {
+        tabUserHistoryNavUntilMs[tabId] = System.currentTimeMillis() + durationMs
+    }
+
+    fun isWithinUserHistoryNav(tabId: String): Boolean {
+        val until = tabUserHistoryNavUntilMs[tabId] ?: return false
+        return System.currentTimeMillis() <= until
+    }
+
+    // Redirect & Popup Permission handling
+    fun isRedirectAlreadyAllowed(fromUrl: String?, toUrl: String): Boolean {
+        val currentPairs = mergedAllowedRedirectPairs()
+        return redirectProtectionEngine.isPairAlwaysAllowed(fromUrl, toUrl, currentPairs)
+    }
+
+    fun mergedAllowedRedirectPairs(): Map<String, Set<String>> {
+        val persisted = settings.value.allowedRedirectPairs
+        if (sessionAllowedRedirects.isEmpty()) return persisted
+        val merged = persisted.mapValues { it.value.toMutableSet() }.toMutableMap()
+        sessionAllowedRedirects.forEach { (src, targets) ->
+            merged.getOrPut(src) { mutableSetOf() }.addAll(targets)
+        }
+        return merged
+    }
+
+    fun removeAllowedRedirectPair(sourceBase: String, targetBase: String) {
+        sessionAllowedRedirects[sourceBase]?.remove(targetBase)
+        updateSettings { s ->
+            val current = s.allowedRedirectPairs.mapValues { it.value.toMutableSet() }.toMutableMap()
+            current[sourceBase]?.remove(targetBase)
+            if (current[sourceBase]?.isEmpty() == true) {
+                current.remove(sourceBase)
+            }
+            s.copy(allowedRedirectPairs = current)
+        }
+    }
+
+    fun clearAllowedRedirectPairs() {
+        sessionAllowedRedirects.clear()
+        updateSettings { it.copy(allowedRedirectPairs = emptyMap()) }
+        showToast("Always-allowed redirect rules cleared")
+    }
+
+    private fun clearPendingRedirectsForTab(tabId: String) {
+        val iter = pendingRedirectQueue.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().tabId == tabId) iter.remove()
+        }
+        if (_pendingRedirect.value?.tabId == tabId) {
+            advanceRedirectQueue()
+        }
+    }
+
+    fun requestRedirectPermission(
+        tabId: String,
+        targetUrl: String,
+        isPopup: Boolean,
+        sourceUrl: String = "",
+        reason: String = "Suspicious external redirect detected",
+        riskScore: Int = 50,
+        category: RedirectCategory = RedirectCategory.SUSPICIOUS_REDIRECT,
+        initiationMethod: NavigationInitiation = NavigationInitiation.UNKNOWN
+    ) {
+        if (redirectProtectionEngine.isWithinBlockCooldown(tabId, targetUrl)) return
+        val tab = _browserTabs.value.firstOrNull { it.id == tabId }
+        val effectiveSource = sourceUrl.ifBlank { tab?.url.orEmpty() }
+        val srcDomain = adBlockEngine.extractHost(effectiveSource).orEmpty()
+        val dstDomain = adBlockEngine.extractHost(targetUrl) ?: targetUrl.take(48)
+        val req = PendingRedirectRequest(
             tabId = tabId,
+            sourceUrl = effectiveSource,
+            sourceDomain = srcDomain,
             targetUrl = targetUrl,
-            targetDomain = domain,
-            isPopup = isPopup
+            targetDomain = dstDomain,
+            isPopup = isPopup,
+            reason = reason,
+            riskScore = riskScore,
+            category = category,
+            initiationMethod = initiationMethod
         )
+        val current = _pendingRedirect.value
+        if (current == null) {
+            _pendingRedirect.value = req
+        } else if (!(current.tabId == tabId && current.targetUrl == targetUrl) &&
+            pendingRedirectQueue.none { it.tabId == tabId && it.targetUrl == targetUrl }
+        ) {
+            pendingRedirectQueue.addLast(req)
+        }
+    }
+
+    private fun advanceRedirectQueue() {
+        _pendingRedirect.value = if (pendingRedirectQueue.isNotEmpty()) {
+            pendingRedirectQueue.removeFirst()
+        } else null
     }
 
     fun allowRedirectAlways() {
         val req = _pendingRedirect.value ?: return
-        _pendingRedirect.value = null
-        val tab = _browserTabs.value.firstOrNull { it.id == req.tabId }
-        val fromBase = tab?.url?.let(adBlockEngine::extractHost)?.let(adBlockEngine::extractBaseDomain)
+        advanceRedirectQueue()
+        val fromBase = adBlockEngine.extractHost(req.sourceUrl)?.let(adBlockEngine::extractBaseDomain)
         val toBase = adBlockEngine.extractHost(req.targetUrl)?.let(adBlockEngine::extractBaseDomain)
         if (!fromBase.isNullOrBlank() && !toBase.isNullOrBlank()) {
-            sessionAllowedRedirects.getOrPut(fromBase) { mutableSetOf() }.add(toBase)
+            sessionAllowedRedirects.getOrPut(fromBase) { java.util.Collections.synchronizedSet(mutableSetOf()) }.add(toBase)
+            updateSettings { s ->
+                val updated = s.allowedRedirectPairs.mapValues { it.value.toSet() }.toMutableMap()
+                updated[fromBase] = (updated[fromBase].orEmpty() + toBase)
+                s.copy(allowedRedirectPairs = updated)
+            }
         }
-        oneTimeAllowedUrls[req.targetUrl] = true
+        redirectProtectionEngine.issueOneTimeApproval(req.tabId, req.targetUrl)
         navigateAfterPermission(req)
     }
 
     fun allowRedirectOnce() {
         val req = _pendingRedirect.value ?: return
-        _pendingRedirect.value = null
-        oneTimeAllowedUrls[req.targetUrl] = true
+        advanceRedirectQueue()
+        redirectProtectionEngine.issueOneTimeApproval(req.tabId, req.targetUrl)
         navigateAfterPermission(req)
     }
 
     fun blockPendingRedirect() {
         val req = _pendingRedirect.value ?: return
-        _pendingRedirect.value = null
+        redirectProtectionEngine.recordBlockedCooldown(req.tabId, req.targetUrl)
+        val blockedBase = adBlockEngine.extractHost(req.targetUrl)?.let(adBlockEngine::extractBaseDomain)
+        val iter = pendingRedirectQueue.iterator()
+        while (iter.hasNext()) {
+            val queued = iter.next()
+            val qBase = adBlockEngine.extractHost(queued.targetUrl)?.let(adBlockEngine::extractBaseDomain)
+            if (queued.tabId == req.tabId && (queued.targetUrl == req.targetUrl || (blockedBase != null && blockedBase == qBase))) {
+                iter.remove()
+            }
+        }
+        advanceRedirectQueue()
         _shieldsStats.update { it.copy(popupsBlocked = it.popupsBlocked + 1) }
         showToast("Blocked redirect to ${req.targetDomain}")
     }
 
     private fun navigateAfterPermission(req: PendingRedirectRequest) {
         if (req.isPopup) {
-            addBrowserTab(req.targetUrl, _incognitoMode.value)
+            val s = settings.value
+            val effectiveIncognito = _incognitoMode.value || s.privateBrowsingDefault
+            val id = "tab_${UUID.randomUUID().toString().take(6)}"
+            val resolved = buildAddressOrSearchUrl(req.targetUrl, s)
+            redirectProtectionEngine.issueOneTimeApproval(id, resolved)
+            val tab = BrowserTab(
+                id = id,
+                title = req.targetDomain.ifBlank { resolved },
+                subtitle = resolved,
+                url = resolved,
+                incognito = effectiveIncognito,
+                desktopSite = s.desktopSiteByDefault
+            )
+            backExhaustedTabIds.clear()
+            _browserTabs.update { it + tab }
+            _activeBrowserTabId.value = id
         } else {
             updateTab(req.tabId) { it.copy(url = req.targetUrl, subtitle = req.targetUrl, isLoading = true) }
             webViews[req.tabId]?.loadUrl(req.targetUrl)
@@ -814,6 +1173,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun recordHistoryIfEnabled(tab: BrowserTab, title: String, url: String) {
         if (tab.incognito || !settings.value.saveHistory || url.isBlank()) return
         viewModelScope.launch {
+            browserDao.deleteHistoryByUrl(url)
             browserDao.insertHistory(HistoryEntity(title = title.ifBlank { url }, url = url))
         }
     }
@@ -827,12 +1187,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveCredential(host: String, username: String, password: String) {
         if (host.isBlank() || username.isBlank() || password.isBlank()) return
-        val encoded = android.util.Base64.encodeToString(password.toByteArray(), android.util.Base64.NO_WRAP)
+        val encrypted = VaultCrypto.encryptPassword(password)
         viewModelScope.launch {
-            browserDao.upsertCredential(SavedCredentialEntity(host = host, username = username, encryptedPassword = encoded))
+            browserDao.upsertCredential(SavedCredentialEntity(host = host, username = username, encryptedPassword = encrypted))
             showToast("Credential saved")
         }
     }
+
+    fun decryptCredentialPassword(stored: String): String = VaultCrypto.decryptPassword(stored)
 
     fun deleteCredential(id: Long) {
         viewModelScope.launch { browserDao.deleteCredential(id) }
@@ -888,11 +1250,19 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun isVaultLocked(): Boolean = settings.value.vaultPin.isNotBlank()
 
-    fun verifyVaultPin(pin: String): Boolean = settings.value.vaultPin == pin.trim()
+    fun verifyVaultPin(pin: String): Boolean {
+        val stored = settings.value.vaultPin
+        val matched = VaultCrypto.verifyPin(pin, stored)
+        if (matched && stored.isNotBlank() && !VaultCrypto.isPinHash(stored)) {
+            updateSettings { it.copy(vaultPin = VaultCrypto.hashPin(pin.trim())) }
+        }
+        return matched
+    }
 
     fun updateVaultPin(pin: String) {
         val clean = pin.trim()
-        updateSettings { it.copy(vaultPin = clean) }
+        val hashed = if (clean.isEmpty()) "" else VaultCrypto.hashPin(clean)
+        updateSettings { it.copy(vaultPin = hashed) }
         showToast(if (clean.isEmpty()) "Vault PIN removed" else "Vault PIN updated")
     }
 
@@ -914,7 +1284,13 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
-        return settingsRepo.exportJson(arr)
+        val bmArr = JSONArray().apply {
+            browserDao.getBookmarksOnce().forEach { bm ->
+                put(JSONObject().put("title", bm.title).put("url", bm.url))
+            }
+        }
+        val baseJson = settingsRepo.exportJson(arr)
+        return JSONObject(baseJson).put("bookmarks", bmArr).toString(2)
     }
 
     suspend fun restoreFromBackupJson(raw: String): Boolean {
@@ -922,18 +1298,56 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         if (ok) {
             runCatching {
                 val root = JSONObject(raw)
+                val bmArr = root.optJSONArray("bookmarks")
+                if (bmArr != null) {
+                    val existingBmUrls = browserDao.getBookmarksOnce().map { it.url }.toHashSet()
+                    for (i in 0 until bmArr.length()) {
+                        val obj = bmArr.optJSONObject(i) ?: continue
+                        val url = obj.optString("url")
+                        if (url.isNotBlank() && existingBmUrls.add(url)) {
+                            browserDao.insertBookmark(
+                                BookmarkEntity(
+                                    title = obj.optString("title").ifBlank { url },
+                                    url = url
+                                )
+                            )
+                        }
+                    }
+                }
                 val arr = root.optJSONArray("downloads")
                 if (arr != null && settingsRepo.getCurrent().backupIncludeDownloads) {
                     val existingUrls = downloadDao.getAllOnce().map { it.url }.toSet()
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
                         val url = obj.optString("url")
+                        val fileName = obj.optString("fileName")
+                        val pageUrl = obj.optString("pageUrl")
+                        val statusStr = obj.optString("status")
                         if (url.isNotBlank() && !existingUrls.contains(url)) {
-                            downloadEngine.startNewDownload(
-                                url = url,
-                                fileName = obj.optString("fileName"),
-                                pageUrl = obj.optString("pageUrl")
-                            )
+                            val startActive = statusStr == DownloadStatus.DOWNLOADING.name ||
+                                statusStr == DownloadStatus.QUEUED.name ||
+                                statusStr == DownloadStatus.MUXING.name
+                            val resolvedName = fileName.takeIf { it.isNotBlank() }
+                                ?: DownloadEngine.inferFileName(url, url.lowercase().substringBefore('?').endsWith(".m3u8"))
+                            if (startActive) {
+                                downloadEngine.startNewDownload(
+                                    DownloadRequestOptions(
+                                        url = url,
+                                        fileName = resolvedName,
+                                        pageUrl = pageUrl,
+                                        startImmediately = true
+                                    )
+                                )
+                            } else {
+                                downloadEngine.startNewDownload(
+                                    DownloadRequestOptions(
+                                        url = url,
+                                        fileName = resolvedName,
+                                        pageUrl = pageUrl,
+                                        startImmediately = false
+                                    )
+                                )
+                            }
                         }
                     }
                 }

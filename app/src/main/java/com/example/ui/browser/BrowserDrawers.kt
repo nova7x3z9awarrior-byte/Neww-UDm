@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -171,6 +172,7 @@ fun BrowserTabsDrawer(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(34.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (incognitoMode) p.accentSoft else Color.Transparent)
@@ -186,6 +188,7 @@ fun BrowserTabsDrawer(
                         }
                         Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(34.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable {
@@ -251,6 +254,7 @@ fun BrowserTabsDrawer(
                             }
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .size(30.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable { onCloseTab(tab.id) },
@@ -267,25 +271,34 @@ fun BrowserTabsDrawer(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "Close others",
                         color = p.textSecondary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable { onCloseOtherTabs() }
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onCloseOtherTabs() }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
                     )
                     Text(
                         text = "Close all",
                         color = p.accent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable {
-                            onCloseAllTabs()
-                            onCloseDrawer()
-                        }
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                onCloseAllTabs()
+                                onCloseDrawer()
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -315,7 +328,7 @@ fun BrowserMenuDrawer(
     onToggleBlockAds: () -> Unit,
     onToggleBlockPopups: () -> Unit,
     onToggleDisableAdblockSite: () -> Unit,
-    onOpenFilesPopup: () -> Unit,
+    onOpenFilesPopup: (String?) -> Unit,
     onHideElement: () -> Unit,
     onFindInPage: () -> Unit,
     onToggleDesktopSite: () -> Unit,
@@ -395,7 +408,7 @@ fun BrowserMenuDrawer(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = "Shields: ${shields.totalBlocked} blocked",
+                        text = "Shields (${settings.protectionMode.label}): ${shields.totalBlocked}",
                         style = UdmMonoTextStyle,
                         color = p.accent,
                         fontSize = 11.sp,
@@ -436,7 +449,7 @@ fun BrowserMenuDrawer(
                             Icon(Icons.Rounded.Dns, contentDescription = null, tint = p.accent, modifier = Modifier.size(18.dp))
                             Column {
                                 Text("Cloudflare DNS", color = p.textPrimary, fontSize = 14.sp)
-                                Text("1.1.1.1", style = UdmMonoTextStyle, color = p.accent, fontSize = 11.sp)
+                                Text("1.1.1.1 • Downloads & Sniffer", style = UdmMonoTextStyle, color = p.accent, fontSize = 11.sp)
                             }
                         }
                         UdmSwitch(checked = settings.cloudflareDns, onCheckedChange = { onToggleCloudflareDns() }, contentDesc = "Cloudflare DNS")
@@ -446,14 +459,23 @@ fun BrowserMenuDrawer(
 
                     HairlineDivider()
 
-                    DrawerSwitchItem(Icons.Rounded.Shield, "Block Ads", settings.adBlocking, iconTint = p.accent) { onToggleBlockAds() }
+                    val siteHost = remember(activeTab.url) {
+                        runCatching { java.net.URI(activeTab.url).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+                    }
+                    val siteExempt = activeTab.disableAdblockOnSite || (
+                        siteHost != null && settings.allowedSites.any {
+                            val clean = it.lowercase().removePrefix("www.")
+                            siteHost == clean || siteHost.endsWith(".$clean")
+                        }
+                        )
+                    DrawerSwitchItem(Icons.Rounded.Shield, "Block Ads", settings.adBlocking && settings.protectionMode != com.example.data.preferences.ProtectionMode.DISABLED, iconTint = p.accent) { onToggleBlockAds() }
                     DrawerSwitchItem(Icons.Rounded.Shield, "Block Pop-up Ads", settings.blockPopups, iconTint = p.accent) { onToggleBlockPopups() }
-                    DrawerSwitchItem(Icons.Rounded.Shield, "Disable Adblocker on This Website", activeTab.disableAdblockOnSite) { onToggleDisableAdblockSite() }
+                    DrawerSwitchItem(Icons.Rounded.Shield, "Disable Protection on This Site", siteExempt) { onToggleDisableAdblockSite() }
 
                     HairlineDivider()
 
-                    DrawerActionItem(Icons.Rounded.Movie, "Capture Audio/Video") { onOpenFilesPopup(); onCloseDrawer() }
-                    DrawerActionItem(Icons.Rounded.Description, "View Page Resources") { onOpenFilesPopup(); onCloseDrawer() }
+                    DrawerActionItem(Icons.Rounded.Movie, "Capture Audio/Video") { onOpenFilesPopup("Video"); onCloseDrawer() }
+                    DrawerActionItem(Icons.Rounded.Description, "View Page Resources") { onOpenFilesPopup("All"); onCloseDrawer() }
                     DrawerActionItem(Icons.Rounded.VisibilityOff, "Hide Element") { onHideElement(); onCloseDrawer() }
                     DrawerActionItem(Icons.Rounded.FindInPage, "Find in Page") { onFindInPage(); onCloseDrawer() }
                     DrawerSwitchItem(Icons.Rounded.DesktopWindows, "Desktop Site", activeTab.desktopSite) { onToggleDesktopSite() }
@@ -479,6 +501,7 @@ private fun ToolbarIconBtn(
 ) {
     Box(
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .size(36.dp)
             .clip(RoundedCornerShape(10.dp))
             .clickable { onClick() },

@@ -27,6 +27,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,13 +57,14 @@ fun DetectedFilesDialog(
     detectedItems: List<DetectedMediaItem>,
     settings: UdmSettings,
     isRefreshLinkMode: Boolean,
+    initialCategoryOverride: String? = null,
     onDismiss: () -> Unit,
     onPreview: (DetectedMediaItem) -> Unit,
     onDownload: (DetectedMediaItem) -> Unit
 ) {
     val p = LocalUdmPalette.current
-    var selectedCategory by remember(settings.defaultFilesCategory) {
-        mutableStateOf(settings.defaultFilesCategory)
+    var selectedCategory by remember(initialCategoryOverride, settings.defaultFilesCategory) {
+        mutableStateOf(initialCategoryOverride ?: settings.defaultFilesCategory)
     }
     var hideSmallFiles by remember(settings.hideSmallFilesInFindVideos) {
         mutableStateOf(settings.hideSmallFilesInFindVideos)
@@ -126,6 +128,7 @@ fun DetectedFilesDialog(
                 val count = counts[cat] ?: 0
                 Row(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(CircleShape)
                         .background(if (active) p.accentSoft else p.surface)
                         .border(1.dp, if (active) p.accent else p.borderSubtle, CircleShape)
@@ -163,6 +166,7 @@ fun DetectedFilesDialog(
         // Hide small files chip
         Row(
             modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .clip(CircleShape)
                 .background(if (hideSmallFiles) p.accentSoft else p.surface)
                 .border(1.dp, if (hideSmallFiles) p.accent else p.borderSubtle, CircleShape)
@@ -256,6 +260,7 @@ fun DetectedFilesDialog(
                             if (item.category == MediaCategory.VIDEO || item.category == MediaCategory.AUDIO) {
                                 Box(
                                     modifier = Modifier
+                                        .minimumInteractiveComponentSize()
                                         .size(34.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(p.surface2)
@@ -277,7 +282,9 @@ fun DetectedFilesDialog(
                                 colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
                                 shape = RoundedCornerShape(12.dp),
                                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                modifier = Modifier.height(34.dp)
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .height(34.dp)
                             ) {
                                 Text(
                                     text = if (isRefreshLinkMode) "Use Link" else "Download",

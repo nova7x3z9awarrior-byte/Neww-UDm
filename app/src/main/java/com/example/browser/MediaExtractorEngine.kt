@@ -537,7 +537,14 @@ class MediaExtractorEngine(
                 }
                 scanDom();
                 try {
-                    var obs = new MutationObserver(function() { scanDom(); });
+                    var scanTimer = null;
+                    var obs = new MutationObserver(function(muts) {
+                        if (scanTimer || !muts || muts.length === 0) return;
+                        scanTimer = setTimeout(function() {
+                            scanTimer = null;
+                            scanDom();
+                        }, 400);
+                    });
                     obs.observe(document.documentElement || document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
                 } catch (e) {}
                 try {

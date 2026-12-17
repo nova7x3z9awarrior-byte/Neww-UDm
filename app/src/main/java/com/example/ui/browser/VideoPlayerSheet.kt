@@ -62,6 +62,7 @@ fun VideoPlayerOverlay(
     autoRotateFullscreen: Boolean,
     smartVideoOrientation: Boolean,
     subtitlesEnabled: Boolean = true,
+    subtitlesLanguage: String = "English (EN)",
     onClose: () -> Unit
 ) {
     val p = LocalUdmPalette.current
@@ -72,7 +73,7 @@ fun VideoPlayerOverlay(
 
     BackHandler { onClose() }
 
-    val exoPlayer = remember(request.url, subtitlesEnabled) {
+    val exoPlayer = remember(request.url, subtitlesEnabled, subtitlesLanguage) {
         val okFactory = OkHttpDataSource.Factory(app.okHttpClient).apply {
             if (request.headers.isNotEmpty()) {
                 setDefaultRequestProperties(request.headers)
@@ -81,13 +82,24 @@ fun VideoPlayerOverlay(
         val dataSourceFactory = DefaultDataSource.Factory(context, okFactory)
         val mediaItemBuilder = MediaItem.Builder().setUri(request.url)
         if (subtitlesEnabled && request.subtitles.isNotEmpty()) {
+            val prefCode = subtitlesLanguage
+                .substringAfter('(', "")
+                .substringBefore(')', "")
+                .trim()
+                .lowercase()
+                .ifBlank { subtitlesLanguage.take(2).lowercase() }
+            val preferredIdx = request.subtitles.indexOfFirst { sub ->
+                val lang = sub.language.lowercase()
+                val label = sub.label.lowercase()
+                prefCode.isNotBlank() && (lang == prefCode || lang.startsWith("$prefCode-") || lang.startsWith(prefCode) || label.contains(prefCode))
+            }.takeIf { it >= 0 } ?: 0
             val subConfigs = request.subtitles.mapIndexed { idx, sub ->
                 MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
                     .setMimeType(sub.mimeType)
                     .setLanguage(sub.language)
                     .setLabel(sub.label)
                     .apply {
-                        if (idx == 0) setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                        if (idx == preferredIdx) setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                     }
                     .build()
             }
@@ -169,7 +181,7 @@ fun VideoPlayerOverlay(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.65f))
                         .clickable {
@@ -182,17 +194,17 @@ fun VideoPlayerOverlay(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Rounded.ScreenRotation, contentDescription = "Rotate video", tint = p.accent, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.ScreenRotation, contentDescription = "Rotate video", tint = p.accent, modifier = Modifier.size(20.dp))
                 }
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.65f))
                         .clickable { onClose() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close player", tint = Color.White, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Close, contentDescription = "Close player", tint = Color.White, modifier = Modifier.size(20.dp))
                 }
             }
         }

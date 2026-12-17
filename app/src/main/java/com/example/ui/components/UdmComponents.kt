@@ -40,12 +40,17 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -281,112 +286,203 @@ fun UdmBottomNav(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RedirectPermissionBanner(
-    visible: Boolean,
+fun RedirectAlertBottomSheet(
     targetDomain: String,
     targetUrl: String,
+    sourceDomain: String,
+    reason: String,
     isPopup: Boolean,
-    onAllow: () -> Unit,
+    onAlwaysAllow: () -> Unit,
     onAllowOnce: () -> Unit,
-    onBlock: () -> Unit,
-    modifier: Modifier = Modifier
+    onBlock: () -> Unit
 ) {
-    val p = LocalUdmPalette.current
-    AnimatedVisibility(
-        visible = visible,
-        enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(tween(160)),
-        exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(140)),
-        modifier = modifier
+    val lime = Color(0xFFB8F53D)
+    val limeFg = Color(0xFF080A08)
+    val amoledBg = Color(0xFF000000)
+    val cardBg = Color(0xFF0D0D0D)
+    val cardBorder = Color(0xFF242424)
+    val mutedText = Color(0xFF9A9A9A)
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onBlock,
+        sheetState = sheetState,
+        containerColor = amoledBg,
+        contentColor = Color.White,
+        tonalElevation = 0.dp,
+        scrimColor = Color.Black.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 6.dp)
+                    .width(38.dp)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF2C2C2C))
+            )
+        },
+        modifier = Modifier.testTag("redirect_alert_sheet")
     ) {
-        Surface(
-            color = p.surface,
-            shape = RoundedCornerShape(20.dp),
-            border = BorderStroke(1.dp, p.accent),
-            shadowElevation = 12.dp,
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-                .testTag("redirect_permission_banner")
+                .background(amoledBg)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(horizontal = 20.dp)
+                .padding(top = 6.dp, bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(lime.copy(alpha = 0.14f))
+                        .border(1.dp, lime.copy(alpha = 0.55f), RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(p.accentSoft)
-                            .border(1.dp, p.accent, RoundedCornerShape(10.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shield,
-                            contentDescription = "Redirect shield",
-                            tint = p.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isPopup) "Pop-up blocked • Allow opening?" else "Redirect detected • Allow leaving site?",
-                            color = p.textPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "$targetDomain  •  $targetUrl",
-                            color = p.textSecondary,
-                            style = UdmMonoTextStyle,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = "Redirect alert",
+                        tint = lime,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "REDIRECT ALERT",
+                        color = lime,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.1.sp
+                    )
+                    Text(
+                        text = if (isPopup) "This website is trying to open a pop-up window." else "This website is trying to redirect you.",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(cardBg)
+                    .border(1.dp, cardBorder, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Destination",
+                    color = mutedText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = targetDomain,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = targetUrl,
+                    style = UdmMonoTextStyle,
+                    color = lime,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (sourceDomain.isNotBlank()) {
+                    Text(
+                        text = "From: $sourceDomain",
+                        color = mutedText,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (reason.isNotBlank()) {
+                    Text(
+                        text = reason,
+                        color = Color(0xFFC4C4C4),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onBlock,
+                    border = BorderStroke(1.dp, Color(0xFF333333)),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .height(48.dp)
+                        .testTag("redirect_block_btn")
                 ) {
-                    OutlinedButton(
-                        onClick = onBlock,
-                        border = BorderStroke(1.dp, p.borderStrong),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .testTag("redirect_block_btn")
-                    ) {
-                        Text("Block", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    OutlinedButton(
-                        onClick = onAllowOnce,
-                        border = BorderStroke(1.dp, p.accent),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .testTag("redirect_allow_once_btn")
-                    ) {
-                        Text("Allow once", color = p.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    }
-                    Button(
-                        onClick = onAllow,
-                        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .testTag("redirect_allow_btn")
-                    ) {
-                        Text("Allow", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
+                    Text(
+                        text = "Block",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
                 }
+                Button(
+                    onClick = onAllowOnce,
+                    colors = ButtonDefaults.buttonColors(containerColor = lime, contentColor = limeFg),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .height(48.dp)
+                        .testTag("redirect_allow_btn")
+                ) {
+                    Text(
+                        text = "Allow",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = onAlwaysAllow,
+                border = BorderStroke(1.dp, lime.copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .height(48.dp)
+                    .testTag("redirect_always_allow_btn")
+            ) {
+                Text(
+                    text = "Always allow",
+                    color = lime,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
             }
         }
     }

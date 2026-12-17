@@ -45,8 +45,8 @@ interface DownloadDao {
     @Query("UPDATE downloads SET status = :status, speedBytesPerSec = 0, errorMessage = :error WHERE id = :id")
     suspend fun updateStatus(id: String, status: DownloadStatus, error: String = "")
 
-    @Query("UPDATE downloads SET url = :newUrl, headersJson = :headersJson, status = :status, errorMessage = '' WHERE id = :id")
-    suspend fun refreshUrl(id: String, newUrl: String, headersJson: String, status: DownloadStatus)
+    @Query("UPDATE downloads SET url = :newUrl, headersJson = :headersJson, isHls = :isHls, mimeType = :mimeType, status = :status, errorMessage = '' WHERE id = :id")
+    suspend fun refreshUrl(id: String, newUrl: String, headersJson: String, isHls: Boolean, mimeType: String, status: DownloadStatus)
 
     @Query("UPDATE downloads SET fileName = :fileName, localPath = :localPath, contentUri = :contentUri WHERE id = :id")
     suspend fun updateFileLocation(id: String, fileName: String, localPath: String, contentUri: String)
@@ -89,6 +89,9 @@ interface BrowserDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHistory(entry: HistoryEntity)
+
+    @Query("DELETE FROM history WHERE url = :url")
+    suspend fun deleteHistoryByUrl(url: String)
 
     @Query("DELETE FROM history")
     suspend fun clearHistory()

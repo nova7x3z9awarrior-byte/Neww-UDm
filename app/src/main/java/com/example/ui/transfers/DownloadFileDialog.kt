@@ -42,6 +42,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -213,6 +214,7 @@ fun DownloadFileDialog(
                     )
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(34.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(p.accentSoft)
@@ -251,12 +253,13 @@ fun DownloadFileDialog(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
                             contentDescription = "Copy link",
                             tint = p.textSecondary,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(19.dp)
                                 .clickable {
                                     if (urlText.isNotBlank()) {
@@ -270,6 +273,7 @@ fun DownloadFileDialog(
                             contentDescription = "Preview video/audio",
                             tint = p.textSecondary,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(20.dp)
                                 .clickable {
                                     if (urlText.isNotBlank()) {
@@ -282,6 +286,7 @@ fun DownloadFileDialog(
                             contentDescription = "Inspect headers",
                             tint = if (showHeaders) p.accent else p.textSecondary,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(20.dp)
                                 .clickable { showHeaders = !showHeaders }
                         )
@@ -290,6 +295,7 @@ fun DownloadFileDialog(
                             contentDescription = "Expand link",
                             tint = p.textSecondary,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(20.dp)
                                 .clickable { expandUrl = !expandUrl }
                         )
@@ -307,6 +313,7 @@ fun DownloadFileDialog(
                         contentDescription = "Share link",
                         tint = p.textSecondary,
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(19.dp)
                             .clickable {
                                 if (urlText.isNotBlank()) {
@@ -361,6 +368,7 @@ fun DownloadFileDialog(
                         contentDescription = "Edit URL",
                         tint = p.textSecondary,
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(18.dp)
                             .clickable {
                                 expandUrl = true
@@ -482,6 +490,7 @@ fun DownloadFileDialog(
                             contentDescription = "Recent folders",
                             tint = p.textSecondary,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(20.dp)
                                 .clickable { showFolderHistory = true }
                         )
@@ -524,6 +533,7 @@ fun DownloadFileDialog(
                         contentDescription = "New subfolder",
                         tint = p.accent,
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(21.dp)
                             .clickable { showNewSubfolderRow = !showNewSubfolderRow }
                     )
@@ -560,6 +570,7 @@ fun DownloadFileDialog(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable {
                                     val clean = DownloadEngine.sanitizeFileName(newSubfolderName).trim()
@@ -697,6 +708,7 @@ fun DownloadFileDialog(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(10.dp))
                             .clickable(enabled = urlText.isNotBlank()) {
                                 onConfirm(buildRequestOptions(startImmediately = false))
@@ -712,6 +724,7 @@ fun DownloadFileDialog(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable { onDismiss() }
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
@@ -723,6 +736,7 @@ fun DownloadFileDialog(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable(enabled = urlText.isNotBlank()) {
                                     onConfirm(buildRequestOptions(startImmediately = true))
@@ -747,6 +761,7 @@ private fun UdmCheckboxItem(
     val p = LocalUdmPalette.current
     Row(
         modifier = modifier
+            .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(8.dp))
             .clickable { onToggle() }
             .padding(vertical = 3.dp),

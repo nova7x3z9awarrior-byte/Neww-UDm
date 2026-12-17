@@ -27,12 +27,14 @@ import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
@@ -40,11 +42,13 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,12 +64,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.HistoryEntity
 import com.example.data.preferences.AccentPreset
 import com.example.data.preferences.CustomSearchEngine
 import com.example.data.preferences.DownloadPageStyle
 import com.example.data.preferences.NameLinesOption
 import com.example.data.preferences.PopupPolicy
+import com.example.data.preferences.ProtectionMode
+import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.SettingsRepository
 import com.example.data.preferences.ThemeMode
 import com.example.data.preferences.UdmSettings
@@ -79,6 +86,9 @@ import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
 import com.example.ui.theme.accentColorsFor
 import com.example.ui.transfers.UdmDialogShell
+import java.text.DateFormat
+import java.text.NumberFormat
+import java.util.Date
 
 @Composable
 fun SettingsSubHeader(title: String, onBack: () -> Unit) {
@@ -95,6 +105,7 @@ fun SettingsSubHeader(title: String, onBack: () -> Unit) {
                 shape = RoundedCornerShape(12.dp),
                 onClick = onBack,
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .size(38.dp)
                     .testTag("settings_back_btn")
             ) {
@@ -232,6 +243,7 @@ fun AppearanceSettingsPage(
                                         val active = settings.nameLines == opt
                                         Box(
                                             modifier = Modifier
+                                                .minimumInteractiveComponentSize()
                                                 .clip(CircleShape)
                                                 .background(if (active) p.accentSoft else p.surface2)
                                                 .border(1.dp, if (active) p.accent else p.borderSubtle, CircleShape)
@@ -334,7 +346,7 @@ fun BrowserSettingsPage(
                             NavSettingRow(
                                 icon = Icons.Rounded.Shield,
                                 title = "Pop-ups and redirects",
-                                subtitle = "${if (settings.adBlocking) "Ads blocked" else "Ads allowed"} · Pop-ups: ${settings.popupPolicy.label}",
+                                subtitle = "${if (settings.adBlocking) "Ads blocked" else "Ads allowed"} · Redirects: ${settings.redirectProtectionMode.label} · Pop-ups: ${settings.popupPolicy.label}",
                                 onClick = { viewModel.setSettingsPage(SettingsPage.BROWSER_POPUPS) }
                             )
                         }
@@ -351,7 +363,7 @@ fun BrowserSettingsPage(
                                 icon = Icons.Rounded.BookmarkBorder,
                                 title = "Bookmarks",
                                 subtitle = "",
-                                onClick = { viewModel.selectMainTab(MainNavTab.BROWSER) }
+                                onClick = { viewModel.openBookmarksStartPage() }
                             )
                             HairlineDivider()
                             NavSettingRow(
@@ -406,7 +418,7 @@ fun BrowserSettingsPage(
     }
 
     if (showPrivacyDialog) {
-        var pinInput by remember(settings.vaultPin) { mutableStateOf(settings.vaultPin) }
+        var pinInput by remember(showPrivacyDialog) { mutableStateOf("") }
         UdmDialogShell("Privacy and site data", "Browsing privacy & vault lock", Icons.Rounded.Lock, { showPrivacyDialog = false }) {
             BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
                 Column {
@@ -422,7 +434,7 @@ fun BrowserSettingsPage(
             OutlinedTextField(
                 value = pinInput,
                 onValueChange = { pinInput = it },
-                label = { Text("Password Manager PIN (blank = off)", fontSize = 12.sp) },
+                label = { Text("Set new Vault PIN (use Remove PIN to clear)", fontSize = 12.sp) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 colors = OutlinedTextFieldDefaults.colors(
@@ -434,7 +446,10 @@ fun BrowserSettingsPage(
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = { viewModel.updateVaultPin(pinInput) },
+                    onClick = {
+                        viewModel.updateVaultPin(pinInput)
+                        pinInput = ""
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f)
@@ -509,6 +524,7 @@ fun BrowserGeneralPage(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         engines.forEach { eng ->
                             val active = settings.searchEngine == eng.name
+                            val isCustom = settings.customSearchEngines.any { it.name == eng.name && it.urlTemplate == eng.urlTemplate }
                             BentoCard(
                                 shape = RoundedCornerShape(16.dp),
                                 backgroundColor = if (active) p.accentSoft else p.surface,
@@ -533,15 +549,30 @@ fun BrowserGeneralPage(
                                             Text(eng.urlTemplate, style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 11.sp)
                                         }
                                     }
-                                    Box(
-                                        modifier = Modifier
-                                            .size(20.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .border(1.5.dp, if (active) p.accent else p.borderStrong, RoundedCornerShape(6.dp)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (active) {
-                                            Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(p.accent))
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        if (isCustom) {
+                                            IconButton(
+                                                onClick = {
+                                                    viewModel.updateSettings { s ->
+                                                        val remaining = s.customSearchEngines.filterNot { it.name == eng.name }
+                                                        val nextActive = if (s.searchEngine == eng.name) "Google" else s.searchEngine
+                                                        s.copy(customSearchEngines = remaining, searchEngine = nextActive)
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete search engine", tint = p.textSecondary, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .border(1.5.dp, if (active) p.accent else p.borderStrong, RoundedCornerShape(6.dp)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (active) {
+                                                Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(p.accent))
+                                            }
                                         }
                                     }
                                 }
@@ -600,6 +631,7 @@ fun BrowserGeneralPage(
                                         Box(
                                             modifier = Modifier
                                                 .weight(1f)
+                                                .minimumInteractiveComponentSize()
                                                 .clip(CircleShape)
                                                 .background(if (active) p.accentSoft else p.surface2)
                                                 .border(1.dp, if (active) p.accent else p.borderSubtle, CircleShape)
@@ -661,14 +693,19 @@ fun BrowserGeneralPage(
             )
             Button(
                 onClick = {
-                    if (name.isNotBlank() && url.isNotBlank()) {
+                    val cleanName = name.trim()
+                    val cleanUrl = url.trim()
+                    val alreadyExists = engines.any { it.name.equals(cleanName, ignoreCase = true) }
+                    if (cleanName.isNotBlank() && cleanUrl.isNotBlank() && !alreadyExists) {
                         viewModel.updateSettings {
                             it.copy(
-                                customSearchEngines = it.customSearchEngines + CustomSearchEngine(name.trim(), url.trim()),
-                                searchEngine = name.trim()
+                                customSearchEngines = it.customSearchEngines + CustomSearchEngine(cleanName, cleanUrl),
+                                searchEngine = cleanName
                             )
                         }
                         showAddEngine = false
+                    } else if (alreadyExists) {
+                        viewModel.showToast("Search engine \"$cleanName\" already exists")
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
@@ -687,8 +724,16 @@ fun BrowserPopupsPage(
 ) {
     val p = LocalUdmPalette.current
     var showAllowedSites by remember { mutableStateOf(false) }
-    var showFilterLists by remember { mutableStateOf(false) }
+    var showAllowedRedirectPairs by remember { mutableStateOf(false) }
     BackHandler { onBack() }
+
+    val enabledListsCount = settings.filterLists.count { it.enabled }
+    val activeRulesLabel = remember(settings.filterLists) {
+        NumberFormat.getIntegerInstance().format(viewModel.adBlockEngine.activeRuleCount(settings.filterLists))
+    }
+    val allowedRedirectCount = remember(settings.allowedRedirectPairs) {
+        settings.allowedRedirectPairs.values.sumOf { it.size }
+    }
 
     val policies = listOf(
         Triple(PopupPolicy.ASK_ME, "A card above the footer asks before a pop-up or redirect opens.", Icons.Rounded.Notifications),
@@ -705,27 +750,150 @@ fun BrowserPopupsPage(
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionLabel("Ads")
+                    SectionLabel("Protection mode")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ProtectionMode.entries.forEach { mode ->
+                            val active = settings.protectionMode == mode
+                            BentoCard(
+                                shape = RoundedCornerShape(16.dp),
+                                backgroundColor = if (active) p.accentSoft else p.surface,
+                                borderColor = if (active) p.accent else p.borderSubtle,
+                                onClick = { viewModel.setProtectionMode(mode) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("protection_mode_${mode.name.lowercase()}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(p.surface2),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Shield,
+                                                contentDescription = null,
+                                                tint = if (active) p.accent else p.textSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Column {
+                                            Text(mode.label, color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                            Text(mode.description, color = p.textSecondary, fontSize = 12.sp)
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .border(1.5.dp, if (active) p.accent else p.borderStrong, RoundedCornerShape(6.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (active) Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(p.accent))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Redirect protection")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RedirectProtectionMode.entries.forEach { rMode ->
+                            val active = settings.redirectProtectionMode == rMode
+                            BentoCard(
+                                shape = RoundedCornerShape(16.dp),
+                                backgroundColor = if (active) p.accentSoft else p.surface,
+                                borderColor = if (active) p.accent else p.borderSubtle,
+                                onClick = { viewModel.setRedirectProtectionMode(rMode) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("redirect_mode_${rMode.name.lowercase()}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(p.surface2),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.OpenInNew,
+                                                contentDescription = null,
+                                                tint = if (active) p.accent else p.textSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Column {
+                                            Text(rMode.label, color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                            Text(rMode.description, color = p.textSecondary, fontSize = 12.sp)
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .border(1.5.dp, if (active) p.accent else p.borderStrong, RoundedCornerShape(6.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (active) Box(Modifier.size(10.dp).clip(RoundedCornerShape(3.dp)).background(p.accent))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Ads & exceptions")
                     BentoCard(shape = RoundedCornerShape(24.dp)) {
                         Column {
                             SwitchSettingRow(
                                 title = "Ad blocking",
                                 subtitle = "Blocks ads, pop-unders, and trackers on the pages you open.",
-                                checked = settings.adBlocking,
-                                onToggle = { v -> viewModel.updateSettings { it.copy(adBlocking = v) } }
+                                checked = settings.adBlocking && settings.protectionMode != ProtectionMode.DISABLED,
+                                onToggle = { v ->
+                                    viewModel.setProtectionMode(if (v) ProtectionMode.STANDARD else ProtectionMode.DISABLED)
+                                }
                             )
                             HairlineDivider()
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { showFilterLists = true }
-                                    .padding(16.dp),
+                                    .clickable { viewModel.setSettingsPage(SettingsPage.BROWSER_FILTER_LISTS) }
+                                    .padding(16.dp)
+                                    .testTag("setting_filter_lists_row"),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Column {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                     Text("Filter lists", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                    Text("6 built-in lists • ${viewModel.adBlockEngine.totalRuleCount} active rules", color = p.textSecondary, fontSize = 12.sp)
+                                    Text(
+                                        text = "$enabledListsCount of ${settings.filterLists.size} built-in lists · $activeRulesLabel active rules",
+                                        color = p.textSecondary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                                 Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
                             }
@@ -744,6 +912,41 @@ fun BrowserPopupsPage(
                                     Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
                                 }
                             }
+                            HairlineDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showAllowedRedirectPairs = true }
+                                    .padding(16.dp)
+                                    .testTag("setting_allowed_redirects_row"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("Always-allowed redirects", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text("Site pairs you chose to always allow", color = p.textSecondary, fontSize = 12.sp)
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(if (allowedRedirectCount == 0) "None" else allowedRedirectCount.toString(), color = p.textSecondary, fontSize = 12.sp)
+                                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            HairlineDivider()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { viewModel.resetAdBlockingDefaults() }
+                                    .padding(16.dp)
+                                    .testTag("reset_adblock_defaults_btn"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("Reset to defaults", color = p.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("Restore Standard mode, all ${settings.filterLists.size} filter lists, and Ask me pop-ups", color = p.textSecondary, fontSize = 12.sp)
+                                }
+                                Icon(Icons.Rounded.Refresh, contentDescription = "Reset ad-blocking defaults", tint = p.accent, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
                     Text("Turn blocking off for one site from the page's ⋮ menu.", color = p.textSecondary, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
@@ -752,7 +955,7 @@ fun BrowserPopupsPage(
 
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionLabel("Pop-ups and redirects")
+                    SectionLabel("Pop-up policy")
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         policies.forEach { (policy, desc, icon) ->
                             val active = settings.popupPolicy == policy
@@ -761,12 +964,7 @@ fun BrowserPopupsPage(
                                 backgroundColor = if (active) p.accentSoft else p.surface,
                                 borderColor = if (active) p.accent else p.borderSubtle,
                                 onClick = {
-                                    viewModel.updateSettings {
-                                        it.copy(
-                                            popupPolicy = policy,
-                                            blockPopups = (policy != PopupPolicy.ALWAYS_ALLOW)
-                                        )
-                                    }
+                                    viewModel.setPopupPolicy(policy)
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -805,25 +1003,6 @@ fun BrowserPopupsPage(
         }
     }
 
-    if (showFilterLists) {
-        val lists = listOf(
-            "EasyList Base Rules", "EasyPrivacy Trackers", "AdGuard Popups & Redirects",
-            "Peter Lowe's Ad & Tracking List", "Streaming Site Popunder Shield", "Cosmetic Banner Collapser"
-        )
-        UdmDialogShell("Filter lists", "${lists.size} rulesets • ${viewModel.adBlockEngine.totalRuleCount} active rules", Icons.Rounded.Shield, { showFilterLists = false }) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    lists.forEach { l ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(l, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     if (showAllowedSites) {
         var newSite by remember { mutableStateOf("") }
         UdmDialogShell("Allowed sites", "Sites where ads are allowed", Icons.Rounded.Language, { showAllowedSites = false }) {
@@ -836,8 +1015,7 @@ fun BrowserPopupsPage(
                 Button(
                     onClick = {
                         if (newSite.isNotBlank()) {
-                            val clean = newSite.trim()
-                            viewModel.updateSettings { it.copy(allowedSites = (it.allowedSites + clean).distinct()) }
+                            viewModel.addAllowedSite(newSite)
                             newSite = ""
                         }
                     },
@@ -850,13 +1028,197 @@ fun BrowserPopupsPage(
             } else {
                 settings.allowedSites.forEach { site ->
                     Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface2).padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface2).padding(horizontal = 12.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(site, color = p.textPrimary, fontSize = 12.sp)
-                        Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = p.textSecondary, modifier = Modifier.size(16.dp).clickable {
-                            viewModel.updateSettings { it.copy(allowedSites = it.allowedSites - site) }
-                        })
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Remove",
+                            tint = p.textSecondary,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(16.dp)
+                                .clickable { viewModel.removeAllowedSite(site) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAllowedRedirectPairs) {
+        UdmDialogShell(
+            "Always-allowed redirects",
+            "Redirects you allowed permanently",
+            Icons.Rounded.OpenInNew,
+            { showAllowedRedirectPairs = false }
+        ) {
+            if (settings.allowedRedirectPairs.isEmpty()) {
+                Text("No saved redirect rules yet.", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
+            } else {
+                settings.allowedRedirectPairs.entries.forEach { (srcBase, targets) ->
+                    targets.forEach { dstBase ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p.surface2)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "$srcBase → $dstBase",
+                                style = UdmMonoTextStyle,
+                                color = p.textPrimary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Remove redirect rule",
+                                tint = p.textSecondary,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(16.dp)
+                                    .clickable { viewModel.removeAllowedRedirectPair(srcBase, dstBase) }
+                            )
+                        }
+                    }
+                }
+                Button(
+                    onClick = {
+                        viewModel.clearAllowedRedirectPairs()
+                        showAllowedRedirectPairs = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.dangerBg, contentColor = p.danger),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Clear all redirect rules", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            }
+        }
+    }
+}
+
+@Composable
+fun FilterListsPage(
+    settings: UdmSettings,
+    viewModel: UdmViewModel,
+    onBack: () -> Unit
+) {
+    val p = LocalUdmPalette.current
+    val numberFmt = remember { NumberFormat.getIntegerInstance() }
+    val updateState by viewModel.filterUpdateState.collectAsStateWithLifecycle()
+    BackHandler { onBack() }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        SettingsSubHeader("Filter lists", onBack)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
+                BentoCard(shape = RoundedCornerShape(20.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f).padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = "Offline filter cache",
+                                color = p.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            val dateLabel = if (updateState.lastUpdatedMs > 0L) {
+                                "${updateState.statusText} · ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(updateState.lastUpdatedMs))}"
+                            } else {
+                                updateState.statusText
+                            }
+                            Text(
+                                text = dateLabel,
+                                color = p.textSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Button(
+                            onClick = { viewModel.refreshFilterListsNow() },
+                            enabled = !updateState.isUpdating,
+                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                text = if (updateState.isUpdating) "Syncing..." else "Update",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+            item {
+                SectionLabel("Built in")
+            }
+            item {
+                BentoCard(shape = RoundedCornerShape(24.dp)) {
+                    Column {
+                        settings.filterLists.forEachIndexed { idx, item ->
+                            if (idx > 0) HairlineDivider()
+                            val countLabel = remember(item.id, updateState.lastUpdatedMs) {
+                                numberFmt.format(viewModel.adBlockEngine.ruleCountFor(item.id))
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { viewModel.toggleFilterList(item.id) }
+                                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                                    .testTag("filter_list_row_${item.id}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text(
+                                        text = item.name,
+                                        color = p.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = item.description,
+                                        color = p.textSecondary,
+                                        fontSize = 12.sp,
+                                        lineHeight = 16.sp
+                                    )
+                                    Text(
+                                        text = "$countLabel rules · ${if (item.enabled) "Active" else "Off"}",
+                                        color = if (item.enabled) p.textSecondary else p.textSecondary.copy(alpha = 0.65f),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                UdmSwitch(
+                                    checked = item.enabled,
+                                    onCheckedChange = { viewModel.toggleFilterList(item.id) },
+                                    contentDesc = item.name
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -906,6 +1268,7 @@ fun BrowserMorePage(
                                         val active = settings.minVideoFileSizeLabel == sz || isCustomActive
                                         Box(
                                             modifier = Modifier
+                                                .minimumInteractiveComponentSize()
                                                 .clip(CircleShape)
                                                 .background(if (active) p.accentSoft else p.surface2)
                                                 .border(1.dp, if (active) p.accent else p.borderSubtle, CircleShape)
@@ -933,6 +1296,7 @@ fun BrowserMorePage(
                                         val active = settings.defaultFilesCategory == c
                                         Box(
                                             modifier = Modifier
+                                                .minimumInteractiveComponentSize()
                                                 .clip(CircleShape)
                                                 .background(if (active) p.accentSoft else p.surface2)
                                                 .border(1.dp, if (active) p.accent else p.borderSubtle, CircleShape)

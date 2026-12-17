@@ -47,7 +47,7 @@ import com.example.ui.UdmViewModel
 import com.example.ui.browser.BrowserScreen
 import com.example.ui.browser.VideoPlayerOverlay
 import com.example.ui.components.MainNavTab
-import com.example.ui.components.RedirectPermissionBanner
+import com.example.ui.components.RedirectAlertBottomSheet
 import com.example.ui.components.UdmBottomNav
 import com.example.ui.components.UdmToastOverlay
 import com.example.ui.settings.SettingsScreen
@@ -209,17 +209,18 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
                         )
                     }
 
-                    // Redirect / Pop-up Permission Popup anchored directly above the footer
-                    if (activeMainTab == MainNavTab.BROWSER && pendingRedirect != null) {
-                        RedirectPermissionBanner(
-                            visible = true,
-                            targetDomain = pendingRedirect!!.targetDomain,
-                            targetUrl = pendingRedirect!!.targetUrl,
-                            isPopup = pendingRedirect!!.isPopup,
-                            onAllow = { viewModel.allowRedirectAlways() },
+                    // Redirect / Pop-up Confirmation Sheet (AMOLED Black + Lime)
+                    val redirectReq = pendingRedirect
+                    if (activeMainTab == MainNavTab.BROWSER && redirectReq != null) {
+                        RedirectAlertBottomSheet(
+                            targetDomain = redirectReq.targetDomain,
+                            targetUrl = redirectReq.targetUrl,
+                            sourceDomain = redirectReq.sourceDomain,
+                            reason = redirectReq.reason,
+                            isPopup = redirectReq.isPopup,
+                            onAlwaysAllow = { viewModel.allowRedirectAlways() },
                             onAllowOnce = { viewModel.allowRedirectOnce() },
-                            onBlock = { viewModel.blockPendingRedirect() },
-                            modifier = Modifier.align(Alignment.BottomCenter)
+                            onBlock = { viewModel.blockPendingRedirect() }
                         )
                     }
 
@@ -265,6 +266,7 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
                     autoRotateFullscreen = settings.autoRotateFullscreen,
                     smartVideoOrientation = settings.smartVideoOrientation,
                     subtitlesEnabled = settings.subtitlesEnabled,
+                    subtitlesLanguage = settings.subtitlesLanguage,
                     onClose = { viewModel.closePlayer() }
                 )
             }
