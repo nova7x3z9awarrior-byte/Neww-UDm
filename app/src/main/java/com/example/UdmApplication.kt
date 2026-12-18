@@ -53,11 +53,21 @@ class UdmApplication : Application() {
         redirectProtectionEngine = RedirectProtectionEngine(adBlockEngine)
         cloudflareDohDns = CloudflareDohDns { cloudflareDnsEnabled }
 
+        val defaultBrowserUa = com.example.ui.browser.BrowserMediaHelpers.getMobileUserAgent(this)
         okHttpClient = OkHttpClient.Builder()
             .dns(cloudflareDohDns)
+            .addInterceptor { chain ->
+                val original = chain.request()
+                val reqBuilder = original.newBuilder()
+                if (original.header("User-Agent").isNullOrBlank()) {
+                    reqBuilder.header("User-Agent", defaultBrowserUa)
+                }
+                chain.proceed(reqBuilder.build())
+            }
+            .retryOnConnectionFailure(true)
             .connectionPool(ConnectionPool(40, 5, TimeUnit.MINUTES))
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -94,5 +104,17 @@ class UdmApplication : Application() {
                 )
             }
         }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND) {
+            runCatching { okHttpClient.connectionPool.evictAll() }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        runCatching { okHttpClient.connectionPool.evictAll() }
     }
 }

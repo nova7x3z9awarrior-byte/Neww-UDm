@@ -70,8 +70,9 @@ class HlsMuxer(
     ): MuxResult = withContext(Dispatchers.IO) {
         if (!workDir.exists()) workDir.mkdirs()
 
-        val resolved = resolvePlaylists(playlistUrl, headers, preferredQuality, httpClient, preferLowestForAudio = audioOnly)
-        val audioPlaylistText = resolved.audioPlaylistUrl?.let { fetchText(it, headers, httpClient) }
+        val cleanHeaders = sanitizeHeaders(headers)
+        val resolved = resolvePlaylists(playlistUrl, cleanHeaders, preferredQuality, httpClient, preferLowestForAudio = audioOnly)
+        val audioPlaylistText = resolved.audioPlaylistUrl?.let { fetchText(it, cleanHeaders, httpClient) }
         val audioSegments = if (resolved.audioPlaylistUrl != null && !audioPlaylistText.isNullOrBlank()) {
             parseSegments(resolved.audioPlaylistUrl, audioPlaylistText)
         } else {
@@ -91,7 +92,7 @@ class HlsMuxer(
             downloadInitMapIfPresent(
                 baseUrl = resolved.videoPlaylistUrl,
                 playlistText = resolved.videoPlaylistText,
-                headers = headers,
+                headers = cleanHeaders,
                 outFile = File(workDir, "init_video.mp4"),
                 httpClient = httpClient
             )
@@ -101,7 +102,7 @@ class HlsMuxer(
             downloadInitMapIfPresent(
                 baseUrl = resolved.audioPlaylistUrl,
                 playlistText = audioPlaylistText,
-                headers = headers,
+                headers = cleanHeaders,
                 outFile = File(workDir, "init_audio.mp4"),
                 httpClient = httpClient
             )
@@ -109,12 +110,19 @@ class HlsMuxer(
 
         val keyCache = HashMap<String, ByteArray>()
         (videoSegments + audioSegments).mapNotNull { it.keyUrl }.distinct().forEach { kUrl ->
-            fetchBytes(kUrl, headers, httpClient)?.let { keyCache[kUrl] = it }
+            fetchBytes(kUrl, cleanHeaders, httpClient)?.let { keyCache[kUrl] = it }
         }
 
         val totalCount = videoSegments.size + audioSegments.size
         val completedCount = AtomicLong(0L)
         val downloadedBytes = AtomicLong(0L)
+
+        // Clean up orphaned .tmp files from prior interrupted runs before scanning completed segments
+        workDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.endsWith(".tmp")) {
+                runCatching { f.delete() }
+            }
+        }
 
         // Pre-account already downloaded segments for pause/resume support
         videoSegments.forEach { seg ->
@@ -132,8 +140,14 @@ class HlsMuxer(
             }
         }
 
-        val semaphore = Semaphore(concurrency.coerceIn(1, 32))
+        val semaphore = Semaphore(concurrency.coerceIn(1, 10))
         var lastEmitMs = 0L
+
+        val initDone = completedCount.get().toInt()
+        val initBytes = downloadedBytes.get()
+        val initAvg = if (initDone > 0) initBytes / initDone else 450_000L
+        val initEstTotal = (initAvg * totalCount).coerceAtLeast(initBytes)
+        onProgress(HlsProgress(initDone, totalCount, initBytes, initEstTotal))
 
         suspend fun downloadSegmentList(segments: List<SegmentTask>, prefix: String) = coroutineScope {
             val jobs = segments.map { seg ->
@@ -148,12 +162,12 @@ class HlsMuxer(
                         val iv = if (keyBytes != null) (seg.keyIv ?: defaultSequenceIv(seg.index)) else null
                         val writtenBytes = streamSegmentWithRetry(
                             url = seg.url,
-                            headers = headers,
+                            headers = cleanHeaders,
                             byteRangeHeader = seg.byteRangeHeader,
                             destTmp = tmp,
                             aesKey = keyBytes,
                             aesIv = iv,
-                            retries = 3,
+                            retries = 4,
                             httpClient = httpClient
                         ) ?: throw IllegalStateException("Failed downloading segment ${seg.index}")
 
@@ -191,10 +205,14 @@ class HlsMuxer(
             val videoFile = File(workDir, "combined_video.ts")
             FileOutputStream(videoFile).use { out ->
                 if (videoMapFile != null && videoMapFile.exists()) {
-                    videoMapFile.inputStream().use { it.copyTo(out) }
+                    videoMapFile.inputStream().use { it.copyTo(out, bufferSize = 65536) }
                 }
                 for (seg in videoSegments.sortedBy { it.index }) {
-                    File(workDir, "vseg_%05d.bin".format(seg.index)).inputStream().use { it.copyTo(out) }
+                    val segFile = File(workDir, "vseg_%05d.bin".format(seg.index))
+                    if (!segFile.exists() || segFile.length() == 0L) {
+                        throw IllegalStateException("Missing video segment ${seg.index}")
+                    }
+                    segFile.inputStream().use { it.copyTo(out, bufferSize = 65536) }
                 }
             }
             combinedVideo = videoFile
@@ -205,10 +223,14 @@ class HlsMuxer(
             val audioFile = File(workDir, "combined_audio.ts")
             FileOutputStream(audioFile).use { out ->
                 if (audioMapFile != null && audioMapFile.exists()) {
-                    audioMapFile.inputStream().use { it.copyTo(out) }
+                    audioMapFile.inputStream().use { it.copyTo(out, bufferSize = 65536) }
                 }
                 for (seg in audioSegments.sortedBy { it.index }) {
-                    File(workDir, "aseg_%05d.bin".format(seg.index)).inputStream().use { it.copyTo(out) }
+                    val segFile = File(workDir, "aseg_%05d.bin".format(seg.index))
+                    if (!segFile.exists() || segFile.length() == 0L) {
+                        throw IllegalStateException("Missing audio segment ${seg.index}")
+                    }
+                    segFile.inputStream().use { it.copyTo(out, bufferSize = 65536) }
                 }
             }
             combinedAudio = audioFile
@@ -216,11 +238,11 @@ class HlsMuxer(
 
         val result = when {
             downloadAudioOnlyStream && combinedAudio != null && audioMapFile != null && audioMapFile.exists() -> {
-                combinedAudio.copyTo(outputFile, overwrite = true)
+                combinedAudio.copyTo(outputFile, overwrite = true, bufferSize = 65536)
                 MuxResult(outputFile, isMp4Container = true, isAudioOnly = true)
             }
             combinedAudio == null && combinedVideo != null && videoMapFile != null && videoMapFile.exists() -> {
-                combinedVideo.copyTo(outputFile, overwrite = true)
+                combinedVideo.copyTo(outputFile, overwrite = true, bufferSize = 65536)
                 MuxResult(outputFile, isMp4Container = true, isAudioOnly = false)
             }
             else -> {
@@ -230,7 +252,7 @@ class HlsMuxer(
                     MuxResult(outputFile, isMp4Container = true, isAudioOnly = audioOnly)
                 } else {
                     val fallbackSource = if (downloadAudioOnlyStream) combinedAudio else (combinedVideo ?: combinedAudio)
-                    fallbackSource?.copyTo(outputFile, overwrite = true)
+                    fallbackSource?.copyTo(outputFile, overwrite = true, bufferSize = 65536)
                     MuxResult(outputFile, isMp4Container = false, isAudioOnly = downloadAudioOnlyStream)
                 }
             }
@@ -240,7 +262,7 @@ class HlsMuxer(
         result
     }
 
-    private fun downloadInitMapIfPresent(
+    private suspend fun downloadInitMapIfPresent(
         baseUrl: String,
         playlistText: String,
         headers: Map<String, String>,
@@ -258,7 +280,7 @@ class HlsMuxer(
         return if (outFile.exists() && outFile.length() > 0L) outFile else null
     }
 
-    private fun resolvePlaylists(
+    private suspend fun resolvePlaylists(
         playlistUrl: String,
         headers: Map<String, String>,
         preferredQuality: String,
@@ -427,6 +449,7 @@ class HlsMuxer(
             val buffer = ByteBuffer.allocate(maxBufferSize)
             val bufferInfo = MediaCodec.BufferInfo()
 
+            val lastPtsByTrack = HashMap<Int, Long>()
             for (extractor in extractors) {
                 val mappedForThisExtractor = trackJobs.filter { it.first === extractor }
                 if (mappedForThisExtractor.isEmpty()) continue
@@ -437,10 +460,14 @@ class HlsMuxer(
                     bufferInfo.offset = 0
                     bufferInfo.size = extractor.readSampleData(buffer, 0)
                     if (bufferInfo.size < 0) break
-                    bufferInfo.presentationTimeUs = extractor.sampleTime
+                    val rawPts = extractor.sampleTime.coerceAtLeast(0L)
                     bufferInfo.flags = extractor.sampleFlags
                     val dstTrack = indexMap[extractor.sampleTrackIndex]
                     if (dstTrack != null) {
+                        val prevPts = lastPtsByTrack[dstTrack]
+                        val monotonicPts = if (prevPts != null && rawPts <= prevPts) prevPts + 1L else rawPts
+                        lastPtsByTrack[dstTrack] = monotonicPts
+                        bufferInfo.presentationTimeUs = monotonicPts
                         muxer.writeSampleData(dstTrack, buffer, bufferInfo)
                     }
                     extractor.advance()
@@ -455,15 +482,31 @@ class HlsMuxer(
         }
     }
 
-    private fun fetchText(url: String, headers: Map<String, String>, httpClient: OkHttpClient): String? = runCatching {
-        val b = Request.Builder().url(url).get()
-        headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
-        httpClient.newCall(b.build()).execute().use { resp ->
-            if (!resp.isSuccessful) null else resp.body?.string()
+    private suspend fun fetchText(url: String, headers: Map<String, String>, httpClient: OkHttpClient): String? {
+        repeat(3) { attempt ->
+            val outcome = runCatching {
+                val b = Request.Builder().url(url).get()
+                headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
+                b.header("Accept-Encoding", "identity")
+                httpClient.newCall(b.build()).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> resp.body?.string() to 0L
+                        resp.code == 429 || resp.code == 502 || resp.code == 503 || resp.code == 504 -> {
+                            val retrySec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)
+                            null to (retrySec?.times(1000L) ?: (400L * (1 shl attempt)))
+                        }
+                        else -> null to -1L
+                    }
+                }
+            }.getOrElse { null to (350L * (attempt + 1)) }
+            if (outcome.first != null) return outcome.first
+            if (outcome.second < 0L) return null
+            if (attempt < 2) delay(outcome.second)
         }
-    }.getOrNull()
+        return null
+    }
 
-    private fun fetchBytes(url: String, headers: Map<String, String>, httpClient: OkHttpClient): ByteArray? =
+    private suspend fun fetchBytes(url: String, headers: Map<String, String>, httpClient: OkHttpClient): ByteArray? =
         downloadBytes(url, headers, null, httpClient)
 
     private suspend fun streamSegmentWithRetry(
@@ -477,13 +520,23 @@ class HlsMuxer(
         httpClient: OkHttpClient
     ): Long? {
         repeat(retries) { attempt ->
-            val bytes = streamSegmentToFile(url, headers, byteRangeHeader, destTmp, aesKey, aesIv, httpClient)
-            if (bytes != null) return bytes
+            val outcome = streamSegmentToFile(url, headers, byteRangeHeader, destTmp, aesKey, aesIv, httpClient)
+            if (outcome.writtenBytes != null) return outcome.writtenBytes
             runCatching { destTmp.delete() }
-            if (attempt < retries - 1) delay(300L * (attempt + 1))
+            if (!outcome.retryable) return null
+            if (attempt < retries - 1) {
+                val backoffMs = outcome.retryAfterMs ?: (350L * (1L shl attempt.coerceAtMost(3)))
+                delay(backoffMs.coerceAtMost(5_000L))
+            }
         }
         return null
     }
+
+    private data class SegmentAttemptResult(
+        val writtenBytes: Long?,
+        val retryable: Boolean = true,
+        val retryAfterMs: Long? = null
+    )
 
     private fun streamSegmentToFile(
         url: String,
@@ -493,14 +546,19 @@ class HlsMuxer(
         aesKey: ByteArray?,
         aesIv: ByteArray?,
         httpClient: OkHttpClient
-    ): Long? {
+    ): SegmentAttemptResult {
         return try {
             val b = Request.Builder().url(url).get()
-            if (!byteRangeHeader.isNullOrBlank()) b.header("Range", byteRangeHeader)
             headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
+            b.header("Accept-Encoding", "identity")
+            if (!byteRangeHeader.isNullOrBlank()) b.header("Range", byteRangeHeader)
             httpClient.newCall(b.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) return@use null
-                val rawStream = resp.body?.byteStream() ?: return@use null
+                if (!resp.isSuccessful && resp.code != 206) {
+                    val transient = resp.code == 408 || resp.code == 429 || resp.code in 500..504
+                    val retryAfterMs = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)?.times(1000L)
+                    return@use SegmentAttemptResult(null, retryable = transient, retryAfterMs = retryAfterMs)
+                }
+                val rawStream = resp.body?.byteStream() ?: return@use SegmentAttemptResult(null, retryable = true)
                 val inputStream: InputStream = if (aesKey != null && aesIv != null) {
                     val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
                     cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), IvParameterSpec(aesIv))
@@ -508,8 +566,11 @@ class HlsMuxer(
                 } else {
                     rawStream
                 }
+                val expectedLen = if (aesKey == null && byteRangeHeader.isNullOrBlank()) {
+                    resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                } else -1L
                 var totalWritten = 0L
-                val buf = ByteArray(8192)
+                val buf = ByteArray(64 * 1024)
                 FileOutputStream(destTmp).use { out ->
                     inputStream.use { input ->
                         while (true) {
@@ -519,36 +580,88 @@ class HlsMuxer(
                             totalWritten += read
                         }
                     }
+                    out.flush()
                 }
-                totalWritten
+                if (expectedLen > 0L && totalWritten < expectedLen) {
+                    runCatching { destTmp.delete() }
+                    return@use SegmentAttemptResult(null, retryable = true)
+                }
+                SegmentAttemptResult(totalWritten)
             }
         } catch (ce: CancellationException) {
             runCatching { destTmp.delete() }
             throw ce
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
             runCatching { destTmp.delete() }
-            null
+            val msg = e.message.orEmpty()
+            val storageFull = msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space left", ignoreCase = true)
+            if (storageFull) throw e
+            SegmentAttemptResult(null, retryable = true)
         }
     }
 
-    private fun downloadBytes(
+    private suspend fun downloadBytes(
         url: String,
         headers: Map<String, String>,
         byteRangeHeader: String?,
         httpClient: OkHttpClient
     ): ByteArray? {
-        return try {
-            val b = Request.Builder().url(url).get()
-            if (!byteRangeHeader.isNullOrBlank()) b.header("Range", byteRangeHeader)
-            headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
-            httpClient.newCall(b.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) null else resp.body?.bytes()
+        repeat(3) { attempt ->
+            var retryDelayMs: Long? = null
+            try {
+                val b = Request.Builder().url(url).get()
+                headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
+                b.header("Accept-Encoding", "identity")
+                if (!byteRangeHeader.isNullOrBlank()) b.header("Range", byteRangeHeader)
+                httpClient.newCall(b.build()).execute().use { resp ->
+                    if (resp.isSuccessful || resp.code == 206) return resp.body?.bytes()
+                    val transient = resp.code == 408 || resp.code == 429 || resp.code in 500..504
+                    if (!transient) return null
+                    retryDelayMs = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)?.times(1000L)
+                        ?: (350L * (1 shl attempt))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                retryDelayMs = 350L * (attempt + 1)
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            null
+            if (attempt < 2 && retryDelayMs != null) delay(retryDelayMs!!)
         }
+        return null
+    }
+
+    private fun sanitizeHeaders(raw: Map<String, String>): Map<String, String> {
+        if (raw.isEmpty()) return emptyMap()
+        val blocked = setOf(
+            "host", "range", "if-range", "if-modified-since", "if-none-match",
+            "accept-encoding", "content-length", "connection", "upgrade",
+            "transfer-encoding", "keep-alive", "te", "trailer"
+        )
+        val cleaned = buildMap {
+            raw.forEach { (k, v) ->
+                val lower = k.trim().lowercase()
+                if (v.isNotBlank() && lower !in blocked && !lower.startsWith("sec-fetch-")) {
+                    put(k.trim(), v.trim())
+                }
+            }
+        }.toMutableMap()
+        if (cleaned.keys.none { it.equals("Origin", ignoreCase = true) }) {
+            val ref = cleaned.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+            if (ref.isNotBlank()) {
+                runCatching {
+                    val uri = URI(ref)
+                    val scheme = uri.scheme?.lowercase()
+                    val host = uri.host
+                    if ((scheme == "http" || scheme == "https") && !host.isNullOrBlank()) {
+                        val portPart = if (uri.port > 0 &&
+                            !((scheme == "https" && uri.port == 443) || (scheme == "http" && uri.port == 80))
+                        ) ":${uri.port}" else ""
+                        cleaned["Origin"] = "$scheme://$host$portPart"
+                    }
+                }
+            }
+        }
+        return cleaned
     }
 
     private fun defaultSequenceIv(seq: Int): ByteArray {

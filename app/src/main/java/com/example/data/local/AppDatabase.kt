@@ -15,7 +15,7 @@ import androidx.room.TypeConverters
         SavedCredentialEntity::class
     ],
     version = 2,
-    exportSchema = false
+    exportSchema = true
 )
 @TypeConverters(UdmTypeConverters::class)
 abstract class AppDatabase : RoomDatabase() {

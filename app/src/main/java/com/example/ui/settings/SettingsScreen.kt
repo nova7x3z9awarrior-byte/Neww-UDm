@@ -184,7 +184,7 @@ private fun MainSettingsList(
                 "General",
                 listOf(
                     SettingRowMeta("appearance", "Appearance", Icons.Rounded.Palette, "${settings.themeMode.label} · ${settings.accentPreset.label}"),
-                    SettingRowMeta("assistant", "Assistant", Icons.Rounded.AutoAwesome, "${settings.assistantMode} · ${if (settings.assistantEnabled) "On" else "Off"}"),
+                    SettingRowMeta("assistant", "Assistant", Icons.Rounded.AutoAwesome, if (settings.assistantEnabled) "Smart helper · On" else "Off"),
                     SettingRowMeta("browser", "Browser", Icons.Rounded.Language, "${settings.searchEngine} · ${settings.textSizePct}%"),
                     SettingRowMeta("notifications", "Notifications", Icons.Rounded.Notifications, if (settings.notificationsEnabled) "On" else "Off"),
                     SettingRowMeta("backup", "Backup and restore", Icons.Rounded.Upload, if (settings.backupIncludeDownloads) "Settings and downl..." else "Settings only")

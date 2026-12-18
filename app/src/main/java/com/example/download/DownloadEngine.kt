@@ -1,12 +1,16 @@
 package com.example.download
 
 import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -22,20 +26,27 @@ import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.SettingsRepository
 import com.example.data.preferences.UdmSettings
+import com.example.network.CloudflareDohDns
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.net.ConnectException
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.nio.file.StandardOpenOption
+import java.util.ArrayDeque
 import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -51,6 +62,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Credentials
+import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -86,6 +100,8 @@ data class DownloadMetadataProbe(
 
 class PauseForGuardException(val reason: String) : CancellationException(reason)
 
+class RangeNotSupportedException : IllegalStateException("Server did not honor byte range")
+
 class DownloadEngine(
     private val context: Context,
     private val downloadDao: DownloadDao,
@@ -95,20 +111,273 @@ class DownloadEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val hlsMuxer = HlsMuxer(clientProvider)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val autoPausedForNetwork = ConcurrentHashMap.newKeySet<String>()
     private val queueMutex = Mutex()
+    private val downloadDispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 32
+    }
+    @Volatile
+    private var cachedDownloadClient: OkHttpClient? = null
+    @Volatile
+    private var cachedBaseClientRef: OkHttpClient? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var powerReceiver: BroadcastReceiver? = null
+    private var scheduleWatcherJob: Job? = null
 
     val downloadsFlow: Flow<List<DownloadEntity>> = downloadDao.observeAll()
 
+    fun observeChunks(downloadId: String): Flow<List<DownloadChunkEntity>> =
+        downloadDao.observeChunks(downloadId)
+
     init {
-        scope.launch { recoverInterruptedDownloads() }
+        scope.launch {
+            recoverInterruptedDownloads()
+            ensureScheduleWatcherIfNeeded()
+        }
+        registerNetworkCallback()
+        registerPowerReceiver()
+    }
+
+    private fun registerNetworkCallback() {
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(network: Network) {
+                    scope.launch {
+                        delay(800L)
+                        if (!isAnyNetworkConnected()) {
+                            pauseActiveForNetworkLoss()
+                        }
+                    }
+                }
+
+                override fun onAvailable(network: Network) {
+                    scope.launch {
+                        delay(900L)
+                        if (isAnyNetworkConnected()) {
+                            resumeAutoPausedForNetwork()
+                            resumeEligibleGuardPausedDownloads()
+                        }
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    ) {
+                        scope.launch {
+                            delay(600L)
+                            resumeEligibleGuardPausedDownloads()
+                        }
+                    }
+                }
+            }
+            networkCallback = callback
+            cm.registerNetworkCallback(req, callback)
+        }
+    }
+
+    private fun registerPowerReceiver() {
+        runCatching {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent?.action == Intent.ACTION_POWER_CONNECTED) {
+                        scope.launch {
+                            delay(500L)
+                            resumeEligibleGuardPausedDownloads()
+                        }
+                    }
+                }
+            }
+            powerReceiver = receiver
+            ContextCompat.registerReceiver(
+                context,
+                receiver,
+                IntentFilter(Intent.ACTION_POWER_CONNECTED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+    }
+
+    private fun ensureScheduleWatcherIfNeeded() {
+        if (scheduleWatcherJob?.isActive == true) return
+        scheduleWatcherJob = scope.launch {
+            while (true) {
+                val all = runCatching { downloadDao.getAllOnce() }.getOrDefault(emptyList())
+                val hasScheduledPaused = all.any {
+                    it.status == DownloadStatus.PAUSED &&
+                        it.errorMessage.startsWith("Scheduled for", ignoreCase = true)
+                }
+                if (!hasScheduledPaused) break
+                val settings = settingsRepository.getCurrent()
+                if (!settings.schedulingEnabled ||
+                    isWithinSchedule(settings.scheduleStartTime, settings.scheduleEndTime)
+                ) {
+                    resumeEligibleGuardPausedDownloads()
+                    break
+                }
+                delay(30_000L)
+            }
+        }
+    }
+
+    private suspend fun resumeEligibleGuardPausedDownloads() {
+        val settings = settingsRepository.getCurrent()
+        val all = runCatching { downloadDao.getAllOnce() }.getOrDefault(emptyList())
+        var resumedAny = false
+        for (item in all) {
+            if (item.status != DownloadStatus.PAUSED) continue
+            val isGuardPause = item.errorMessage.startsWith("Waiting for ", ignoreCase = true) ||
+                item.errorMessage.startsWith("Scheduled for", ignoreCase = true) ||
+                item.errorMessage.startsWith("Paused: battery below", ignoreCase = true)
+            if (!isGuardPause) continue
+            if (checkEnvironmentGuards(settings, item.wifiOnly) == null) {
+                downloadDao.updateStatus(item.id, DownloadStatus.QUEUED, "")
+                resumedAny = true
+            }
+        }
+        if (resumedAny) {
+            scheduleNextFromQueue()
+        }
+    }
+
+    fun release() {
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            networkCallback?.let { cm?.unregisterNetworkCallback(it) }
+            networkCallback = null
+        }
+        runCatching {
+            powerReceiver?.let { context.unregisterReceiver(it) }
+            powerReceiver = null
+        }
+        scheduleWatcherJob?.cancel()
+        scheduleWatcherJob = null
+        activeJobs.values.forEach { it.cancel() }
+        activeJobs.clear()
+    }
+
+    private fun isAnyNetworkConnected(): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(true)
+
+    private suspend fun pauseActiveForNetworkLoss() {
+        val runningIds = activeJobs.keys.toList()
+        for (id in runningIds) {
+            val item = downloadDao.getById(id) ?: continue
+            if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED) {
+                autoPausedForNetwork.add(id)
+                activeJobs.remove(id)?.cancel()
+                downloadDao.updateStatus(id, DownloadStatus.PAUSED, "No internet — paused (will auto-resume)")
+                flushPersistedByteProgress(id)
+            }
+        }
+        syncForegroundService()
+    }
+
+    private suspend fun resumeAutoPausedForNetwork() {
+        if (autoPausedForNetwork.isEmpty()) return
+        val ids = autoPausedForNetwork.toList()
+        autoPausedForNetwork.clear()
+        var resumedAny = false
+        for (id in ids) {
+            val item = downloadDao.getById(id) ?: continue
+            if (item.status == DownloadStatus.PAUSED &&
+                item.errorMessage.contains("No internet", ignoreCase = true)
+            ) {
+                downloadDao.updateStatus(id, DownloadStatus.QUEUED, "")
+                resumedAny = true
+            }
+        }
+        if (resumedAny) {
+            scheduleNextFromQueue()
+        }
+    }
+
+    private fun sanitizeHeaders(raw: Map<String, String>): Map<String, String> {
+        if (raw.isEmpty()) return emptyMap()
+        val blocked = setOf(
+            "host", "range", "if-range", "if-modified-since", "if-none-match",
+            "accept-encoding", "content-length", "connection", "upgrade",
+            "transfer-encoding", "keep-alive", "te", "trailer"
+        )
+        val cleaned = buildMap {
+            raw.forEach { (k, v) ->
+                val low = k.trim().lowercase()
+                if (v.isNotBlank() && low !in blocked && !low.startsWith("sec-fetch-")) {
+                    put(k.trim(), v.trim())
+                }
+            }
+        }.toMutableMap()
+        val hasOrigin = cleaned.keys.any { it.equals("Origin", ignoreCase = true) }
+        if (!hasOrigin) {
+            val ref = cleaned.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+            deriveOrigin(ref)?.let { cleaned["Origin"] = it }
+        }
+        return cleaned
+    }
+
+    private fun deriveOrigin(url: String): String? {
+        if (url.isBlank()) return null
+        return runCatching {
+            val uri = URI(url.trim())
+            val scheme = uri.scheme?.lowercase() ?: return@runCatching null
+            if (scheme != "http" && scheme != "https") return@runCatching null
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val portPart = if (uri.port > 0 &&
+                !((scheme == "https" && uri.port == 443) || (scheme == "http" && uri.port == 80))
+            ) ":${uri.port}" else ""
+            "$scheme://$host$portPart"
+        }.getOrNull()
+    }
+
+    private fun buildSystemDnsClient(base: OkHttpClient): OkHttpClient =
+        base.newBuilder().dns(Dns.SYSTEM).retryOnConnectionFailure(true).build()
+
+    private fun isConnectOrDnsFailure(e: Throwable): Boolean {
+        var cur: Throwable? = e
+        while (cur != null) {
+            if (cur is ConnectException || cur is UnknownHostException || cur is NoRouteToHostException) {
+                return true
+            }
+            val msg = cur.message.orEmpty()
+            if (msg.contains("Failed to connect", ignoreCase = true) ||
+                msg.contains("Unable to resolve host", ignoreCase = true) ||
+                msg.contains("Network is unreachable", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun bypassDohForUrl(client: OkHttpClient, url: String) {
+        val doh = client.dns as? CloudflareDohDns ?: return
+        val host = runCatching { URI(url).host }.getOrNull() ?: return
+        doh.invalidateAndBypassHost(host)
     }
 
     private suspend fun recoverInterruptedDownloads() {
+        // Remove orphaned temporary assembly/prefix files left by a sudden process kill
+        activeDir.listFiles()?.forEach { f ->
+            if (f.isFile && (f.name.endsWith(".assembling") || f.name.endsWith(".prefix"))) {
+                runCatching { f.delete() }
+            }
+        }
         val all = runCatching { downloadDao.getAllOnce() }.getOrDefault(emptyList())
         var hasQueued = false
         for (item in all) {
             when (item.status) {
                 DownloadStatus.DOWNLOADING, DownloadStatus.MUXING -> {
+                    flushPersistedByteProgress(item.id)
                     downloadDao.updateStatus(item.id, DownloadStatus.PAUSED, "Interrupted — tap Resume")
                 }
                 DownloadStatus.QUEUED -> {
@@ -236,12 +505,36 @@ class DownloadEngine(
         proxyPort: Int = 0
     ): DownloadMetadataProbe = withContext(Dispatchers.IO) {
         val client = buildClient(proxyHost, proxyPort)
-        val probe = probeServer(url, headers, client)
+        val safeHeaders = sanitizeHeaders(headers)
+        val cleanLower = url.lowercase().substringBefore('?')
+        val isHlsUrl = cleanLower.endsWith(".m3u8")
+        if (isHlsUrl) {
+            val hlsProbe = probeHlsMetadata(url, safeHeaders, client)
+                ?: if (proxyHost.isBlank() && client.dns is CloudflareDohDns) {
+                    bypassDohForUrl(client, url)
+                    probeHlsMetadata(url, safeHeaders, buildSystemDnsClient(client))
+                } else null
+            if (hlsProbe != null && hlsProbe.contentLength > 0L) {
+                return@withContext hlsProbe
+            }
+        }
+        var probe = probeServer(url, safeHeaders, client)
+        if (probe.contentLength <= 0L && probe.responseHeaders.isEmpty() &&
+            proxyHost.isBlank() && client.dns is CloudflareDohDns
+        ) {
+            bypassDohForUrl(client, url)
+            probe = probeServer(url, safeHeaders, buildSystemDnsClient(client))
+        }
         val ctype = probe.responseHeaders.entries
             .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
             ?.value?.lowercase().orEmpty()
-        val isHls = url.lowercase().substringBefore('?').endsWith(".m3u8") ||
-            ctype.contains("mpegurl")
+        val isHls = isHlsUrl || ctype.contains("mpegurl")
+        if (isHls && probe.contentLength <= 0L) {
+            val hlsProbe = probeHlsMetadata(url, safeHeaders, client)
+            if (hlsProbe != null) {
+                return@withContext hlsProbe
+            }
+        }
         DownloadMetadataProbe(
             contentLength = probe.contentLength,
             acceptRanges = probe.acceptRanges,
@@ -254,16 +547,47 @@ class DownloadEngine(
 
     private fun buildClient(proxyHost: String, proxyPort: Int): OkHttpClient {
         val base = clientProvider()
-        if (proxyHost.isBlank() || proxyPort <= 0) return base
-        return runCatching {
+        val pooledDownloadBase = if (cachedBaseClientRef === base && cachedDownloadClient != null) {
+            cachedDownloadClient!!
+        } else {
             base.newBuilder()
-                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(proxyHost.trim(), proxyPort)))
+                .dispatcher(downloadDispatcher)
+                .connectTimeout(25, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
                 .build()
-        }.getOrDefault(base)
+                .also {
+                    cachedBaseClientRef = base
+                    cachedDownloadClient = it
+                }
+        }
+        if (proxyHost.isBlank() || proxyPort <= 0) return pooledDownloadBase
+        return runCatching {
+            val raw = proxyHost.trim()
+            val (creds, hostOnly) = if (raw.contains('@')) {
+                raw.substringBeforeLast('@') to raw.substringAfterLast('@')
+            } else {
+                "" to raw
+            }
+            val builder = pooledDownloadBase.newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress(hostOnly.trim(), proxyPort)))
+            if (creds.contains(':')) {
+                val user = creds.substringBefore(':')
+                val pass = creds.substringAfter(':')
+                val basic = Credentials.basic(user, pass)
+                builder.proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) null
+                    else response.request.newBuilder().header("Proxy-Authorization", basic).build()
+                }
+            }
+            builder.build()
+        }.getOrDefault(pooledDownloadBase)
     }
 
     fun pauseDownload(id: String) {
         scope.launch {
+            autoPausedForNetwork.remove(id)
             activeJobs.remove(id)?.cancel()
             val item = downloadDao.getById(id) ?: return@launch
             if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED || item.status == DownloadStatus.MUXING) {
@@ -289,10 +613,20 @@ class DownloadEngine(
 
     private suspend fun flushPersistedByteProgress(id: String) {
         val chunks = downloadDao.getChunks(id)
-        val chunkBytes = chunks.sumOf { (it.currentByte - it.startByte).coerceAtLeast(0L) }
-        val partBytes = File(activeDir, "$id.part").takeIf { it.exists() }?.length() ?: 0L
-        val best = if (chunks.isNotEmpty()) chunkBytes else partBytes
-        if (best > 0L) {
+        val partsDir = DownloadPartStore.partsDirFor(activeDir, id)
+        val best = if (chunks.isNotEmpty() && partsDir.exists()) {
+            val reconciled = DownloadPartStore.reconcileChunksWithDisk(partsDir, chunks)
+            downloadDao.upsertChunks(reconciled)
+            reconciled.sumOf { (it.currentByte - it.startByte).coerceAtLeast(0L) }
+        } else {
+            val partBytes = File(activeDir, "$id.part").takeIf { it.exists() }?.length() ?: 0L
+            if (chunks.isNotEmpty() && partBytes <= 0L) {
+                chunks.sumOf { (it.currentByte - it.startByte).coerceAtLeast(0L) }
+            } else {
+                partBytes
+            }
+        }
+        if (best >= 0L) {
             downloadDao.updateDownloadedBytesOnly(id, best)
         }
     }
@@ -363,19 +697,42 @@ class DownloadEngine(
 
     fun refreshUrlAndResume(id: String, newUrl: String, newHeaders: Map<String, String>) {
         scope.launch {
+            autoPausedForNetwork.remove(id)
             activeJobs.remove(id)?.cancel()
             val existing = downloadDao.getById(id)
-            val isHls = newUrl.lowercase().substringBefore('?').endsWith(".m3u8") ||
-                (existing?.isHls == true && !newUrl.lowercase().substringBefore('?').endsWith(".mp4"))
-            val mime = existing?.mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(inferFileName(newUrl, isHls))
-            downloadDao.refreshUrl(
-                id = id,
-                newUrl = newUrl,
-                headersJson = encodeHeaders(newHeaders),
-                isHls = isHls,
-                mimeType = mime,
-                status = DownloadStatus.QUEUED
-            )
+            val cleanNewUrl = newUrl.trim()
+            val lowerPath = cleanNewUrl.lowercase().substringBefore('?')
+            val isHls = lowerPath.endsWith(".m3u8") ||
+                (existing?.isHls == true && !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".mkv") && !lowerPath.endsWith(".webm"))
+            val mime = existing?.mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(inferFileName(cleanNewUrl, isHls))
+            val streamTypeChanged = existing != null && existing.isHls != isHls
+            if (streamTypeChanged) {
+                cleanupWorkingFiles(id)
+                downloadDao.deleteChunks(id)
+                downloadDao.upsert(
+                    existing!!.copy(
+                        url = cleanNewUrl,
+                        headersJson = encodeHeaders(sanitizeHeaders(newHeaders)),
+                        isHls = isHls,
+                        mimeType = mime,
+                        downloadedBytes = 0L,
+                        totalBytes = -1L,
+                        speedBytesPerSec = 0L,
+                        etag = "",
+                        status = DownloadStatus.QUEUED,
+                        errorMessage = ""
+                    )
+                )
+            } else {
+                downloadDao.refreshUrl(
+                    id = id,
+                    newUrl = cleanNewUrl,
+                    headersJson = encodeHeaders(sanitizeHeaders(newHeaders)),
+                    isHls = isHls,
+                    mimeType = mime,
+                    status = DownloadStatus.QUEUED
+                )
+            }
             scheduleNextFromQueue()
         }
     }
@@ -537,26 +894,61 @@ class DownloadEngine(
             val guardFailure = checkEnvironmentGuards(latestSettings, item.wifiOnly)
             if (guardFailure != null) {
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED, guardFailure)
+                if (guardFailure.startsWith("Scheduled for", ignoreCase = true)) {
+                    ensureScheduleWatcherIfNeeded()
+                }
                 return
             }
 
             downloadDao.updateStatus(id, DownloadStatus.DOWNLOADING)
-            val headers = decodeHeaders(item.headersJson)
+            val headers = sanitizeHeaders(decodeHeaders(item.headersJson))
             val httpClient = buildClient(item.proxyHost, item.proxyPort)
 
-            if (item.isHls) {
-                executeHlsDownload(item, headers, latestSettings, httpClient)
-            } else {
-                executeHttpDownload(item, headers, latestSettings, httpClient)
+            try {
+                if (item.isHls) {
+                    executeHlsDownload(item, headers, latestSettings, httpClient)
+                } else {
+                    executeHttpDownload(item, headers, latestSettings, httpClient)
+                }
+            } catch (firstErr: Throwable) {
+                if (firstErr is CancellationException || firstErr is PauseForGuardException) throw firstErr
+                if (item.proxyHost.isBlank() && isAnyNetworkConnected() &&
+                    isConnectOrDnsFailure(firstErr) && httpClient.dns is CloudflareDohDns
+                ) {
+                    bypassDohForUrl(httpClient, item.url)
+                    val fallbackClient = buildSystemDnsClient(httpClient)
+                    if (item.isHls) {
+                        executeHlsDownload(item, headers, latestSettings, fallbackClient)
+                    } else {
+                        executeHttpDownload(item, headers, latestSettings, fallbackClient)
+                    }
+                } else {
+                    throw firstErr
+                }
             }
         } catch (pg: PauseForGuardException) {
             downloadDao.updateStatus(id, DownloadStatus.PAUSED, pg.reason)
+            if (pg.reason.startsWith("Scheduled for", ignoreCase = true)) {
+                ensureScheduleWatcherIfNeeded()
+            }
         } catch (_: CancellationException) {
             // Paused or cancelled cleanly
         } catch (e: Throwable) {
-            val errMsg = e.message ?: "Download failed"
-            downloadDao.updateStatus(id, DownloadStatus.ERROR, errMsg)
-            DownloadForegroundService.notifyError(context, currentFileName, errMsg, latestSettings)
+            if (!isAnyNetworkConnected()) {
+                autoPausedForNetwork.add(id)
+                downloadDao.updateStatus(id, DownloadStatus.PAUSED, "No internet — paused (will auto-resume)")
+            } else {
+                val rawMsg = e.message.orEmpty()
+                val errMsg = if (rawMsg.contains("ENOSPC", ignoreCase = true) ||
+                    rawMsg.contains("No space left", ignoreCase = true)
+                ) {
+                    "Not enough storage space to continue download."
+                } else {
+                    rawMsg.ifBlank { "Download failed" }
+                }
+                downloadDao.updateStatus(id, DownloadStatus.ERROR, errMsg)
+                DownloadForegroundService.notifyError(context, currentFileName, errMsg, latestSettings)
+            }
         } finally {
             activeJobs.remove(id)
             scheduleNextFromQueue()
@@ -582,7 +974,7 @@ class DownloadEngine(
             workDir = hlsWorkDir,
             outputFile = outputPart,
             preferredQuality = settings.videoSiteQuality,
-            concurrency = if (item.useAdvanceMethod) item.partsCount.coerceIn(1, 32) else 1,
+            concurrency = if (item.useAdvanceMethod) item.partsCount.coerceIn(1, 10) else 1,
             httpClient = httpClient,
             audioOnly = audioOnly,
             onProgress = { progress ->
@@ -636,7 +1028,7 @@ class DownloadEngine(
         httpClient: OkHttpClient
     ) {
         val probe = probeServer(item.url, headers, httpClient)
-        val totalBytes = probe.contentLength
+        val totalBytes = if (probe.contentLength > 0L) probe.contentLength else item.totalBytes
         val supportsRange = probe.acceptRanges && totalBytes > 512L * 1024L && item.useAdvanceMethod
         val resolvedName = if (probe.suggestedName != null && (item.fileName.startsWith("download_") || item.fileName == "download.bin")) {
             val cleaned = if (settings.assistantEnabled) cleanSmartFileName(probe.suggestedName) else sanitizeFileName(probe.suggestedName)
@@ -645,15 +1037,18 @@ class DownloadEngine(
             item.fileName
         }
 
-        // Invalidate old chunks if server ETag changed since last session
-        if (item.etag.isNotBlank() && probe.etag.isNotBlank() && item.etag != probe.etag) {
+        // Only invalidate saved progress if the server explicitly reports a different total byte length.
+        // CDN edge nodes frequently emit different ETags for identical files, so ETag changes alone must NOT wipe parts.
+        val partsDir = DownloadPartStore.partsDirFor(activeDir, item.id)
+        if (item.totalBytes > 0L && probe.contentLength > 0L && item.totalBytes != probe.contentLength) {
             downloadDao.deleteChunks(item.id)
+            DownloadPartStore.deletePartsDir(activeDir, item.id)
             File(activeDir, "${item.id}.part").delete()
         }
 
         val resolvedFolder = resolveCategorizedFolder(item.saveFolder, resolvedName, item.isHls)
         val partFile = File(activeDir, "${item.id}.part")
-        val effectiveParts = if (supportsRange) item.partsCount.coerceIn(1, 32) else 1
+        val effectiveParts = if (supportsRange) item.partsCount.coerceIn(1, DownloadPartStore.MAX_TOTAL_PARTS) else 1
 
         val updatedItem = item.copy(
             fileName = resolvedName,
@@ -661,29 +1056,55 @@ class DownloadEngine(
             saveFolder = resolvedFolder,
             totalBytes = totalBytes,
             supportsRange = supportsRange,
-            etag = probe.etag,
+            etag = probe.etag.ifBlank { item.etag },
             partsCount = effectiveParts,
             status = DownloadStatus.DOWNLOADING
         )
         downloadDao.upsert(updatedItem)
 
         val effectiveRetry = item.autoRetryOverride && settings.autoRetry
-        val bufferBytes = (settings.chunksPerPart.coerceIn(1, 16) * 8 * 1024).coerceIn(8192, 131072)
+        val bufferBytes = (settings.chunksPerPart.coerceIn(1, 16) * 8 * 1024).coerceIn(16384, 131072)
 
         if (supportsRange && totalBytes > 0L) {
-            downloadMultiPart(
-                downloadId = item.id,
-                url = item.url,
-                headers = headers,
-                etag = probe.etag,
-                partFile = partFile,
-                totalBytes = totalBytes,
-                partsCount = effectiveParts,
-                bufferBytes = bufferBytes,
-                wifiOnly = item.wifiOnly,
-                autoRetry = effectiveRetry,
-                httpClient = httpClient
-            )
+            try {
+                downloadMultiPart(
+                    downloadId = item.id,
+                    url = item.url,
+                    headers = headers,
+                    etag = probe.etag,
+                    partsDir = partsDir,
+                    assembledFile = partFile,
+                    totalBytes = totalBytes,
+                    partsCount = effectiveParts,
+                    bufferBytes = bufferBytes,
+                    wifiOnly = item.wifiOnly,
+                    autoRetry = effectiveRetry,
+                    httpClient = httpClient
+                )
+            } catch (_: RangeNotSupportedException) {
+                // Preserve any verified contiguous byte prefix from byte 0 across part files.
+                val savedChunks = downloadDao.getChunks(item.id)
+                val contiguousPrefix = DownloadPartStore.extractContiguousPrefixToFile(
+                    partsDir = partsDir,
+                    chunks = savedChunks,
+                    singleStreamPartFile = partFile
+                )
+                downloadDao.deleteChunks(item.id)
+                DownloadPartStore.deletePartsDir(activeDir, item.id)
+                downloadSingleStream(
+                    downloadId = item.id,
+                    url = item.url,
+                    headers = headers,
+                    etag = "",
+                    partFile = partFile,
+                    knownTotal = totalBytes,
+                    acceptRanges = contiguousPrefix > 0L,
+                    bufferBytes = bufferBytes,
+                    wifiOnly = item.wifiOnly,
+                    autoRetry = effectiveRetry,
+                    httpClient = httpClient
+                )
+            }
         } else {
             downloadSingleStream(
                 downloadId = item.id,
@@ -708,7 +1129,8 @@ class DownloadEngine(
         url: String,
         headers: Map<String, String>,
         etag: String,
-        partFile: File,
+        partsDir: File,
+        assembledFile: File,
         totalBytes: Long,
         partsCount: Int,
         bufferBytes: Int,
@@ -716,37 +1138,65 @@ class DownloadEngine(
         autoRetry: Boolean,
         httpClient: OkHttpClient
     ) = withContext(Dispatchers.IO) {
-        RandomAccessFile(partFile, "rw").use { raf ->
-            if (raf.length() != totalBytes) raf.setLength(totalBytes)
-        }
+        if (!partsDir.exists()) partsDir.mkdirs()
 
-        var chunks = downloadDao.getChunks(downloadId)
-        if (chunks.isEmpty() || chunks.last().endByte != totalBytes - 1L) {
-            val chunkSize = totalBytes / partsCount
-            chunks = (0 until partsCount).map { idx ->
-                val start = idx * chunkSize
-                val end = if (idx == partsCount - 1) totalBytes - 1L else (start + chunkSize - 1L)
-                DownloadChunkEntity(
-                    downloadId = downloadId,
-                    chunkIndex = idx,
-                    startByte = start,
-                    endByte = end,
-                    currentByte = start,
-                    completed = false
-                )
+        // If a prior single-stream/legacy .part exists with no parts dir files, don't mix formats
+        val existingChunks = downloadDao.getChunks(downloadId)
+        val hasValidPartition = DownloadPartStore.isValidPartition(existingChunks, totalBytes)
+        var chunks = if (hasValidPartition) {
+            DownloadPartStore.reconcileChunksWithDisk(partsDir, existingChunks)
+        } else {
+            DownloadPartStore.deletePartsDir(activeDir, downloadId)
+            partsDir.mkdirs()
+            DownloadPartStore.createInitialChunks(downloadId, totalBytes, partsCount)
+        }
+        downloadDao.upsertChunks(chunks)
+
+        val splitMutex = Mutex()
+        val chunkState = LinkedHashMap<Int, DownloadChunkEntity>()
+        val cursorMap = ConcurrentHashMap<Int, AtomicLong>()
+        val endByteMap = ConcurrentHashMap<Int, AtomicLong>()
+        val completedSet = ConcurrentHashMap.newKeySet<Int>()
+        val pendingQueue = ArrayDeque<Int>()
+        var maxChunkIdx = -1
+
+        for (c in chunks) {
+            chunkState[c.chunkIndex] = c
+            cursorMap[c.chunkIndex] = AtomicLong(c.currentByte)
+            endByteMap[c.chunkIndex] = AtomicLong(c.endByte)
+            if (c.completed) {
+                completedSet.add(c.chunkIndex)
+            } else {
+                pendingQueue.addLast(c.chunkIndex)
             }
-            downloadDao.upsertChunks(chunks)
+            if (c.chunkIndex > maxChunkIdx) maxChunkIdx = c.chunkIndex
         }
+        val nextChunkIdx = AtomicInteger(maxChunkIdx + 1)
 
-        val totalDownloaded = AtomicLong(chunks.sumOf { (it.currentByte - it.startByte).coerceAtLeast(0L) })
+        val initialDownloaded = chunks.sumOf { (it.currentByte - it.startByte).coerceAtLeast(0L) }
+        val totalDownloaded = AtomicLong(initialDownloaded)
         val windowBytes = AtomicLong(0L)
         val speedLimit = AtomicLong(settingsRepository.getCurrent().speedLimitBytesPerSec)
+        val activeWorkers = AtomicInteger(0)
+
+        suspend fun snapshotChunksForDb(): List<DownloadChunkEntity> = splitMutex.withLock {
+            chunkState.values.map { c ->
+                val end = endByteMap[c.chunkIndex]?.get() ?: c.endByte
+                val cur = (cursorMap[c.chunkIndex]?.get() ?: c.currentByte).coerceIn(c.startByte, end + 1L)
+                c.copy(
+                    endByte = end,
+                    currentByte = cur,
+                    completed = completedSet.contains(c.chunkIndex) || cur > end
+                )
+            }
+        }
 
         val progressJob = launch {
             var lastTick = System.currentTimeMillis()
             var lastGuardCheck = System.currentTimeMillis()
+            var lastChunkFlush = System.currentTimeMillis()
             while (true) {
-                delay(350L)
+                delay(400L)
                 val now = System.currentTimeMillis()
                 val elapsed = (now - lastTick).coerceAtLeast(1L)
                 val delta = windowBytes.getAndSet(0L)
@@ -759,6 +1209,11 @@ class DownloadEngine(
                     speed = speed,
                     status = DownloadStatus.DOWNLOADING
                 )
+                // Batch persist all active part cursors in one SQLite transaction every ~1.5s
+                if (now - lastChunkFlush >= 1500L) {
+                    lastChunkFlush = now
+                    runCatching { downloadDao.upsertChunks(snapshotChunksForDb()) }
+                }
                 if (now - lastGuardCheck > 2500L) {
                     lastGuardCheck = now
                     val liveSettings = settingsRepository.getCurrent()
@@ -771,27 +1226,92 @@ class DownloadEngine(
         }
 
         try {
-            FileChannel.open(partFile.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE).use { channel ->
+            val workerCount = minOf(partsCount.coerceIn(1, DownloadPartStore.MAX_TOTAL_PARTS), maxOf(1, pendingQueue.size))
+            if (pendingQueue.isNotEmpty()) {
                 coroutineScope {
-                    val workers = chunks.filter { !it.completed }.map { chunk ->
+                    val workers = (0 until workerCount).map {
                         async {
-                                downloadChunkWithRetry(
-                                downloadId = downloadId,
-                                url = url,
-                                headers = headers,
-                                etag = etag,
-                                chunk = chunk,
-                                channel = channel,
-                                totalDownloaded = totalDownloaded,
-                                windowBytes = windowBytes,
-                                bufferBytes = bufferBytes,
-                                speedCapProvider = {
-                                    val cap = speedLimit.get()
-                                    if (cap > 0L) (cap / partsCount).coerceAtLeast(8192L) else 0L
-                                },
-                                autoRetry = autoRetry,
-                                httpClient = httpClient
-                            )
+                            while (true) {
+                                val nextTask = splitMutex.withLock {
+                                    if (pendingQueue.isNotEmpty()) {
+                                        val idx = pendingQueue.removeFirst()
+                                        val c = chunkState[idx] ?: return@withLock null
+                                        c to endByteMap[idx]!!
+                                    } else {
+                                        // 1DM-style dynamic work stealing: split the largest remaining active part
+                                        val curSnapshot = chunkState.values.map { c ->
+                                            val e = endByteMap[c.chunkIndex]?.get() ?: c.endByte
+                                            val cur = (cursorMap[c.chunkIndex]?.get() ?: c.currentByte)
+                                            c.copy(
+                                                endByte = e,
+                                                currentByte = cur,
+                                                completed = completedSet.contains(c.chunkIndex) || cur > e
+                                            )
+                                        }
+                                        val cursorSnapshot = cursorMap.mapValues { it.value.get() }
+                                        val split = DownloadPartStore.computeDynamicSplit(
+                                            downloadId = downloadId,
+                                            currentChunks = curSnapshot,
+                                            currentCursors = cursorSnapshot,
+                                            nextChunkIndex = nextChunkIdx.get(),
+                                            maxTotalParts = DownloadPartStore.MAX_TOTAL_PARTS
+                                        ) ?: return@withLock null
+
+                                        val (updatedParent, stolen) = split
+                                        nextChunkIdx.incrementAndGet()
+                                        chunkState[updatedParent.chunkIndex] = updatedParent
+                                        endByteMap[updatedParent.chunkIndex]?.set(updatedParent.endByte)
+                                        chunkState[stolen.chunkIndex] = stolen
+                                        cursorMap[stolen.chunkIndex] = AtomicLong(stolen.startByte)
+                                        endByteMap[stolen.chunkIndex] = AtomicLong(stolen.endByte)
+                                        runCatching { downloadDao.upsertChunks(listOf(updatedParent, stolen)) }
+                                        stolen to endByteMap[stolen.chunkIndex]!!
+                                    }
+                                } ?: break
+
+                                val (taskChunk, endByteRef) = nextTask
+                                val cursorRef = cursorMap[taskChunk.chunkIndex]!!
+                                val partFile = DownloadPartStore.partFileInDir(partsDir, taskChunk.chunkIndex)
+                                activeWorkers.incrementAndGet()
+                                try {
+                                    downloadChunkWithRetry(
+                                        downloadId = downloadId,
+                                        url = url,
+                                        headers = headers,
+                                        etag = etag,
+                                        chunk = taskChunk,
+                                        partFile = partFile,
+                                        cursorRef = cursorRef,
+                                        endByteRef = endByteRef,
+                                        totalDownloaded = totalDownloaded,
+                                        windowBytes = windowBytes,
+                                        bufferBytes = bufferBytes,
+                                        speedCapProvider = {
+                                            val cap = speedLimit.get()
+                                            val active = activeWorkers.get().coerceAtLeast(1)
+                                            if (cap > 0L) (cap / active).coerceAtLeast(8192L) else 0L
+                                        },
+                                        autoRetry = autoRetry,
+                                        httpClient = httpClient
+                                    )
+                                    val finalEnd = endByteRef.get()
+                                    val finalCursor = cursorRef.get()
+                                    if (finalCursor > finalEnd) {
+                                        completedSet.add(taskChunk.chunkIndex)
+                                        splitMutex.withLock {
+                                            val updated = taskChunk.copy(
+                                                endByte = finalEnd,
+                                                currentByte = finalEnd + 1L,
+                                                completed = true
+                                            )
+                                            chunkState[taskChunk.chunkIndex] = updated
+                                            downloadDao.upsertChunks(listOf(updated))
+                                        }
+                                    }
+                                } finally {
+                                    activeWorkers.decrementAndGet()
+                                }
+                            }
                         }
                     }
                     workers.awaitAll()
@@ -799,6 +1319,26 @@ class DownloadEngine(
             }
         } finally {
             progressJob.cancel()
+            runCatching { downloadDao.upsertChunks(snapshotChunksForDb()) }
+        }
+
+        // Verify all parts on disk before entering zero-copy assembly
+        val finalChunks = DownloadPartStore.reconcileChunksWithDisk(partsDir, snapshotChunksForDb())
+        downloadDao.upsertChunks(finalChunks)
+        val incomplete = finalChunks.filter { !it.completed }
+        if (incomplete.isNotEmpty()) {
+            throw IllegalStateException("Download incomplete (${incomplete.size} part(s) remaining). Tap Resume.")
+        }
+
+        downloadDao.updateStatus(downloadId, DownloadStatus.MUXING, "Assembling parts...")
+        val assembledOk = DownloadPartStore.assemblePartsToFile(
+            partsDir = partsDir,
+            chunks = finalChunks,
+            totalBytes = totalBytes,
+            destinationFile = assembledFile
+        )
+        if (!assembledOk) {
+            throw IllegalStateException("Failed to verify assembled file. Tap Resume to repair.")
         }
     }
 
@@ -808,7 +1348,9 @@ class DownloadEngine(
         headers: Map<String, String>,
         etag: String,
         chunk: DownloadChunkEntity,
-        channel: FileChannel,
+        partFile: File,
+        cursorRef: AtomicLong,
+        endByteRef: AtomicLong,
         totalDownloaded: AtomicLong,
         windowBytes: AtomicLong,
         bufferBytes: Int,
@@ -816,88 +1358,149 @@ class DownloadEngine(
         autoRetry: Boolean,
         httpClient: OkHttpClient
     ) {
-        var cursor = chunk.currentByte
-        val maxAttempts = if (autoRetry) 4 else 1
+        val maxAttempts = if (autoRetry) 6 else 2
         var attempt = 0
+        var useIfRange = etag.isNotBlank() && !etag.startsWith("W/")
+        var retriedWithoutIfRange = false
 
-        while (cursor <= chunk.endByte) {
+        // Always ground starting cursor to actual file length on disk
+        val onDiskStart = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else 0L
+        val expectedInitialEnd = endByteRef.get()
+        val expectedInitialLen = (expectedInitialEnd - chunk.startByte + 1L).coerceAtLeast(0L)
+        if (onDiskStart > expectedInitialLen) {
+            runCatching { RandomAccessFile(partFile, "rw").use { it.setLength(expectedInitialLen) } }
+        }
+        val clampedDiskLen = minOf(onDiskStart, expectedInitialLen)
+        cursorRef.set(chunk.startByte + clampedDiskLen)
+
+        while (true) {
+            val currentEnd = endByteRef.get()
+            var cursor = cursorRef.get()
+            if (cursor > currentEnd) break
+
             attempt++
             try {
-                val reqBuilder = Request.Builder()
-                    .url(url)
-                    .header("Range", "bytes=$cursor-${chunk.endByte}")
-                if (etag.isNotBlank() && !etag.startsWith("W/")) {
+                val reqBuilder = Request.Builder().url(url)
+                headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+                reqBuilder.header("Accept-Encoding", "identity")
+                reqBuilder.header("Range", "bytes=$cursor-$currentEnd")
+                if (useIfRange) {
                     reqBuilder.header("If-Range", etag)
                 }
-                headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
 
+                var retryWithoutIfRangeNow = false
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 416) {
+                        val (_, rangeTotal) = DownloadHelpers.parseContentRange(resp.header("Content-Range"))
+                        if (rangeTotal != null && (rangeTotal <= cursor || cursor > endByteRef.get())) {
+                            cursorRef.set(endByteRef.get() + 1L)
+                            return@use
+                        }
+                        if (useIfRange && !retriedWithoutIfRange) {
+                            useIfRange = false
+                            retriedWithoutIfRange = true
+                            retryWithoutIfRangeNow = true
+                            return@use
+                        }
+                        throw IllegalStateException("Range not satisfiable (HTTP 416)")
+                    }
                     if (resp.code == 403 || resp.code == 410 || resp.code == 401) {
                         throw IllegalStateException("Link expired (HTTP ${resp.code}). Tap Refresh link to resume.")
+                    }
+                    if (resp.code == 200 && (cursor > 0L || chunk.chunkIndex > 0)) {
+                        if (useIfRange && !retriedWithoutIfRange) {
+                            useIfRange = false
+                            retriedWithoutIfRange = true
+                            retryWithoutIfRangeNow = true
+                            return@use
+                        }
+                        throw RangeNotSupportedException()
+                    }
+                    if (resp.code == 206) {
+                        val (startByte, _) = DownloadHelpers.parseContentRange(resp.header("Content-Range"))
+                        if (startByte != null && startByte != cursor) {
+                            if (useIfRange && !retriedWithoutIfRange) {
+                                useIfRange = false
+                                retriedWithoutIfRange = true
+                                retryWithoutIfRangeNow = true
+                                return@use
+                            }
+                            throw IllegalStateException("Server returned unexpected Content-Range start $startByte (expected $cursor)")
+                        }
                     }
                     if (!resp.isSuccessful && resp.code != 206) {
                         throw IllegalStateException("HTTP ${resp.code}")
                     }
                     val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty body")
                     val buf = ByteArray(bufferBytes)
-                    var lastDbSync = System.currentTimeMillis()
                     var throttleWindowStart = System.currentTimeMillis()
                     var throttleBytes = 0L
 
-                    stream.use { input ->
-                        while (cursor <= chunk.endByte) {
-                            val maxRead = minOf(buf.size.toLong(), (chunk.endByte - cursor + 1L)).toInt()
-                            val read = input.read(buf, 0, maxRead)
-                            if (read == -1) break
+                    // Sequential append to this part's dedicated file guarantees zero-hole crash consistency
+                    FileOutputStream(partFile, partFile.exists() && partFile.length() > 0L).use { out ->
+                        stream.use { input ->
+                            while (true) {
+                                val allowedEnd = endByteRef.get()
+                                val remaining = allowedEnd - cursor + 1L
+                                if (remaining <= 0L) break
 
-                            val byteBuffer = ByteBuffer.wrap(buf, 0, read)
-                            var writePos = cursor
-                            while (byteBuffer.hasRemaining()) {
-                                val written = channel.write(byteBuffer, writePos)
-                                writePos += written
-                            }
+                                val maxRead = minOf(buf.size.toLong(), remaining).toInt()
+                                val read = input.read(buf, 0, maxRead)
+                                if (read == -1) break
 
-                            cursor += read
-                            totalDownloaded.addAndGet(read.toLong())
-                            windowBytes.addAndGet(read.toLong())
+                                // Re-check endByte in case a dynamic splitter narrowed this part during read()
+                                val postReadEnd = endByteRef.get()
+                                val allowedWrite = minOf(read.toLong(), (postReadEnd - cursor + 1L).coerceAtLeast(0L)).toInt()
+                                if (allowedWrite <= 0) break
 
-                            val perWorkerSpeedCap = speedCapProvider()
-                            if (perWorkerSpeedCap > 0L) {
-                                throttleBytes += read
-                                val elapsed = System.currentTimeMillis() - throttleWindowStart
-                                val expectedMs = (throttleBytes * 1000L) / perWorkerSpeedCap
-                                if (expectedMs > elapsed) {
-                                    delay((expectedMs - elapsed).coerceAtMost(500L))
+                                out.write(buf, 0, allowedWrite)
+                                cursor += allowedWrite
+                                cursorRef.set(cursor)
+                                totalDownloaded.addAndGet(allowedWrite.toLong())
+                                windowBytes.addAndGet(allowedWrite.toLong())
+
+                                val perWorkerSpeedCap = speedCapProvider()
+                                if (perWorkerSpeedCap > 0L) {
+                                    throttleBytes += allowedWrite
+                                    val elapsed = System.currentTimeMillis() - throttleWindowStart
+                                    val expectedMs = (throttleBytes * 1000L) / perWorkerSpeedCap
+                                    if (expectedMs > elapsed) {
+                                        delay((expectedMs - elapsed).coerceAtMost(500L))
+                                    }
+                                    if (elapsed > 1000L) {
+                                        throttleWindowStart = System.currentTimeMillis()
+                                        throttleBytes = 0L
+                                    }
                                 }
-                                if (elapsed > 1000L) {
-                                    throttleWindowStart = System.currentTimeMillis()
-                                    throttleBytes = 0L
-                                }
-                            }
-
-                            val now = System.currentTimeMillis()
-                            if (now - lastDbSync > 1200L) {
-                                lastDbSync = now
-                                downloadDao.updateChunk(downloadId, chunk.chunkIndex, cursor, false)
                             }
                         }
+                        out.flush()
                     }
                 }
 
-                if (cursor > chunk.endByte) {
-                    downloadDao.updateChunk(downloadId, chunk.chunkIndex, cursor, true)
+                // Ensure part file never exceeds current endByte after dynamic splitting
+                val targetLen = (endByteRef.get() - chunk.startByte + 1L).coerceAtLeast(0L)
+                if (partFile.exists() && partFile.length() > targetLen) {
+                    runCatching { RandomAccessFile(partFile, "rw").use { it.setLength(targetLen) } }
+                    cursorRef.set(chunk.startByte + targetLen)
+                }
+
+                if (retryWithoutIfRangeNow) {
+                    continue
+                }
+                if (cursorRef.get() > endByteRef.get()) {
                     break
                 } else {
-                    downloadDao.updateChunk(downloadId, chunk.chunkIndex, cursor, false)
-                    if (attempt >= maxAttempts) throw IllegalStateException("Stream ended early")
+                    if (attempt >= maxAttempts) throw IllegalStateException("Stream ended early on part ${chunk.chunkIndex}")
+                    delay(450L * attempt)
                 }
             } catch (ce: CancellationException) {
-                downloadDao.updateChunk(downloadId, chunk.chunkIndex, cursor, false)
                 throw ce
+            } catch (rnse: RangeNotSupportedException) {
+                throw rnse
             } catch (t: Throwable) {
-                downloadDao.updateChunk(downloadId, chunk.chunkIndex, cursor, false)
-                if (t.message?.contains("Link expired") == true || attempt >= maxAttempts) throw t
-                delay(600L * attempt)
+                if (t.message?.contains("Link expired") == true || !isAnyNetworkConnected() || attempt >= maxAttempts) throw t
+                delay((600L * attempt).coerceAtMost(4_000L))
             }
         }
     }
@@ -915,8 +1518,10 @@ class DownloadEngine(
         autoRetry: Boolean,
         httpClient: OkHttpClient
     ) = withContext(Dispatchers.IO) {
-        val maxAttempts = if (autoRetry) 4 else 1
+        val maxAttempts = if (autoRetry) 5 else 2
         var attempt = 0
+        var useIfRange = etag.isNotBlank() && !etag.startsWith("W/")
+        var retriedWithoutIfRange = false
 
         while (true) {
             attempt++
@@ -928,15 +1533,33 @@ class DownloadEngine(
                 }
 
                 val reqBuilder = Request.Builder().url(url).get()
+                headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+                reqBuilder.header("Accept-Encoding", "identity")
                 if (existingBytes > 0L && acceptRanges) {
                     reqBuilder.header("Range", "bytes=$existingBytes-")
-                    if (etag.isNotBlank() && !etag.startsWith("W/")) {
+                    if (useIfRange) {
                         reqBuilder.header("If-Range", etag)
                     }
                 }
-                headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
 
+                var retryWithoutIfRangeNow = false
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 416 && existingBytes > 0L) {
+                        val (_, rangeTotal) = DownloadHelpers.parseContentRange(resp.header("Content-Range"))
+                        val confirmedComplete = (rangeTotal != null && rangeTotal == existingBytes) ||
+                            (rangeTotal == null && knownTotal > 0L && existingBytes >= knownTotal)
+                        if (confirmedComplete) {
+                            downloadDao.updateProgress(downloadId, existingBytes, existingBytes, 0L, DownloadStatus.DOWNLOADING)
+                            return@withContext
+                        }
+                        if (useIfRange && !retriedWithoutIfRange) {
+                            useIfRange = false
+                            retriedWithoutIfRange = true
+                            retryWithoutIfRangeNow = true
+                            return@use
+                        }
+                        throw IllegalStateException("Server rejected resume offset (HTTP 416 at $existingBytes bytes)")
+                    }
                     if (resp.code == 403 || resp.code == 410 || resp.code == 401) {
                         throw IllegalStateException("Link expired (HTTP ${resp.code}). Tap Refresh link to resume.")
                     }
@@ -944,10 +1567,35 @@ class DownloadEngine(
                         throw IllegalStateException("HTTP ${resp.code}")
                     }
 
+                    if (existingBytes > 0L && acceptRanges && resp.code == 200) {
+                        if (useIfRange && !retriedWithoutIfRange) {
+                            useIfRange = false
+                            retriedWithoutIfRange = true
+                            retryWithoutIfRangeNow = true
+                            return@use
+                        }
+                        // Refuse to silently truncate already-downloaded bytes on a transient HTTP 200 when server supports Range
+                        if (attempt < maxAttempts) {
+                            throw IllegalStateException("Server returned HTTP 200 instead of 206 on resume attempt")
+                        }
+                    }
+
+                    val contentRange = if (resp.code == 206) DownloadHelpers.parseContentRange(resp.header("Content-Range")) else (null to null)
+                    if (resp.code == 206 && existingBytes > 0L && contentRange.first != null && contentRange.first != existingBytes) {
+                        if (useIfRange && !retriedWithoutIfRange) {
+                            useIfRange = false
+                            retriedWithoutIfRange = true
+                            retryWithoutIfRangeNow = true
+                            return@use
+                        }
+                        throw IllegalStateException("Unexpected Content-Range start ${contentRange.first} (expected $existingBytes)")
+                    }
+
                     val isResumingAppend = (resp.code == 206 && existingBytes > 0L)
                     var downloaded = if (isResumingAppend) existingBytes else 0L
                     val bodyLen = resp.body?.contentLength()?.takeIf { it > 0L } ?: -1L
                     val total = when {
+                        contentRange.second != null && contentRange.second!! > 0L -> contentRange.second!!
                         isResumingAppend && bodyLen > 0L -> existingBytes + bodyLen
                         bodyLen > 0L -> bodyLen
                         else -> knownTotal
@@ -1018,11 +1666,14 @@ class DownloadEngine(
                         continue
                     }
                 }
+                if (retryWithoutIfRangeNow) {
+                    continue
+                }
                 break
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                if (t.message?.contains("Link expired") == true || attempt >= maxAttempts) throw t
+                if (t.message?.contains("Link expired") == true || !isAnyNetworkConnected() || attempt >= maxAttempts) throw t
                 delay(600L * attempt)
             }
         }
@@ -1048,8 +1699,14 @@ class DownloadEngine(
         if (exportedContentUri.isBlank()) {
             val destDir = resolveLocalDirForFolder(categorizedFolder, item.hiddenFile)
             val finalAppFile = uniqueFile(destDir, item.fileName)
-            sourcePartFile.copyTo(finalAppFile, overwrite = true)
-            sourcePartFile.delete()
+            if (!sourcePartFile.renameTo(finalAppFile)) {
+                sourcePartFile.inputStream().use { input ->
+                    finalAppFile.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 65536)
+                    }
+                }
+                sourcePartFile.delete()
+            }
             finalLocalPath = finalAppFile.absolutePath
             savedName = finalAppFile.name
         }
@@ -1068,6 +1725,7 @@ class DownloadEngine(
             )
         )
         downloadDao.deleteChunks(item.id)
+        DownloadPartStore.deletePartsDir(activeDir, item.id)
 
         settingsRepository.update { s ->
             s.copy(
@@ -1092,18 +1750,22 @@ class DownloadEngine(
         saveFolder: String
     ): Pair<String, String>? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        return runCatching {
-            val subFolder = toMediaStoreRelativeSubfolder(saveFolder)
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$subFolder")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-            resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(srcFile).use { input -> input.copyTo(out) }
+        val resolver = context.contentResolver
+        val subFolder = toMediaStoreRelativeSubfolder(saveFolder)
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$subFolder")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = runCatching { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }.getOrNull()
+            ?: return null
+        return try {
+            val outStream = resolver.openOutputStream(uri)
+                ?: throw java.io.IOException("Failed to open MediaStore output stream")
+            outStream.use { out ->
+                FileInputStream(srcFile).use { input -> input.copyTo(out, bufferSize = 65536) }
+                out.flush()
             }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
@@ -1114,7 +1776,10 @@ class DownloadEngine(
                 if (c.moveToFirst()) c.getString(0) else null
             } ?: fileName
             uri.toString() to actualName
-        }.getOrNull()
+        } catch (_: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
     }
 
     private data class ProbeResult(
@@ -1125,13 +1790,98 @@ class DownloadEngine(
         val responseHeaders: Map<String, String> = emptyMap()
     )
 
+    private fun probeHlsMetadata(
+        url: String,
+        headers: Map<String, String>,
+        client: OkHttpClient
+    ): DownloadMetadataProbe? {
+        return runCatching {
+            val req = Request.Builder().url(url).get().apply {
+                headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+            }.build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = readBoundedUtf8(resp.body, maxBytes = 2 * 1024 * 1024) ?: return null
+                if (!body.contains("#EXTM3U")) return null
+
+                var totalDuration = 0.0
+                var bandwidth = 1_600_000L
+
+                val variantBandwidthMatch = Regex("BANDWIDTH=(\\d+)").find(body)
+                if (variantBandwidthMatch != null) {
+                    bandwidth = variantBandwidthMatch.groupValues[1].toLongOrNull() ?: bandwidth
+                }
+
+                val extinfRegex = Regex("#EXTINF:([0-9.]+)")
+                for (match in extinfRegex.findAll(body)) {
+                    val dur = match.groupValues[1].toDoubleOrNull() ?: 0.0
+                    totalDuration += dur
+                }
+
+                if (totalDuration == 0.0 && body.contains("#EXT-X-STREAM-INF")) {
+                    val mediaPath = body.lines().firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                    if (mediaPath != null) {
+                        val resolvedMediaUrl = runCatching { URI(url).resolve(mediaPath).toString() }.getOrNull() ?: mediaPath
+                        val subReq = Request.Builder().url(resolvedMediaUrl).get().apply {
+                            headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+                        }.build()
+                        client.newCall(subReq).execute().use { subResp ->
+                            if (subResp.isSuccessful) {
+                                val subBody = readBoundedUtf8(subResp.body, maxBytes = 2 * 1024 * 1024).orEmpty()
+                                for (match in extinfRegex.findAll(subBody)) {
+                                    val dur = match.groupValues[1].toDoubleOrNull() ?: 0.0
+                                    totalDuration += dur
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val estimatedSize = if (totalDuration > 0.0) {
+                    (totalDuration * (bandwidth / 8.0)).toLong().coerceAtLeast(512L * 1024L)
+                } else -1L
+
+                DownloadMetadataProbe(
+                    contentLength = estimatedSize,
+                    acceptRanges = true,
+                    etag = resp.header("ETag") ?: "",
+                    suggestedName = null,
+                    isHls = true,
+                    responseHeaders = buildMap {
+                        for (i in 0 until resp.headers.size) {
+                            put(resp.headers.name(i), resp.headers.value(i))
+                        }
+                    }
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun readBoundedUtf8(body: okhttp3.ResponseBody?, maxBytes: Int): String? {
+        val stream = body?.byteStream() ?: return null
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        stream.use { input ->
+            while (total < maxBytes) {
+                val read = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                if (read == -1) break
+                out.write(buf, 0, read)
+                total += read
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun probeServer(
         url: String,
         headers: Map<String, String>,
         httpClient: OkHttpClient = clientProvider()
     ): ProbeResult {
+        val safeHeaders = sanitizeHeaders(headers)
         val headReq = Request.Builder().url(url).head().apply {
-            headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+            safeHeaders.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+            header("Accept-Encoding", "identity")
         }.build()
 
         runCatching {
@@ -1147,15 +1897,21 @@ class DownloadEngine(
                             put(resp.headers.name(i), resp.headers.value(i))
                         }
                     }
-                    if (len > 0L || ranges) return ProbeResult(len, ranges, etag, name, respMap)
+                    // Only return early if HEAD confirms both Content-Length and Accept-Ranges: bytes.
+                    // Otherwise fall through to Range: bytes=0-0 GET probe so CDNs omitting Accept-Ranges on HEAD aren't marked non-resumable.
+                    if (len > 0L && ranges) return ProbeResult(len, true, etag, name, respMap)
                 }
             }
         }
 
-        // Range 0-0 fallback for servers rejecting HEAD
-        val rangeReq = Request.Builder().url(url).header("Range", "bytes=0-0").apply {
-            headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
-        }.build()
+        // Range 0-0 fallback with identity encoding for servers rejecting HEAD or omitting Content-Length
+        val rangeReq = Request.Builder().url(url)
+            .apply {
+                safeHeaders.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+            }
+            .header("Range", "bytes=0-0")
+            .header("Accept-Encoding", "identity")
+            .build()
 
         return runCatching {
             httpClient.newCall(rangeReq).execute().use { resp ->
@@ -1296,7 +2052,10 @@ class DownloadEngine(
     }
 
     private fun cleanupWorkingFiles(id: String) {
+        DownloadPartStore.deletePartsDir(activeDir, id)
         runCatching { File(activeDir, "$id.part").delete() }
+        runCatching { File(activeDir, "$id.part.assembling").delete() }
+        runCatching { File(activeDir, "$id.part.prefix").delete() }
         runCatching { File(activeDir, "${id}_muxed.mp4").delete() }
         runCatching { File(activeDir, "hls_$id").deleteRecursively() }
     }
@@ -1316,170 +2075,19 @@ class DownloadEngine(
     }
 
     companion object {
-        fun sanitizeFileName(name: String): String =
-            name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "download_${System.currentTimeMillis()}.bin" }
-
-        fun cleanSmartFileName(raw: String): String {
-            val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
-            val dot = decoded.lastIndexOf('.')
-            val baseRaw = if (dot > 0) decoded.substring(0, dot) else decoded
-            val extRaw = if (dot > 0) decoded.substring(dot) else ""
-            val cleanedBase = baseRaw
-                .replace('+', ' ')
-                .replace(Regex("\\s{2,}"), " ")
-                .trim()
-                .ifBlank { "download_${System.currentTimeMillis() % 10000}" }
-            return sanitizeFileName("$cleanedBase$extRaw")
-        }
-
-        fun resolveCategoryForFile(fileName: String, isHls: Boolean = false): String {
-            if (isHls) return "Video"
-            val ext = fileName.substringAfterLast('.', "").lowercase()
-            return when (ext) {
-                "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "3gp", "wmv", "ts", "m2ts", "ogv", "mpeg", "mpg", "m3u8", "mpd" -> "Video"
-                "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "wma" -> "Audio"
-                "jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "heic" -> "Images"
-                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub", "srt", "vtt" -> "Documents"
-                "zip", "rar", "7z", "tar", "gz", "bz2", "xz" -> "Compressed"
-                "apk", "xapk", "apkm", "aab" -> "Apps"
-                else -> "Others"
-            }
-        }
-
-        fun resolveCategorizedFolder(
-            requestedFolder: String,
-            fileName: String,
-            isHls: Boolean = false
-        ): String {
-            val trimmed = normalizeDisplayFolder(requestedFolder)
-            val category = resolveCategoryForFile(fileName, isHls)
-            return if (
-                trimmed.equals("Download/UDM", ignoreCase = true) ||
-                trimmed.equals("UDM", ignoreCase = true) ||
-                trimmed.isBlank()
-            ) {
-                "Download/UDM/$category"
-            } else {
-                trimmed
-            }
-        }
-
-        fun normalizeDisplayFolder(raw: String): String {
-            val cleaned = raw.trim()
-                .removePrefix("/storage/emulated/0/")
-                .removePrefix("SDCard/")
-                .trim('/')
-            return when {
-                cleaned.isBlank() -> "Download/UDM"
-                cleaned.equals("Download", ignoreCase = true) -> "Download/UDM"
-                cleaned.startsWith("Download/", ignoreCase = true) -> "Download/" + cleaned.substringAfter('/')
-                else -> "Download/UDM/$cleaned"
-            }
-        }
-
-        fun toMediaStoreRelativeSubfolder(folder: String): String {
-            val stripped = folder.trim()
-                .removePrefix("/storage/emulated/0/")
-                .removePrefix("SDCard/")
-                .removePrefix("Download/")
-                .removePrefix("Downloads/")
-                .trim('/')
-            return when {
-                stripped.isBlank() -> "UDM"
-                stripped.equals("UDM", ignoreCase = true) || stripped.startsWith("UDM/", ignoreCase = true) -> stripped
-                else -> "UDM/$stripped"
-            }
-        }
-
-        fun inferFileName(
-            url: String,
-            isHls: Boolean,
-            pageUrl: String = "",
-            titleHint: String = ""
-        ): String {
-            val fromQuery = runCatching {
-                val q = URI(url).rawQuery ?: return@runCatching null
-                val keys = setOf("filename", "file", "name", "title", "dl", "response-content-disposition")
-                for (pair in q.split('&')) {
-                    val eq = pair.indexOf('=')
-                    if (eq <= 0) continue
-                    val k = pair.substring(0, eq).lowercase()
-                    if (k !in keys) continue
-                    val rawVal = URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim()
-                    val dispMatch = Regex("filename\\*?=(?:UTF-8''|\"?)([^\";]+)", RegexOption.IGNORE_CASE).find(rawVal)
-                    val candidate = (dispMatch?.groupValues?.getOrNull(1) ?: rawVal)
-                        .substringAfterLast('/')
-                        .trim('"', '\'', ' ')
-                    if (candidate.isNotBlank() && candidate.contains('.')) {
-                        return@runCatching candidate
-                    }
-                }
-                null
-            }.getOrNull()
-
-            val fromPath = runCatching {
-                val seg = URI(url).path?.substringAfterLast('/') ?: ""
-                val decoded = runCatching { URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
-                decoded.takeIf { it.isNotBlank() && it.contains('.') }
-            }.getOrNull()
-
-            val chosen = fromQuery ?: fromPath
-            if (!chosen.isNullOrBlank() && !MediaExtractorEngine.isGenericOrRandomFileName(chosen)) {
-                return if (isHls && (chosen.endsWith(".m3u8", true) || chosen.endsWith(".mpd", true))) {
-                    chosen.replace(Regex("\\.(m3u8|mpd)$", RegexOption.IGNORE_CASE), ".mp4")
-                } else chosen
-            }
-
-            if (titleHint.isNotBlank() || pageUrl.isNotBlank() || !chosen.isNullOrBlank()) {
-                val smart = MediaExtractorEngine.resolveSmartMediaFileName(
-                    mediaUrl = url,
-                    pageUrl = pageUrl,
-                    titleHint = titleHint,
-                    format = if (isHls) "HLS" else chosen?.substringAfterLast('.', "")?.uppercase().orEmpty()
-                )
-                if (!MediaExtractorEngine.isGenericOrRandomFileName(smart)) return smart
-            }
-
-            return if (isHls) "stream_${System.currentTimeMillis() % 100000}.mp4"
-            else "download_${System.currentTimeMillis() % 100000}.bin"
-        }
-
-        fun guessMimeType(fileName: String): String {
-            val ext = fileName.substringAfterLast('.', "").lowercase()
-            return runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull() ?: when (ext) {
-                "mp4", "m4v" -> "video/mp4"
-                "ts", "m2ts" -> "video/mp2t"
-                "mkv" -> "video/x-matroska"
-                "webm" -> "video/webm"
-                "mov" -> "video/quicktime"
-                "avi" -> "video/x-msvideo"
-                "flv" -> "video/x-flv"
-                "3gp" -> "video/3gpp"
-                "wmv" -> "video/x-ms-wmv"
-                "ogv" -> "video/ogg"
-                "mpeg", "mpg" -> "video/mpeg"
-                "mp3" -> "audio/mpeg"
-                "aac" -> "audio/aac"
-                "m4a" -> "audio/mp4"
-                "pdf" -> "application/pdf"
-                "zip" -> "application/zip"
-                "apk" -> "application/vnd.android.package-archive"
-                else -> "application/octet-stream"
-            }
-        }
-
-        fun encodeHeaders(headers: Map<String, String>): String =
-            JSONObject().apply { headers.forEach { (k, v) -> put(k, v) } }.toString()
-
-        fun decodeHeaders(json: String): Map<String, String> = runCatching {
-            val o = JSONObject(json)
-            buildMap {
-                val keys = o.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    put(k, o.optString(k))
-                }
-            }
-        }.getOrDefault(emptyMap())
+        fun sanitizeFileName(name: String): String = DownloadHelpers.sanitizeFileName(name)
+        fun cleanSmartFileName(raw: String): String = DownloadHelpers.cleanSmartFileName(raw)
+        fun resolveCategoryForFile(fileName: String, isHls: Boolean = false): String =
+            DownloadHelpers.resolveCategoryForFile(fileName, isHls)
+        fun resolveCategorizedFolder(requestedFolder: String, fileName: String, isHls: Boolean = false): String =
+            DownloadHelpers.resolveCategorizedFolder(requestedFolder, fileName, isHls)
+        fun normalizeDisplayFolder(raw: String): String = DownloadHelpers.normalizeDisplayFolder(raw)
+        fun toMediaStoreRelativeSubfolder(folder: String): String =
+            DownloadHelpers.toMediaStoreRelativeSubfolder(folder)
+        fun inferFileName(url: String, isHls: Boolean, pageUrl: String = "", titleHint: String = ""): String =
+            DownloadHelpers.inferFileName(url, isHls, pageUrl, titleHint)
+        fun guessMimeType(fileName: String): String = DownloadHelpers.guessMimeType(fileName)
+        fun encodeHeaders(headers: Map<String, String>): String = DownloadHelpers.encodeHeaders(headers)
+        fun decodeHeaders(json: String): Map<String, String> = DownloadHelpers.decodeHeaders(json)
     }
 }

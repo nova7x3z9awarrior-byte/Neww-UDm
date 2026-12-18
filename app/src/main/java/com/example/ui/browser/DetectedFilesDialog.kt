@@ -252,33 +252,34 @@ fun DetectedFilesDialog(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                val sizeStr = if (item.sizeBytes > 0L) formatBytes(item.sizeBytes) else if (item.isHls) "Stream" else "Unknown size"
+                                val sizeStr = if (item.sizeBytes > 0L) formatBytes(item.sizeBytes) else if (item.isHls) "Stream" else "Detecting size..."
                                 val resPart = if (item.resolution.isNotBlank()) " • ${item.resolution}" else ""
                                 val activePart = if (item.isActiveStream) "Playing • " else ""
                                 Text(
-                                    text = "$activePart${item.format}$resPart • $sizeStr",
+                                    text = "$activePart${item.format}$resPart • Size: $sizeStr",
                                     style = UdmMonoTextStyle,
-                                    color = if (item.isActiveStream) p.accent else p.textSecondary,
+                                    color = if (item.isActiveStream) p.accent else if (item.sizeBytes > 0L) p.textPrimary else p.textSecondary,
                                     fontSize = 11.sp,
+                                    fontWeight = if (item.sizeBytes > 0L) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
 
                             Button(
-                                onClick = { onDownload(item) },
-                                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .height(34.dp)
-                            ) {
-                                Text(
-                                    text = if (isRefreshLinkMode) "Use Link" else "Download",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                    onClick = { onDownload(item) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .height(34.dp)
+                                ) {
+                                    Text(
+                                        text = if (isRefreshLinkMode) "Use Link" else "Download",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
                             }
                         }
                     }

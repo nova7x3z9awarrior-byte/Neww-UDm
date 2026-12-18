@@ -1,0 +1,301 @@
+package com.example.download
+
+import com.example.data.local.DownloadChunkEntity
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+
+/**
+ * Manages durable per-part files on disk for true multi-part downloading & crash-safe resume.
+ *
+ * Each part is stored sequentially in its own file:
+ *   <activeDir>/parts/<downloadId>/part_000.bin
+ *
+ * Because the file's actual byte length on disk IS the ground truth, a sudden process kill
+ * or power loss can never leave zero-filled holes or phantom DB progress.
+ */
+object DownloadPartStore {
+
+    /** Minimum remaining bytes in a part before another idle worker may split it in half. */
+    const val MIN_SPLIT_REMAINING_BYTES: Long = 1024L * 1024L // 1 MB
+
+    /** Absolute ceiling on total parts (including dynamically split parts) per download. */
+    const val MAX_TOTAL_PARTS: Int = 32
+
+    fun partsDirFor(activeDir: File, downloadId: String): File =
+        File(File(activeDir, "parts"), downloadId)
+
+    fun partFileFor(activeDir: File, downloadId: String, chunkIndex: Int): File =
+        File(partsDirFor(activeDir, downloadId), "part_%03d.bin".format(chunkIndex))
+
+    fun partFileInDir(partsDir: File, chunkIndex: Int): File =
+        File(partsDir, "part_%03d.bin".format(chunkIndex))
+
+    fun expectedLength(chunk: DownloadChunkEntity): Long =
+        (chunk.endByte - chunk.startByte + 1L).coerceAtLeast(0L)
+
+    /**
+     * Creates an initial evenly-distributed list of part records covering [0, totalBytes - 1].
+     */
+    fun createInitialChunks(downloadId: String, totalBytes: Long, partsCount: Int): List<DownloadChunkEntity> {
+        val safeParts = partsCount.coerceIn(1, MAX_TOTAL_PARTS)
+        if (totalBytes <= 0L) return emptyList()
+        val effectiveParts = minOf(safeParts.toLong(), totalBytes).toInt().coerceAtLeast(1)
+        val chunkSize = totalBytes / effectiveParts
+        return (0 until effectiveParts).map { idx ->
+            val start = idx * chunkSize
+            val end = if (idx == effectiveParts - 1) totalBytes - 1L else (start + chunkSize - 1L)
+            DownloadChunkEntity(
+                downloadId = downloadId,
+                chunkIndex = idx,
+                startByte = start,
+                endByte = end,
+                currentByte = start,
+                completed = false
+            )
+        }
+    }
+
+    /**
+     * Verifies whether a saved list of chunks forms a gap-free, non-overlapping partition
+     * of [0, totalBytes - 1].
+     */
+    fun isValidPartition(chunks: List<DownloadChunkEntity>, totalBytes: Long): Boolean {
+        if (chunks.isEmpty() || totalBytes <= 0L) return false
+        val sorted = chunks.sortedBy { it.startByte }
+        var expectedStart = 0L
+        for (c in sorted) {
+            if (c.startByte != expectedStart) return false
+            if (c.endByte < c.startByte) return false
+            expectedStart = c.endByte + 1L
+        }
+        return expectedStart == totalBytes
+    }
+
+    /**
+     * Reconciles database chunk metadata against actual bytes flushed on disk.
+     * - If a part file is shorter or missing, cursor rolls back to actual disk size.
+     * - If a part file exceeds its range length, it is safely truncated to exact range length.
+     * - Removes orphaned part files not referenced by any active chunk record.
+     */
+    fun reconcileChunksWithDisk(
+        partsDir: File,
+        chunks: List<DownloadChunkEntity>
+    ): List<DownloadChunkEntity> {
+        if (!partsDir.exists()) partsDir.mkdirs()
+        val validFileNames = chunks.map { "part_%03d.bin".format(it.chunkIndex) }.toSet()
+        partsDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name !in validFileNames) {
+                runCatching { f.delete() }
+            }
+        }
+        return chunks.sortedBy { it.startByte }.map { chunk ->
+            val expLen = expectedLength(chunk)
+            val file = partFileInDir(partsDir, chunk.chunkIndex)
+            var actualLen = if (file.exists()) file.length().coerceAtLeast(0L) else 0L
+            if (actualLen > expLen) {
+                runCatching {
+                    RandomAccessFile(file, "rw").use { raf -> raf.setLength(expLen) }
+                }
+                actualLen = expLen
+            }
+            val reconciledCursor = chunk.startByte + actualLen
+            val completed = actualLen >= expLen && expLen > 0L
+            chunk.copy(currentByte = reconciledCursor, completed = completed)
+        }
+    }
+
+    /**
+     * Computes actual persisted bytes across all part files on disk for a download.
+     */
+    fun totalBytesOnDisk(partsDir: File, chunks: List<DownloadChunkEntity>): Long {
+        if (!partsDir.exists() || chunks.isEmpty()) return 0L
+        return chunks.sumOf { chunk ->
+            val expLen = expectedLength(chunk)
+            val f = partFileInDir(partsDir, chunk.chunkIndex)
+            if (f.exists()) f.length().coerceIn(0L, expLen) else 0L
+        }
+    }
+
+    /**
+     * Finds the remaining incomplete chunk with the largest remaining byte span and splits
+     * it in half (1DM-style dynamic work stealing). Returns the updated parent chunk and
+     * newly created upper-half chunk, or null if no eligible chunk can be split.
+     */
+    fun computeDynamicSplit(
+        downloadId: String,
+        currentChunks: List<DownloadChunkEntity>,
+        currentCursors: Map<Int, Long>,
+        nextChunkIndex: Int,
+        maxTotalParts: Int = MAX_TOTAL_PARTS,
+        minSplitRemainingBytes: Long = MIN_SPLIT_REMAINING_BYTES
+    ): Pair<DownloadChunkEntity, DownloadChunkEntity>? {
+        if (currentChunks.size >= maxTotalParts) return null
+        val candidate = currentChunks
+            .filter { !it.completed }
+            .map { chunk ->
+                val cursor = (currentCursors[chunk.chunkIndex] ?: chunk.currentByte)
+                    .coerceIn(chunk.startByte, chunk.endByte + 1L)
+                val remaining = (chunk.endByte - cursor + 1L).coerceAtLeast(0L)
+                Triple(chunk, cursor, remaining)
+            }
+            .filter { (_, _, remaining) -> remaining >= minSplitRemainingBytes * 2L }
+            .maxByOrNull { (_, _, remaining) -> remaining }
+            ?: return null
+
+        val (target, cursor, remaining) = candidate
+        val splitOffset = remaining / 2L
+        val newTargetEnd = cursor + splitOffset - 1L
+        val newStart = newTargetEnd + 1L
+        if (newTargetEnd < cursor || newStart > target.endByte) return null
+
+        val updatedTarget = target.copy(
+            endByte = newTargetEnd,
+            currentByte = cursor,
+            completed = false
+        )
+        val stolenChunk = DownloadChunkEntity(
+            downloadId = downloadId,
+            chunkIndex = nextChunkIndex,
+            startByte = newStart,
+            endByte = target.endByte,
+            currentByte = newStart,
+            completed = false
+        )
+        return updatedTarget to stolenChunk
+    }
+
+    /**
+     * Assembles all verified part files in ascending byte order into [destinationFile]
+     * using zero-copy FileChannel transfers, verifying the final byte count exactly matches
+     * [totalBytes]. Writes to a temp file first and atomically renames on success.
+     */
+    fun assemblePartsToFile(
+        partsDir: File,
+        chunks: List<DownloadChunkEntity>,
+        totalBytes: Long,
+        destinationFile: File
+    ): Boolean {
+        val sorted = chunks.sortedBy { it.startByte }
+        if (!isValidPartition(sorted, totalBytes)) return false
+
+        // Pre-verify every part file exists and has its exact expected length
+        for (chunk in sorted) {
+            val f = partFileInDir(partsDir, chunk.chunkIndex)
+            if (!f.exists() || f.length() != expectedLength(chunk)) {
+                return false
+            }
+        }
+
+        val tmpOutput = File(destinationFile.parentFile, "${destinationFile.name}.assembling")
+        if (tmpOutput.exists()) tmpOutput.delete()
+
+        var writtenTotal = 0L
+        try {
+            FileOutputStream(tmpOutput).use { fos ->
+                val outChannel = fos.channel
+                for (chunk in sorted) {
+                    val partFile = partFileInDir(partsDir, chunk.chunkIndex)
+                    FileInputStream(partFile).use { fis ->
+                        val inChannel = fis.channel
+                        val size = inChannel.size()
+                        var pos = 0L
+                        while (pos < size) {
+                            val transferred = transferChunkSafely(inChannel, pos, size - pos, outChannel)
+                            if (transferred <= 0L) {
+                                throw IllegalStateException("Zero bytes transferred assembling part ${chunk.chunkIndex}")
+                            }
+                            pos += transferred
+                            writtenTotal += transferred
+                        }
+                    }
+                }
+                fos.flush()
+            }
+            if (writtenTotal != totalBytes || tmpOutput.length() != totalBytes) {
+                tmpOutput.delete()
+                return false
+            }
+            if (destinationFile.exists()) destinationFile.delete()
+            if (!tmpOutput.renameTo(destinationFile)) {
+                tmpOutput.copyTo(destinationFile, overwrite = true, bufferSize = 65536)
+                tmpOutput.delete()
+            }
+            return destinationFile.exists() && destinationFile.length() == totalBytes
+        } catch (_: Exception) {
+            runCatching { tmpOutput.delete() }
+            return false
+        }
+    }
+
+    /**
+     * When a server unexpectedly drops Range support mid-download, extracts any verified
+     * contiguous byte prefix starting from offset 0 into [singleStreamPartFile] so the
+     * single-stream fallback preserves downloaded bytes instead of restarting from 0.
+     */
+    fun extractContiguousPrefixToFile(
+        partsDir: File,
+        chunks: List<DownloadChunkEntity>,
+        singleStreamPartFile: File
+    ): Long {
+        val sorted = chunks.sortedBy { it.startByte }
+        if (sorted.isEmpty() || sorted.first().startByte != 0L) return 0L
+
+        val tmpFile = File(singleStreamPartFile.parentFile, "${singleStreamPartFile.name}.prefix")
+        if (tmpFile.exists()) tmpFile.delete()
+
+        var contiguousBytes = 0L
+        runCatching {
+            FileOutputStream(tmpFile).use { fos ->
+                val outChannel = fos.channel
+                for (chunk in sorted) {
+                    if (chunk.startByte != contiguousBytes) break
+                    val partFile = partFileInDir(partsDir, chunk.chunkIndex)
+                    if (!partFile.exists() || partFile.length() <= 0L) break
+                    val expLen = expectedLength(chunk)
+                    val copyLen = minOf(partFile.length(), expLen)
+                    FileInputStream(partFile).use { fis ->
+                        val inChannel = fis.channel
+                        var pos = 0L
+                        while (pos < copyLen) {
+                            val transferred = transferChunkSafely(inChannel, pos, copyLen - pos, outChannel)
+                            if (transferred <= 0L) break
+                            pos += transferred
+                            contiguousBytes += transferred
+                        }
+                    }
+                    if (copyLen < expLen) break
+                }
+            }
+            if (contiguousBytes > 0L) {
+                if (singleStreamPartFile.exists()) singleStreamPartFile.delete()
+                if (!tmpFile.renameTo(singleStreamPartFile)) {
+                    tmpFile.copyTo(singleStreamPartFile, overwrite = true, bufferSize = 65536)
+                    tmpFile.delete()
+                }
+            } else {
+                tmpFile.delete()
+            }
+        }.onFailure {
+            runCatching { tmpFile.delete() }
+            contiguousBytes = 0L
+        }
+        return contiguousBytes
+    }
+
+    fun deletePartsDir(activeDir: File, downloadId: String) {
+        runCatching { partsDirFor(activeDir, downloadId).deleteRecursively() }
+    }
+
+    private fun transferChunkSafely(
+        src: FileChannel,
+        position: Long,
+        count: Long,
+        dst: FileChannel
+    ): Long {
+        val capped = minOf(count, 8L * 1024L * 1024L) // 8 MB steps for Android FileChannel reliability
+        return src.transferTo(position, capped, dst)
+    }
+}

@@ -2023,6 +2023,172 @@ class UdmEnginesTest {
         assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("touchstart"))
         assertTrue(AdBlockEngine.COSMETIC_ADBLOCK_JS.contains("unlock hd"))
     }
+
+    @Test
+    fun activeVideoReplacementAndHeaderSanitizationWork() {
+        val rawHeaders = mapOf(
+            "Range" to "bytes=0-1024",
+            "Accept-Encoding" to "gzip, deflate",
+            "If-None-Match" to "\"abc123\"",
+            "Host" to "cdn.example",
+            "Sec-Fetch-Site" to "cross-site",
+            "Referer" to "https://watch.example/movie",
+            "Cookie" to "sid=xyz",
+            "User-Agent" to "Mozilla/5.0"
+        )
+        val cleaned = MediaExtractorEngine.sanitizeReplayHeaders(rawHeaders)
+        assertFalse(cleaned.containsKey("Range"))
+        assertFalse(cleaned.containsKey("Accept-Encoding"))
+        assertFalse(cleaned.containsKey("If-None-Match"))
+        assertFalse(cleaned.containsKey("Host"))
+        assertFalse(cleaned.containsKey("Sec-Fetch-Site"))
+        assertEquals("https://watch.example/movie", cleaned["Referer"])
+        assertEquals("sid=xyz", cleaned["Cookie"])
+        assertEquals("Mozilla/5.0", cleaned["User-Agent"])
+
+        val extractor = MediaExtractorEngine { OkHttpClient() }
+        extractor.onPageNavigated("tab1", "https://watch.example/series")
+
+        // Playing Video A (HLS) with top-frame title
+        extractor.onDomMediaDetected(
+            tabId = "tab1",
+            url = "https://cdn.example/videoA/master.m3u8",
+            pageUrl = "https://watch.example/series",
+            mimeHint = "application/x-mpegURL",
+            titleHint = "Great Episode One",
+            headers = rawHeaders,
+            isPlaying = true,
+            isTopFrame = true
+        )
+        val afterA = extractor.getMediaForTab("tab1")
+        assertEquals(1, afterA.size)
+        assertFalse(afterA.first().headers.containsKey("Range"))
+        assertTrue(afterA.first().name.contains("Great Episode One"))
+
+        // Playing Video B (HLS) replaces Video A completely; iframe generic title does not overwrite top-frame title
+        extractor.onDomMediaDetected(
+            tabId = "tab1",
+            url = "https://cdn.example/videoB/720p/index.m3u8",
+            pageUrl = "https://watch.example/series",
+            mimeHint = "application/x-mpegURL",
+            titleHint = "Embed Player",
+            headers = emptyMap(),
+            isPlaying = true,
+            isTopFrame = false
+        )
+        // Adding another quality variant of Video B keeps both variants of Video B
+        extractor.onDomMediaDetected(
+            tabId = "tab1",
+            url = "https://cdn.example/videoB/1080p/index.m3u8",
+            pageUrl = "https://watch.example/series",
+            mimeHint = "application/x-mpegURL",
+            titleHint = "",
+            headers = emptyMap(),
+            isPlaying = true,
+            isTopFrame = false
+        )
+        val afterB = extractor.getMediaForTab("tab1")
+        assertEquals(2, afterB.size)
+        assertTrue(afterB.all { it.url.contains("videoB") })
+        assertTrue(afterB.none { it.url.contains("videoA") })
+        assertTrue(afterB.all { it.name.contains("Great Episode One") })
+    }
+
+    @Test
+    fun serverIframeSwitchAndMirrorApiAllowlistWork() {
+        val extractor = MediaExtractorEngine { OkHttpClient() }
+        val page = "https://movies.example/watch/film-1"
+        extractor.onPageNavigated("t1", page)
+
+        // Initial Server 1 iframe mounted and its HLS stream detected via fetch (isPlaying = false)
+        extractor.onActiveIframesChanged("t1", page, listOf("https://server1.host/embed/abc"))
+        extractor.onDomMediaDetected(
+            tabId = "t1",
+            url = "https://cdn1.host/film/master.m3u8",
+            pageUrl = page,
+            mimeHint = "application/x-mpegURL",
+            titleHint = "Film One",
+            headers = emptyMap(),
+            fromFetchOrXhr = true,
+            isPlaying = false,
+            isTopFrame = false,
+            frameUrl = "https://server1.host/embed/abc"
+        )
+        assertEquals(1, extractor.getMediaForTab("t1").size)
+
+        // User clicks Server 2 button -> parent swaps iframe src to server2.host
+        extractor.onActiveIframesChanged("t1", page, listOf("https://server2.host/embed/xyz"))
+        assertTrue("Server 1 video must disappear when Server 2 iframe replaces it", extractor.getMediaForTab("t1").isEmpty())
+
+        // Server 2 detects HLS stream and fires blob: playback event -> active frame owns the list
+        extractor.onDomMediaDetected(
+            tabId = "t1",
+            url = "https://cdn2.host/film/index.m3u8",
+            pageUrl = page,
+            mimeHint = "application/x-mpegURL",
+            titleHint = "Player",
+            headers = emptyMap(),
+            fromFetchOrXhr = true,
+            isPlaying = false,
+            isTopFrame = false,
+            frameUrl = "https://server2.host/embed/xyz"
+        )
+        // Simulate a stray preloaded stream from Server 3
+        extractor.onDomMediaDetected(
+            tabId = "t1",
+            url = "https://cdn3.host/film/index.m3u8",
+            pageUrl = page,
+            mimeHint = "application/x-mpegURL",
+            titleHint = "Player",
+            headers = emptyMap(),
+            fromFetchOrXhr = true,
+            isPlaying = false,
+            isTopFrame = false,
+            frameUrl = "https://server3.host/embed/old"
+        )
+        // Server 2 starts playing (even via blob: URL) -> Server 3 disappears immediately
+        extractor.onFramePlaybackActive("t1", page, "https://server2.host/embed/xyz", "Film One")
+        val remaining = extractor.getMediaForTab("t1")
+        assertEquals(1, remaining.size)
+        assertTrue(remaining.first().url.contains("cdn2.host"))
+
+        // Origin derivation helper
+        val enriched = com.example.ui.browser.BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+            mapOf("Range" to "bytes=0-1", "Referer" to "https://server2.host/embed/xyz"),
+            fallbackReferer = "https://server2.host/embed/xyz"
+        )
+        assertEquals("https://server2.host", enriched["Origin"])
+        assertFalse(enriched.containsKey("Range"))
+
+        // AdBlockEngine must allow mirror video API/XHR on random .sbs/.xyz host in STRICT mode
+        val adBlock = AdBlockEngine()
+        assertEquals(
+            BlockVerdict.ALLOW,
+            adBlock.evaluateRequest(
+                requestUrl = "https://v9a2c8k.sbs/api/sources/12345",
+                pageHost = "movies.example",
+                adBlockingEnabled = true,
+                siteDisabled = false,
+                allowedSites = emptyList(),
+                isMainFrame = false,
+                resourceType = ResourceType.XHR,
+                protectionMode = ProtectionMode.STRICT
+            )
+        )
+        assertEquals(
+            BlockVerdict.ALLOW,
+            adBlock.evaluateRequest(
+                requestUrl = "https://v9a2c8k.sbs/token/abc123",
+                pageHost = "movies.example",
+                adBlockingEnabled = true,
+                siteDisabled = false,
+                allowedSites = emptyList(),
+                isMainFrame = false,
+                resourceType = ResourceType.XHR,
+                protectionMode = ProtectionMode.STRICT
+            )
+        )
+    }
 }
 
 

@@ -237,6 +237,26 @@ class DownloadForegroundService : Service() {
         private fun notificationIdFor(downloadId: String): Int =
             4200 + ((downloadId.hashCode() and 0x7FFFFFFF) % 50000)
 
+        private fun completionNotificationIdFor(key: String): Int =
+            55000 + ((key.hashCode() and 0x7FFFFFFF) % 30000)
+
+        private fun errorNotificationIdFor(key: String): Int =
+            85000 + ((key.hashCode() and 0x7FFFFFFF) % 30000)
+
+        @Volatile
+        private var cachedLogoRef: java.lang.ref.WeakReference<Bitmap>? = null
+
+        private fun getCachedLogo(context: Context): Bitmap? {
+            cachedLogoRef?.get()?.takeIf { !it.isRecycled }?.let { return it }
+            val decoded = runCatching {
+                BitmapFactory.decodeResource(context.applicationContext.resources, R.mipmap.ic_launcher)
+            }.getOrNull()
+            if (decoded != null) {
+                cachedLogoRef = java.lang.ref.WeakReference(decoded)
+            }
+            return decoded
+        }
+
         fun ensureChannels(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -257,7 +277,7 @@ class DownloadForegroundService : Service() {
 
             ensureChannels(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val logo = runCatching { BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher) }.getOrNull()
+            val logo = getCachedLogo(context)
             val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
                 .setSmallIcon(R.drawable.ic_stat_download)
                 .apply { logo?.let { setLargeIcon(it) } }
@@ -265,7 +285,7 @@ class DownloadForegroundService : Service() {
                 .setContentText(fileName)
                 .setAutoCancel(true)
                 .build()
-            nm.notify(fileName.hashCode(), notif)
+            nm.notify(completionNotificationIdFor("$fileName|${System.currentTimeMillis() / 2000}"), notif)
         }
 
         fun notifyError(context: Context, fileName: String, errorMsg: String, settings: UdmSettings) {
@@ -276,7 +296,7 @@ class DownloadForegroundService : Service() {
 
             ensureChannels(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val logo = runCatching { BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher) }.getOrNull()
+            val logo = getCachedLogo(context)
             val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
                 .setSmallIcon(R.drawable.ic_stat_download)
                 .apply { logo?.let { setLargeIcon(it) } }
@@ -284,7 +304,7 @@ class DownloadForegroundService : Service() {
                 .setContentText(errorMsg.ifBlank { "Tap Transfers to retry or refresh link" })
                 .setAutoCancel(true)
                 .build()
-            nm.notify(("err_$fileName").hashCode(), notif)
+            nm.notify(errorNotificationIdFor("$fileName|$errorMsg"), notif)
         }
 
         private fun formatProgressLine(item: DownloadEntity, pct: Int): String {

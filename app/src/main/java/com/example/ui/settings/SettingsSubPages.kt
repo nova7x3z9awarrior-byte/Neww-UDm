@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Check
@@ -34,7 +35,6 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Notifications
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -770,7 +770,7 @@ fun BrowserPopupsPage(
     val policies = listOf(
         Triple(PopupPolicy.ASK_ME, "A card above the footer asks before a pop-up or redirect opens.", Icons.Rounded.Notifications),
         Triple(PopupPolicy.ALWAYS_BLOCK, "Pop-ups and ad redirects never open automatically.", Icons.Rounded.Shield),
-        Triple(PopupPolicy.ALWAYS_ALLOW, "Pop-ups open in a new tab.", Icons.Rounded.OpenInNew)
+        Triple(PopupPolicy.ALWAYS_ALLOW, "Pop-ups open in a new tab.", Icons.AutoMirrored.Rounded.OpenInNew)
     )
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -867,7 +867,7 @@ fun BrowserPopupsPage(
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Rounded.OpenInNew,
+                                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                                                 contentDescription = null,
                                                 tint = if (active) p.accent else p.textSecondary,
                                                 modifier = Modifier.size(16.dp)

@@ -681,17 +681,17 @@ bannerid=
 ||onclk.net^
 ||onclickalgo.com^
 ||onclickbright.com^
-# Known rotating CloudFront / CDN ad loaders
-||d11o9o02y3g7r1.cloudfront.net^
-||d1k5j68ob7clqb.cloudfront.net^
-||d34hmiuaex7c0.cloudfront.net^
-||d10lpsik1i8c69.cloudfront.net^
-||d23q7t98n0g9s.cloudfront.net^
-||d2bgg7rjywcwsy.cloudfront.net^
-||d2f3dnusg0rbp7.cloudfront.net^
-||d3ezl4ajpp2zy8.cloudfront.net^
-||d3qxcef7448x2r.cloudfront.net^
-||d1z2jf7jlzjs58.cloudfront.net^
+# Known rotating CloudFront / CDN ad loaders (scoped so video/HLS media is never blocked)
+||d11o9o02y3g7r1.cloudfront.net^$third-party,popup,script
+||d1k5j68ob7clqb.cloudfront.net^$third-party,popup,script
+||d34hmiuaex7c0.cloudfront.net^$third-party,popup,script
+||d10lpsik1i8c69.cloudfront.net^$third-party,popup,script
+||d23q7t98n0g9s.cloudfront.net^$third-party,popup,script
+||d2bgg7rjywcwsy.cloudfront.net^$third-party,popup,script
+||d2f3dnusg0rbp7.cloudfront.net^$third-party,popup,script
+||d3ezl4ajpp2zy8.cloudfront.net^$third-party,popup,script
+||d3qxcef7448x2r.cloudfront.net^$third-party,popup,script
+||d1z2jf7jlzjs58.cloudfront.net^$third-party,popup,script
 ||onclickprediction.com^
 ||onclicktop.com^
 ||onclickmax.com^

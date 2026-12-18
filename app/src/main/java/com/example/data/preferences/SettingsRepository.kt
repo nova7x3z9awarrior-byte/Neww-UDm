@@ -6,9 +6,12 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.BuildConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -95,8 +98,8 @@ val DEFAULT_FILTER_LISTS = listOf(
 
 data class UdmSettings(
     // App
-    val appVersion: String = "1.5",
-    val buildNumber: String = "15042",
+    val appVersion: String = BuildConfig.VERSION_NAME,
+    val buildNumber: String = BuildConfig.VERSION_CODE.toString(),
     val updateFrequency: String = "Checks daily",
     val lastCheckedUpdates: String = "Today",
     val totalDownloadedBytes: Long = 0L,
@@ -201,18 +204,25 @@ data class UdmSettings(
 class SettingsRepository(private val context: Context) {
     private val settingsJsonKey = stringPreferencesKey("udm_settings_json")
 
-    val settingsFlow: Flow<UdmSettings> = context.udmDataStore.data.map { prefs ->
-        val raw = prefs[settingsJsonKey]
-        if (raw.isNullOrBlank()) UdmSettings() else decodeSettings(raw)
-    }
+    @Volatile
+    private var cachedSettings: UdmSettings? = null
 
-    suspend fun getCurrent(): UdmSettings = settingsFlow.first()
+    val settingsFlow: Flow<UdmSettings> = context.udmDataStore.data
+        .map { prefs ->
+            val raw = prefs[settingsJsonKey]
+            if (raw.isNullOrBlank()) UdmSettings() else decodeSettings(raw)
+        }
+        .distinctUntilChanged()
+        .onEach { cachedSettings = it }
+
+    suspend fun getCurrent(): UdmSettings = cachedSettings ?: settingsFlow.first().also { cachedSettings = it }
 
     suspend fun update(transform: (UdmSettings) -> UdmSettings) {
         context.udmDataStore.edit { prefs ->
             val current = prefs[settingsJsonKey]?.let { decodeSettings(it) } ?: UdmSettings()
             val next = transform(current)
             prefs[settingsJsonKey] = encodeSettings(next)
+            cachedSettings = next
         }
     }
 
@@ -234,6 +244,7 @@ class SettingsRepository(private val context: Context) {
             val parsed = decodeSettings(settingsObj.toString())
             context.udmDataStore.edit { prefs ->
                 prefs[settingsJsonKey] = encodeSettings(parsed)
+                cachedSettings = parsed
             }
             true
         }.getOrDefault(false)
@@ -528,6 +539,9 @@ class SettingsRepository(private val context: Context) {
                 onlyWhenCharging = o.optBoolean("onlyWhenCharging", d.onlyWhenCharging),
                 vaultPin = o.optString("vaultPin", d.vaultPin)
             )
-        }.getOrDefault(d)
+        }.getOrElse { err ->
+            runCatching { android.util.Log.w("SettingsRepository", "Failed to decode settings JSON, using defaults", err) }
+            d
+        }
     }
 }

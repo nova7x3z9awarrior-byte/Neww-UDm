@@ -149,10 +149,34 @@ import com.example.ui.transfers.copyToClipboard
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.delay
 
-private const val MOBILE_UA =
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-private const val DESKTOP_UA =
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+private fun isMediaOrStreamUrlForCookies(url: String): Boolean {
+    val lower = url.lowercase()
+    val path = lower.substringBefore('?')
+    if (path.endsWith(".css") || path.endsWith(".js") || path.endsWith(".mjs") ||
+        path.endsWith(".png") || path.endsWith(".jpg") || path.endsWith(".jpeg") ||
+        path.endsWith(".webp") || path.endsWith(".gif") || path.endsWith(".svg") ||
+        path.endsWith(".woff") || path.endsWith(".woff2") || path.endsWith(".ico")
+    ) {
+        return false
+    }
+    return path.endsWith(".m3u8") || path.endsWith(".mpd") || path.endsWith(".mp4") ||
+        path.endsWith(".m4v") || path.endsWith(".mkv") || path.endsWith(".webm") ||
+        path.endsWith(".mov") || path.endsWith(".avi") || path.endsWith(".flv") ||
+        path.endsWith(".3gp") || path.endsWith(".wmv") || path.endsWith(".m2ts") ||
+        path.endsWith(".ogv") || path.endsWith(".mpeg") || path.endsWith(".mpg") ||
+        path.endsWith(".mp3") || path.endsWith(".m4a") || path.endsWith(".aac") ||
+        path.endsWith(".ogg") || path.endsWith(".opus") || path.endsWith(".flac") ||
+        path.endsWith(".wav") || path.endsWith(".vtt") || path.endsWith(".srt") ||
+        path.endsWith(".zip") || path.endsWith(".rar") || path.endsWith(".7z") ||
+        path.endsWith(".pdf") || path.endsWith(".apk") ||
+        lower.contains("videoplayback") || lower.contains("mime=video") ||
+        lower.contains("mime=audio") || lower.contains("/manifest") ||
+        lower.contains("/playlist") || lower.contains("/hls") || lower.contains("/dash") ||
+        lower.contains("/stream") || lower.contains("/get_video") || lower.contains("/get_file") ||
+        lower.contains("/dl/") || lower.contains("/media/") ||
+        lower.contains("master.txt") || lower.contains("index.txt") ||
+        lower.contains("playlist.txt") || lower.contains("stream.txt")
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -933,7 +957,7 @@ fun BrowserScreen(
                 val nextDesktop = !activeTab.desktopSite
                 viewModel.updateTab(activeTab.id) { it.copy(desktopSite = nextDesktop) }
                 viewModel.getWebView(activeTab.id)?.apply {
-                    this.settings.userAgentString = if (nextDesktop) DESKTOP_UA else MOBILE_UA
+                    this.settings.userAgentString = if (nextDesktop) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
                     reload()
                 }
                 viewModel.showToast("Desktop Site ${if (nextDesktop) "on" else "off"}")
@@ -1022,12 +1046,15 @@ fun BrowserScreen(
             onDownloadLink = { rawUrl ->
                 val resolved = cleanActionUrl(rawUrl)
                 val cookie = runCatching { CookieManager.getInstance().getCookie(resolved) }.getOrNull().orEmpty()
-                val ua = if (activeTab.desktopSite) DESKTOP_UA else MOBILE_UA
-                val headers = buildMap {
-                    if (activeTab.url.isNotBlank()) put("Referer", activeTab.url)
-                    if (cookie.isNotBlank()) put("Cookie", cookie)
-                    put("User-Agent", ua)
-                }
+                val ua = if (activeTab.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+                val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+                    buildMap {
+                        if (activeTab.url.isNotBlank()) put("Referer", activeTab.url)
+                        if (cookie.isNotBlank()) put("Cookie", cookie)
+                        put("User-Agent", ua)
+                    },
+                    fallbackReferer = activeTab.url
+                )
                 val fileName = URLUtil.guessFileName(resolved, null, null)
                 viewModel.openDownloadPrompt(
                     url = resolved,
@@ -1494,6 +1521,7 @@ private fun UdmWebViewContainer(
                 this.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    @Suppress("DEPRECATION")
                     databaseEnabled = !tab.incognito
                     mediaPlaybackRequiresUserGesture = false
                     allowFileAccess = false
@@ -1504,8 +1532,8 @@ private fun UdmWebViewContainer(
                     useWideViewPort = true
                     builtInZoomControls = true
                     displayZoomControls = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    userAgentString = if (tab.desktopSite) DESKTOP_UA else MOBILE_UA
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    userAgentString = if (tab.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
                     textZoom = settings.textSizePct
                     cacheMode = if (tab.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                     @Suppress("DEPRECATION")
@@ -1634,6 +1662,31 @@ private fun UdmWebViewContainer(
 
                         @JavascriptInterface
                         fun onMediaDetected(url: String, mime: String, title: String, isNetworkHook: Boolean) {
+                            onMediaDetectedFromFrameV2(url, mime, title, isNetworkHook, "", false, true)
+                        }
+
+                        @JavascriptInterface
+                        fun onMediaDetectedFromFrame(
+                            url: String,
+                            mime: String,
+                            title: String,
+                            isNetworkHook: Boolean,
+                            frameUrl: String,
+                            isPlaying: Boolean
+                        ) {
+                            onMediaDetectedFromFrameV2(url, mime, title, isNetworkHook, frameUrl, isPlaying, frameUrl.isBlank())
+                        }
+
+                        @JavascriptInterface
+                        fun onMediaDetectedFromFrameV2(
+                            url: String,
+                            mime: String,
+                            title: String,
+                            isNetworkHook: Boolean,
+                            frameUrl: String,
+                            isPlaying: Boolean,
+                            isTopFrame: Boolean
+                        ) {
                             val mediaUri = runCatching { Uri.parse(url) }.getOrNull() ?: return
                             val scheme = mediaUri.scheme?.lowercase()
                             if (scheme != "http" && scheme != "https") return
@@ -1645,13 +1698,22 @@ private fun UdmWebViewContainer(
                             val pageHost = runCatching { Uri.parse(page).host?.lowercase()?.removePrefix("[")?.removeSuffix("]") }.getOrNull()
                             if (isPrivateOrLoopbackHost(mediaHost) && mediaHost != pageHost) return
 
-                            val cookie = runCatching { CookieManager.getInstance().getCookie(page) }.getOrNull().orEmpty()
-                            val ua = if (t.desktopSite) DESKTOP_UA else MOBILE_UA
-                            val headers = buildMap {
-                                if (page.isNotBlank()) put("Referer", page)
-                                if (cookie.isNotBlank()) put("Cookie", cookie)
-                                put("User-Agent", ua)
-                            }
+                            val effectiveReferer = frameUrl.takeIf {
+                                it.startsWith("http://", true) || it.startsWith("https://", true)
+                            } ?: page
+                            val cookie = runCatching {
+                                CookieManager.getInstance().getCookie(url)
+                                    ?: CookieManager.getInstance().getCookie(effectiveReferer)
+                            }.getOrNull().orEmpty()
+                            val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+                            val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+                                buildMap {
+                                    if (effectiveReferer.isNotBlank()) put("Referer", effectiveReferer)
+                                    if (cookie.isNotBlank()) put("Cookie", cookie)
+                                    put("User-Agent", ua)
+                                },
+                                fallbackReferer = effectiveReferer
+                            )
                             viewModel.mediaExtractor.onDomMediaDetected(
                                 tabId = tabId,
                                 url = url,
@@ -1661,8 +1723,27 @@ private fun UdmWebViewContainer(
                                 headers = headers,
                                 fromFetchOrXhr = isNetworkHook,
                                 searchSources = s.searchSources,
-                                subtitlesEnabled = s.subtitlesEnabled
+                                subtitlesEnabled = s.subtitlesEnabled,
+                                isPlaying = isPlaying,
+                                isTopFrame = isTopFrame,
+                                frameUrl = effectiveReferer,
+                                preferredSubtitleLang = s.subtitlesLanguage
                             )
+                        }
+
+                        @JavascriptInterface
+                        fun onActiveIframesChanged(iframeUrlsJoined: String) {
+                            val t = latestTab()
+                            val page = (tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+                            val urls = iframeUrlsJoined.split('\n').filter { it.isNotBlank() }
+                            viewModel.mediaExtractor.onActiveIframesChanged(tabId, page, urls)
+                        }
+
+                        @JavascriptInterface
+                        fun onFramePlaybackActive(frameUrl: String, title: String) {
+                            val t = latestTab()
+                            val page = (tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+                            viewModel.mediaExtractor.onFramePlaybackActive(tabId, page, frameUrl, title)
                         }
 
                         @JavascriptInterface
@@ -1671,12 +1752,15 @@ private fun UdmWebViewContainer(
                             val s = latestSettings()
                             val page = (tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
                             val cookie = runCatching { CookieManager.getInstance().getCookie(page) }.getOrNull().orEmpty()
-                            val ua = if (t.desktopSite) DESKTOP_UA else MOBILE_UA
-                            val headers = buildMap {
-                                if (page.isNotBlank()) put("Referer", page)
-                                if (cookie.isNotBlank()) put("Cookie", cookie)
-                                put("User-Agent", ua)
-                            }
+                            val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+                            val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+                                buildMap {
+                                    if (page.isNotBlank()) put("Referer", page)
+                                    if (cookie.isNotBlank()) put("Cookie", cookie)
+                                    put("User-Agent", ua)
+                                },
+                                fallbackReferer = page
+                            )
                             val activeUrls = activeUrlsJoined.split('\n').filter { it.isNotBlank() }
                             viewModel.mediaExtractor.onDomMediaSnapshot(
                                 tabId = tabId,
@@ -1686,7 +1770,8 @@ private fun UdmWebViewContainer(
                                 titleHint = title,
                                 headers = headers,
                                 searchSources = s.searchSources,
-                                subtitlesEnabled = s.subtitlesEnabled
+                                subtitlesEnabled = s.subtitlesEnabled,
+                                preferredSubtitleLang = s.subtitlesLanguage
                             )
                         }
 
@@ -1879,9 +1964,11 @@ private fun UdmWebViewContainer(
                     "UDMBridge"
                 )
 
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                val hasDocStartScript = if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                     runCatching {
                         WebViewCompat.addDocumentStartJavaScript(this, AdBlockEngine.EARLY_SHIELD_JS, setOf("*"))
+                        WebViewCompat.addDocumentStartJavaScript(this, BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, setOf("*"))
+                        WebViewCompat.addDocumentStartJavaScript(this, MediaExtractorEngine.MEDIA_SNIFFER_JS, setOf("*"))
                         val earlyPrivacyAndFixes = """
                             (function() {
                                 try {
@@ -1896,7 +1983,10 @@ private fun UdmWebViewContainer(
                             })();
                         """.trimIndent()
                         WebViewCompat.addDocumentStartJavaScript(this, earlyPrivacyAndFixes, setOf("*"))
-                    }
+                        true
+                    }.getOrDefault(false)
+                } else {
+                    false
                 }
 
                 webViewClient = object : WebViewClient() {
@@ -1923,25 +2013,28 @@ private fun UdmWebViewContainer(
                                 canGoForward = view?.canGoForward() ?: false
                             )
                         }
-                        val skipRuntimeShield = isSiteShieldExempt(safeUrl, s, t) ||
-                            isAuthOrCheckoutUrl(safeUrl) ||
-                            viewModel.adBlockEngine.isSearchEngineHost(safeUrl)
-                        if (!skipRuntimeShield) {
-                            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
-                                enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
-                            ) {
-                                view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                        if (!hasDocStartScript) {
+                            val skipRuntimeShield = isSiteShieldExempt(safeUrl, s, t) ||
+                                isAuthOrCheckoutUrl(safeUrl) ||
+                                viewModel.adBlockEngine.isSearchEngineHost(safeUrl)
+                            if (!skipRuntimeShield) {
+                                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                                    enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+                                ) {
+                                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                                }
+                                if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
+                                    enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
+                                ) {
+                                    view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
+                                }
+                                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_QUICKFIXES)) {
+                                    view?.evaluateJavascript(AdBlockEngine.QUICK_FIXES_JS, null)
+                                }
                             }
-                            if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
-                                enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
-                            ) {
-                                view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
-                            }
-                            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_QUICKFIXES)) {
-                                view?.evaluateJavascript(AdBlockEngine.QUICK_FIXES_JS, null)
-                            }
+                            view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
+                            view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
                         }
-                        view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
                     }
 
                     override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -1962,7 +2055,9 @@ private fun UdmWebViewContainer(
                             if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
                                 enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
                             ) {
-                                view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                                if (!hasDocStartScript) {
+                                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                                }
                                 view?.evaluateJavascript(
                                     viewModel.adBlockEngine.buildCosmeticScript(pageHost, enabledLists, s.protectionMode),
                                     null
@@ -1973,6 +2068,9 @@ private fun UdmWebViewContainer(
                             !WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
                         ) {
                             view.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
+                        }
+                        if (!hasDocStartScript) {
+                            view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
                         }
                         view?.requestLayout()
                         view?.invalidate()
@@ -2016,19 +2114,23 @@ private fun UdmWebViewContainer(
                             if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
                                 enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
                             ) {
-                                view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                                if (!hasDocStartScript) {
+                                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                                }
                                 view?.evaluateJavascript(
                                     viewModel.adBlockEngine.buildCosmeticScript(pageHost, enabledLists, s.protectionMode),
                                     null
                                 )
                             }
-                            if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
-                                enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
-                            ) {
-                                view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
-                            }
-                            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_QUICKFIXES)) {
-                                view?.evaluateJavascript(AdBlockEngine.QUICK_FIXES_JS, null)
+                            if (!hasDocStartScript) {
+                                if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
+                                    enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
+                                ) {
+                                    view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
+                                }
+                                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_QUICKFIXES)) {
+                                    view?.evaluateJavascript(AdBlockEngine.QUICK_FIXES_JS, null)
+                                }
                             }
                         }
                         if (s.darkPages && (cb?.isDarkTheme == true) &&
@@ -2036,7 +2138,10 @@ private fun UdmWebViewContainer(
                         ) {
                             view.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
                         }
-                        view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
+                        if (!hasDocStartScript) {
+                            view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
+                            view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
+                        }
                     }
 
                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
@@ -2044,7 +2149,16 @@ private fun UdmWebViewContainer(
                         val t = latestTab()
                         val s = latestSettings()
                         val liveMainUrl = (tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
-                        val pageUrl = if (request.isForMainFrame) reqUrl else liveMainUrl
+                        val refererHeader = if (!request.isForMainFrame) {
+                            request.requestHeaders?.entries?.firstOrNull {
+                                it.key.equals("Referer", ignoreCase = true)
+                            }?.value?.trim()?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                        } else null
+                        val pageUrl = when {
+                            request.isForMainFrame -> reqUrl
+                            refererHeader != null -> refererHeader
+                            else -> liveMainUrl
+                        }
                         val pageHost = viewModel.adBlockEngine.extractHost(pageUrl)
                         val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
                         val resType = AdBlockEngine.inferResourceType(reqUrl, request.requestHeaders, request.isForMainFrame)
@@ -2135,31 +2249,51 @@ private fun UdmWebViewContainer(
                                     val emptyVast = "<VAST version=\"3.0\"></VAST>"
                                     return WebResourceResponse("application/xml", "utf-8", ByteArrayInputStream(emptyVast.toByteArray()))
                                 }
-                                val mime = if (resType == ResourceType.SCRIPT ||
-                                    reqUrl.substringBefore('?').endsWith(".js", ignoreCase = true)
-                                ) {
-                                    "application/javascript"
-                                } else {
-                                    "text/plain"
+                                val cleanPath = reqUrl.substringBefore('?').lowercase()
+                                val acceptHeader = request.requestHeaders?.entries
+                                    ?.firstOrNull { it.key.equals("Accept", true) }?.value?.lowercase().orEmpty()
+                                return when {
+                                    resType == ResourceType.SCRIPT || cleanPath.endsWith(".js") || cleanPath.endsWith(".mjs") ->
+                                        WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream("/* */".toByteArray()))
+                                    resType == ResourceType.IMAGE || cleanPath.endsWith(".gif") || cleanPath.endsWith(".png") ||
+                                        cleanPath.endsWith(".jpg") || cleanPath.endsWith(".jpeg") || cleanPath.endsWith(".webp") ->
+                                        WebResourceResponse("image/gif", "utf-8", ByteArrayInputStream(BrowserMediaHelpers.TRANSPARENT_GIF_BYTES))
+                                    resType == ResourceType.STYLESHEET || cleanPath.endsWith(".css") ->
+                                        WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                    resType == ResourceType.SUBDOCUMENT ->
+                                        WebResourceResponse("text/html", "utf-8", ByteArrayInputStream("<!doctype html><html><body></body></html>".toByteArray()))
+                                    resType == ResourceType.XHR || cleanPath.endsWith(".json") || acceptHeader.contains("application/json") ->
+                                        WebResourceResponse("application/json", "utf-8", ByteArrayInputStream("{}".toByteArray()))
+                                    else ->
+                                        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                 }
-                                return WebResourceResponse(mime, "utf-8", ByteArrayInputStream(ByteArray(0)))
                             }
                         }
 
-                        val headers = buildMap {
-                            request.requestHeaders?.forEach { (k, v) -> put(k, v) }
-                            if (!containsKey("Referer") && pageUrl.isNotBlank()) put("Referer", pageUrl)
-                            val cookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
-                            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                        if (isMediaOrStreamUrlForCookies(reqUrl)) {
+                            val reqReferer = request.requestHeaders?.entries
+                                ?.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+                                ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                            val effectiveRef = reqReferer ?: pageUrl
+                            val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+                                buildMap {
+                                    request.requestHeaders?.forEach { (k, v) -> put(k, v) }
+                                    val cookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
+                                    if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                                },
+                                fallbackReferer = effectiveRef
+                            )
+                            viewModel.mediaExtractor.inspectNetworkRequest(
+                                tabId = tabId,
+                                url = reqUrl,
+                                pageUrl = pageUrl,
+                                headers = headers,
+                                searchSources = s.searchSources,
+                                subtitlesEnabled = s.subtitlesEnabled,
+                                frameUrl = reqReferer.orEmpty(),
+                                preferredSubtitleLang = s.subtitlesLanguage
+                            )
                         }
-                        viewModel.mediaExtractor.inspectNetworkRequest(
-                            tabId = tabId,
-                            url = reqUrl,
-                            pageUrl = pageUrl,
-                            headers = headers,
-                            searchSources = s.searchSources,
-                            subtitlesEnabled = s.subtitlesEnabled
-                        )
                         return super.shouldInterceptRequest(view, request)
                     }
 
@@ -2167,23 +2301,28 @@ private fun UdmWebViewContainer(
                         super.onLoadResource(view, url)
                         val resUrl = url ?: return
                         if (!resUrl.startsWith("http://", true) && !resUrl.startsWith("https://", true)) return
+                        if (!isMediaOrStreamUrlForCookies(resUrl)) return
                         val t = latestTab()
                         val s = latestSettings()
                         val liveMainUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
                         val cookie = runCatching { CookieManager.getInstance().getCookie(resUrl) }.getOrNull()
-                        val ua = if (t.desktopSite) DESKTOP_UA else MOBILE_UA
-                        val headers = buildMap {
-                            if (liveMainUrl.isNotBlank()) put("Referer", liveMainUrl)
-                            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
-                            put("User-Agent", ua)
-                        }
+                        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+                        val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+                            buildMap {
+                                if (liveMainUrl.isNotBlank()) put("Referer", liveMainUrl)
+                                if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                                put("User-Agent", ua)
+                            },
+                            fallbackReferer = liveMainUrl
+                        )
                         viewModel.mediaExtractor.inspectNetworkRequest(
                             tabId = tabId,
                             url = resUrl,
                             pageUrl = liveMainUrl,
                             headers = headers,
                             searchSources = s.searchSources,
-                            subtitlesEnabled = s.subtitlesEnabled
+                            subtitlesEnabled = s.subtitlesEnabled,
+                            preferredSubtitleLang = s.subtitlesLanguage
                         )
                     }
 
@@ -2599,27 +2738,6 @@ private fun UdmWebViewContainer(
 
                 webChromeClient = object : WebChromeClient() {
                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                        val t = latestTab()
-                        val s = latestSettings()
-                        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
-                        val skipRuntimeShield = isSiteShieldExempt(t.url, s, t) ||
-                            isAuthOrCheckoutUrl(t.url) ||
-                            viewModel.adBlockEngine.isSearchEngineHost(t.url)
-                        if (newProgress in 15..90 && !skipRuntimeShield) {
-                            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
-                                enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
-                            ) {
-                                view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
-                            }
-                            if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
-                                enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
-                            ) {
-                                view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
-                            }
-                            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_QUICKFIXES)) {
-                                view?.evaluateJavascript(AdBlockEngine.QUICK_FIXES_JS, null)
-                            }
-                        }
                         viewModel.updateTab(tabId) {
                             it.copy(
                                 loadProgress = newProgress,
@@ -2869,6 +2987,10 @@ private fun UdmWebViewContainer(
                     override fun onHideCustomView() {
                         (tag as? WebViewUiCallbacks)?.onFullscreenHide?.invoke()
                     }
+
+                    override fun getDefaultVideoPoster(): Bitmap? {
+                        return BrowserMediaHelpers.defaultVideoPosterBitmap
+                    }
                 }
 
                 setDownloadListener { dlUrl, userAgent, contentDisposition, mimetype, contentLength ->
@@ -2926,7 +3048,7 @@ private fun UdmWebViewContainer(
             else android.graphics.Color.WHITE
         )
         webView.settings.textZoom = settings.textSizePct
-        webView.settings.userAgentString = if (tab.desktopSite) DESKTOP_UA else MOBILE_UA
+        webView.settings.userAgentString = if (tab.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, !tab.incognito)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
             WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, settings.darkPages && p.isDark)

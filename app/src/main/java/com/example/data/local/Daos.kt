@@ -57,8 +57,11 @@ interface DownloadDao {
     @Query("DELETE FROM downloads WHERE id = :id")
     suspend fun deleteById(id: String)
 
-    @Query("SELECT * FROM download_chunks WHERE downloadId = :downloadId ORDER BY chunkIndex ASC")
+    @Query("SELECT * FROM download_chunks WHERE downloadId = :downloadId ORDER BY startByte ASC")
     suspend fun getChunks(downloadId: String): List<DownloadChunkEntity>
+
+    @Query("SELECT * FROM download_chunks WHERE downloadId = :downloadId ORDER BY startByte ASC")
+    fun observeChunks(downloadId: String): Flow<List<DownloadChunkEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertChunks(chunks: List<DownloadChunkEntity>)
@@ -95,6 +98,9 @@ interface BrowserDao {
 
     @Query("DELETE FROM history WHERE url = :url")
     suspend fun deleteHistoryByUrl(url: String)
+
+    @Query("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY visitedAt DESC LIMIT 500)")
+    suspend fun pruneHistory()
 
     @Query("DELETE FROM history")
     suspend fun clearHistory()

@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CreateNewFolder
@@ -31,7 +32,6 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.DropdownMenu
@@ -103,7 +103,7 @@ fun DownloadFileDialog(
     val initBase = if (splitDot > 0) initialName.substring(0, splitDot) else initialName
     val initExt = if (splitDot > 0) initialName.substring(splitDot + 1) else ""
 
-    var userEditedName by remember(prompt.url) { mutableStateOf(prompt.fileName.isNotBlank()) }
+    var userEditedName by remember(prompt.url) { mutableStateOf(false) }
     var userEditedFolder by remember { mutableStateOf(false) }
 
     var baseName by remember(prompt.fileName) { mutableStateOf(initBase) }
@@ -261,7 +261,7 @@ fun DownloadFileDialog(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.PlaylistAdd,
+                                    imageVector = Icons.AutoMirrored.Rounded.PlaylistAdd,
                                     contentDescription = "Refresh / probe link",
                                     tint = p.accent,
                                     modifier = Modifier.size(18.dp)
@@ -480,26 +480,34 @@ fun DownloadFileDialog(
                         }
                     }
 
-                    // Single-line combined File Size + Free Storage
-                    val sizeSummary = remember(prompt.knownSizeBytes, prompt.isProbing, prompt.isHls) {
+                    // Prominent File Size + Free Storage Row
+                    val sizeLabel = remember(prompt.knownSizeBytes, prompt.isProbing, prompt.isHls) {
                         when {
-                            prompt.knownSizeBytes > 0L -> formatBytes(prompt.knownSizeBytes)
-                            prompt.isProbing -> "Checking size..."
-                            prompt.isHls -> "HLS stream"
-                            else -> "Size unknown"
+                            prompt.knownSizeBytes > 0L -> "Size: ${formatBytes(prompt.knownSizeBytes)}"
+                            prompt.isProbing -> "Size: Checking..."
+                            prompt.isHls -> "Size: ~ Stream"
+                            else -> "Size: Calculating..."
                         }
                     }
-                    Text(
-                        text = buildAnnotatedString {
-                            withStyle(SpanStyle(color = p.textPrimary, fontWeight = FontWeight.SemiBold)) { append(sizeSummary) }
-                            withStyle(SpanStyle(color = p.textSecondary)) { append("  •  Free: ") }
-                            withStyle(SpanStyle(color = p.accent, fontWeight = FontWeight.SemiBold)) { append(storageStats) }
-                        },
-                        style = UdmMonoTextStyle,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = sizeLabel,
+                            style = UdmMonoTextStyle,
+                            color = if (prompt.knownSizeBytes > 0L) p.accent else p.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = "Free: $storageStats",
+                            style = UdmMonoTextStyle,
+                            color = p.textSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
 
                     // Save Folder Compact Row
                     Row(

@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -436,23 +438,35 @@ fun BrowserMenuDrawer(
                     DrawerActionItem(Icons.Rounded.BookmarkBorder, "Bookmarks") { onShowBookmarks(); onCloseDrawer() }
                     DrawerActionItem(Icons.Rounded.History, "History") { onShowHistory(); onCloseDrawer() }
 
-                    // Cloudflare DNS 1.1.1.1
+                    // Cloudflare
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clickable { onToggleCloudflareDns() }
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Icon(Icons.Rounded.Dns, contentDescription = null, tint = p.accent, modifier = Modifier.size(18.dp))
-                            Column {
-                                Text("Cloudflare DNS", color = p.textPrimary, fontSize = 14.sp)
-                                Text("1.1.1.1 • Downloads & Sniffer", style = UdmMonoTextStyle, color = p.accent, fontSize = 11.sp)
-                            }
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            CloudflareLogoIcon(modifier = Modifier.size(22.dp))
+                            Text(
+                                text = "Cloudflare",
+                                color = p.textPrimary,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        UdmSwitch(checked = settings.cloudflareDns, onCheckedChange = { onToggleCloudflareDns() }, contentDesc = "Cloudflare DNS")
+                        Spacer(Modifier.width(8.dp))
+                        UdmSwitch(
+                            checked = settings.cloudflareDns,
+                            onCheckedChange = { onToggleCloudflareDns() },
+                            contentDesc = "Cloudflare"
+                        )
                     }
 
                     DrawerActionItem(Icons.Rounded.Key, "Password Manager") { onOpenPasswordManager(); onCloseDrawer() }
@@ -562,3 +576,39 @@ private fun DrawerSwitchItem(
         UdmSwitch(checked = checked, onCheckedChange = { onToggle() }, contentDesc = label)
     }
 }
+
+@Composable
+private fun CloudflareLogoIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val mainOrange = Color(0xFFF38020)
+        val lightAmber = Color(0xFFFAAE40)
+        val mainCloud = androidx.compose.ui.graphics.Path().apply {
+            moveTo(w * 0.14f, h * 0.72f)
+            lineTo(w * 0.70f, h * 0.72f)
+            cubicTo(w * 0.73f, h * 0.72f, w * 0.75f, h * 0.67f, w * 0.72f, h * 0.63f)
+            cubicTo(w * 0.70f, h * 0.60f, w * 0.66f, h * 0.59f, w * 0.63f, h * 0.59f)
+            cubicTo(w * 0.63f, h * 0.43f, w * 0.50f, h * 0.30f, w * 0.35f, h * 0.30f)
+            cubicTo(w * 0.24f, h * 0.30f, w * 0.15f, h * 0.37f, w * 0.12f, h * 0.47f)
+            cubicTo(w * 0.05f, h * 0.48f, w * 0.01f, h * 0.54f, w * 0.01f, h * 0.60f)
+            cubicTo(w * 0.01f, h * 0.67f, w * 0.07f, h * 0.72f, w * 0.14f, h * 0.72f)
+            close()
+        }
+        val rightCloud = androidx.compose.ui.graphics.Path().apply {
+            moveTo(w * 0.75f, h * 0.72f)
+            lineTo(w * 0.89f, h * 0.72f)
+            cubicTo(w * 0.95f, h * 0.72f, w * 0.99f, h * 0.67f, w * 0.99f, h * 0.62f)
+            cubicTo(w * 0.99f, h * 0.56f, w * 0.94f, h * 0.51f, w * 0.88f, h * 0.51f)
+            cubicTo(w * 0.86f, h * 0.45f, w * 0.80f, h * 0.41f, w * 0.73f, h * 0.41f)
+            cubicTo(w * 0.71f, h * 0.41f, w * 0.69f, h * 0.42f, w * 0.67f, h * 0.43f)
+            cubicTo(w * 0.68f, h * 0.47f, w * 0.69f, h * 0.51f, w * 0.68f, h * 0.55f)
+            cubicTo(w * 0.73f, h * 0.56f, w * 0.77f, h * 0.61f, w * 0.77f, h * 0.66f)
+            cubicTo(w * 0.77f, h * 0.68f, w * 0.76f, h * 0.70f, w * 0.75f, h * 0.72f)
+            close()
+        }
+        drawPath(mainCloud, color = mainOrange)
+        drawPath(rightCloud, color = lightAmber)
+    }
+}
+

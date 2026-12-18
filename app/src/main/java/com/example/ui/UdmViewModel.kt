@@ -274,9 +274,13 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun showToast(msg: String) {
-        // Top header toast overlay removed per UX update; kept as no-op for caller compatibility.
+        if (msg.isBlank()) return
         toastJob?.cancel()
-        _toastMessage.value = null
+        _toastMessage.value = msg
+        toastJob = viewModelScope.launch {
+            delay(2400L)
+            _toastMessage.value = null
+        }
     }
 
     fun selectMainTab(tab: MainNavTab) {
@@ -1326,6 +1330,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             browserDao.deleteHistoryByUrl(url)
             browserDao.insertHistory(HistoryEntity(title = title.ifBlank { url }, url = url))
+            browserDao.pruneHistory()
         }
     }
 
@@ -1523,7 +1528,11 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        webViews.values.forEach { it.destroy() }
+        webViews.values.forEach { wv ->
+            runCatching { wv.stopLoading() }
+            runCatching { wv.removeJavascriptInterface("UDMBridge") }
+            runCatching { wv.destroy() }
+        }
         webViews.clear()
         super.onCleared()
     }

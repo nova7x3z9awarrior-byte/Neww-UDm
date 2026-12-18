@@ -95,6 +95,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.DownloadChunkEntity
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.DownloadPageStyle
@@ -406,7 +407,7 @@ fun TransfersScreen(
                     }
                 }
             } else {
-                items(filtered, key = { it.id }) { item ->
+                items(filtered, key = { it.id }, contentType = { "transfer_item" }) { item ->
                     TransferItemCard(
                         item = item,
                         settings = settings,
@@ -738,6 +739,8 @@ fun TransfersScreen(
         val category = remember(item.fileName, item.isHls) {
             DownloadEngine.resolveCategoryForFile(item.fileName, item.isHls)
         }
+        val chunksFlow = remember(item.id) { viewModel.downloadEngine.observeChunks(item.id) }
+        val liveChunks by chunksFlow.collectAsStateWithLifecycle(initialValue = emptyList())
         UdmDialogShell(
             title = "Properties",
             subtitle = item.fileName,
@@ -750,8 +753,12 @@ fun TransfersScreen(
                     PropRow("Category", category)
                     PropRow("Size", "${formatBytes(item.downloadedBytes)} / ${if (item.totalBytes > 0) formatBytes(item.totalBytes) else "Unknown"}")
                     PropRow("Connections", "${item.partsCount} simultaneous parts")
-                    PropRow("Resume support", if (item.supportsRange) "Byte-range supported" else if (item.isHls) "Segment resume" else "Single stream")
+                    PropRow("Resume support", if (item.supportsRange) "Byte-range (per-part disk)" else if (item.isHls) "Segment resume" else "Single stream")
                     PropRow("Save folder", item.saveFolder)
+                    if (liveChunks.isNotEmpty()) {
+                        HairlineDivider()
+                        MultiPartProgressGrid(chunks = liveChunks)
+                    }
                     if (item.errorMessage.isNotBlank()) {
                         PropRow("Note", item.errorMessage)
                     }
@@ -787,6 +794,58 @@ private fun PropRow(label: String, value: String) {
 }
 
 @Composable
+private fun MultiPartProgressGrid(chunks: List<DownloadChunkEntity>) {
+    val p = LocalUdmPalette.current
+    val doneCount = remember(chunks) { chunks.count { it.completed } }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Parts on disk", color = p.textSecondary, fontSize = 11.sp)
+            Text(
+                "$doneCount / ${chunks.size} done",
+                color = p.accent,
+                style = UdmMonoTextStyle,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        val rows = remember(chunks) { chunks.chunked(8) }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            rows.forEach { rowChunks ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    rowChunks.forEach { chunk ->
+                        val totalLen = (chunk.endByte - chunk.startByte + 1L).coerceAtLeast(1L)
+                        val doneLen = (chunk.currentByte - chunk.startByte).coerceIn(0L, totalLen)
+                        val fraction = if (chunk.completed) 1f else (doneLen.toFloat() / totalLen.toFloat()).coerceIn(0f, 1f)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(p.surface2)
+                        ) {
+                            if (fraction > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(fraction)
+                                        .height(8.dp)
+                                        .background(if (chunk.completed) p.textPrimary else p.accent)
+                                )
+                            }
+                        }
+                    }
+                    repeat((8 - rowChunks.size).coerceAtLeast(0)) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun TransferItemCard(
     item: DownloadEntity,
     settings: UdmSettings,
@@ -811,25 +870,34 @@ private fun TransferItemCard(
         else -> p.textSecondary
     }
 
+    val totStr = when {
+        item.totalBytes > 0L -> formatBytes(item.totalBytes)
+        item.isHls -> "Stream"
+        else -> "Unknown"
+    }
+    val sizeProgressStr = if (item.totalBytes > 0L) {
+        "${formatBytes(item.downloadedBytes)} / $totStr ($pct%)"
+    } else {
+        "${formatBytes(item.downloadedBytes)} / $totStr"
+    }
+
     val leftMeta = if (settings.downloadPageStyle == DownloadPageStyle.COMPACT) {
         when (item.status) {
             DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
-            DownloadStatus.DOWNLOADING -> "$pct% • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
-            DownloadStatus.MUXING -> "Converting to MP4..."
-            DownloadStatus.QUEUED -> "Queued (${item.partsCount} parts)"
+            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
+            DownloadStatus.MUXING -> "${formatBytes(item.downloadedBytes)} • Converting MP4"
+            DownloadStatus.QUEUED -> "$sizeProgressStr • Queued"
             DownloadStatus.ERROR -> item.errorMessage.ifBlank { "Error • Tap menu to Refresh link" }
-            DownloadStatus.PAUSED -> if (item.errorMessage.isNotBlank()) item.errorMessage else "Paused ($pct%)"
+            DownloadStatus.PAUSED -> if (item.errorMessage.isNotBlank()) item.errorMessage else "$sizeProgressStr • Paused"
         }
     } else {
-        val tot = if (item.totalBytes > 0L) formatBytes(item.totalBytes) else "?"
-        val sizeWithPct = if (item.totalBytes > 0L) "${formatBytes(item.downloadedBytes)} / $tot ($pct%)" else formatBytes(item.downloadedBytes)
         when (item.status) {
             DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
-            DownloadStatus.DOWNLOADING -> "$sizeWithPct • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
-            DownloadStatus.MUXING -> "${formatBytes(item.downloadedBytes)} • Muxing MP4"
-            DownloadStatus.QUEUED -> "$sizeWithPct • Queued"
+            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
+            DownloadStatus.MUXING -> "${formatBytes(item.downloadedBytes)} / $totStr • Muxing MP4"
+            DownloadStatus.QUEUED -> "$sizeProgressStr • Queued"
             DownloadStatus.ERROR -> item.errorMessage.ifBlank { "Failed • Tap Refresh link" }
-            DownloadStatus.PAUSED -> "$sizeWithPct • Paused"
+            DownloadStatus.PAUSED -> "$sizeProgressStr • Paused"
         }
     }
 
