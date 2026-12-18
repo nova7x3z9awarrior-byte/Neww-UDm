@@ -45,11 +45,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.UdmViewModel
 import com.example.ui.browser.BrowserScreen
-import com.example.ui.browser.VideoPlayerOverlay
 import com.example.ui.components.MainNavTab
 import com.example.ui.components.RedirectAlertBottomSheet
 import com.example.ui.components.UdmBottomNav
-import com.example.ui.components.UdmToastOverlay
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmTheme
@@ -139,10 +137,8 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
     val shields by viewModel.shieldsStats.collectAsStateWithLifecycle()
     val pendingRedirect by viewModel.pendingRedirect.collectAsStateWithLifecycle()
     val refreshTargetDownloadId by viewModel.refreshTargetDownloadId.collectAsStateWithLifecycle()
-    val playerRequest by viewModel.playerRequest.collectAsStateWithLifecycle()
     val pendingDownloadPrompt by viewModel.pendingDownloadPrompt.collectAsStateWithLifecycle()
     val recentFolders by viewModel.recentFolders.collectAsStateWithLifecycle()
-    val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
     val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
     LaunchedEffect(Unit) {
@@ -250,27 +246,6 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
                 )
             }
 
-            // Toast notification at top
-            UdmToastOverlay(
-                message = toastMessage,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(top = 12.dp)
-            )
-
-            // Fullscreen In-app Media3 Video Player
-            playerRequest?.let { req ->
-                VideoPlayerOverlay(
-                    request = req,
-                    autoRotateFullscreen = settings.autoRotateFullscreen,
-                    smartVideoOrientation = settings.smartVideoOrientation,
-                    subtitlesEnabled = settings.subtitlesEnabled,
-                    subtitlesLanguage = settings.subtitlesLanguage,
-                    onClose = { viewModel.closePlayer() }
-                )
-            }
-
             // OneDM Pre-Download Confirmation Modal ("Download file!")
             pendingDownloadPrompt?.let { prompt ->
                 val isMetered = remember(prompt.url) {
@@ -283,9 +258,6 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
                     isMeteredNetwork = isMetered,
                     onProbeUrl = { u, host, port ->
                         viewModel.probePromptUrl(u, prompt.headers, host, port)
-                    },
-                    onPreviewStream = { title, url, headers ->
-                        viewModel.launchPlayer(title, url, headers)
                     },
                     onCopyToast = { msg -> viewModel.showToast(msg) },
                     onDismiss = { viewModel.dismissDownloadPrompt() },

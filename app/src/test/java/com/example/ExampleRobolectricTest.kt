@@ -134,6 +134,27 @@ class ExampleRobolectricTest {
     assertTrue(vm.redirectProtectionEngine.isWithinBlockCooldown("tab_initial", "https://spam-promo.net/offer2"))
     assertTrue(vm.shieldsStats.value.popupsBlocked >= 1)
 
+    // 4b. Persistent blockedRedirectPairs + Add/Toggle/Update/Remove redirect rule CRUD
+    assertTrue(vm.isRedirectAlreadyBlocked("https://origin.example/page", "https://spam-promo.net/other"))
+    assertTrue(vm.addRedirectRule(sourceInput = "*", targetInput = "mirror-dl.org", allow = false))
+    assertTrue(vm.isRedirectAlreadyBlocked("https://any.example/item", "https://mirror-dl.org/file"))
+    vm.toggleRedirectRuleDisposition(sourceOrWildcard = "*", target = "mirror-dl.org", currentlyAllowed = false)
+    assertFalse(vm.isRedirectAlreadyBlocked("https://any.example/item", "https://mirror-dl.org/file"))
+    assertTrue(vm.isRedirectAlreadyAllowed("https://any.example/item", "https://mirror-dl.org/file"))
+    assertTrue(
+      vm.updateRedirectRule(
+        oldSource = "*",
+        oldTarget = "mirror-dl.org",
+        oldAllowed = true,
+        newSourceInput = "host-site.example",
+        newTargetInput = "mirror-dl2.org",
+        newAllowed = false
+      )
+    )
+    assertTrue(vm.isRedirectAlreadyBlocked("https://host-site.example/x", "https://mirror-dl2.org/y"))
+    vm.removeRedirectRule(sourceOrWildcard = "host-site.example", target = "mirror-dl2.org", allow = false)
+    assertFalse(vm.isRedirectAlreadyBlocked("https://host-site.example/x", "https://mirror-dl2.org/y"))
+
     // 5. Reset to ad-blocking & redirect defaults restores Standard modes & all 11 built-in filter lists
     vm.setRedirectProtectionMode(RedirectProtectionMode.DISABLED)
     vm.setProtectionMode(ProtectionMode.STRICT)
@@ -156,6 +177,9 @@ class ExampleRobolectricTest {
     assertEquals(PopupPolicy.ASK_ME, defaults.popupPolicy)
     assertEquals(DEFAULT_FILTER_LISTS.size, defaults.filterLists.count { it.enabled })
     assertTrue(defaults.allowedRedirectPairs.isEmpty())
+    assertTrue(defaults.blockedRedirectPairs.isEmpty())
+    assertTrue(defaults.allowedRedirectDomains.isEmpty())
+    assertTrue(defaults.blockedRedirectDomains.isEmpty())
   }
 
   @Test
@@ -202,6 +226,17 @@ class ExampleRobolectricTest {
     assertTrue(vm.isWithinUserHistoryNav(tabId))
     assertFalse(vm.isWithinUserHistoryNav("other_unrelated_tab"))
     assertTrue(vm.redirectProtectionEngine.consumeOneTimeApproval(tabId, active.url))
+  }
+
+  @Test
+  fun `curatedAssetRulesLoadOver4000AndPreserveSearchAndAuthCompat`() {
+    val app = ApplicationProvider.getApplicationContext<UdmApplication>()
+    assertTrue("Expected > 4000 adblock rules, got ${app.adBlockEngine.totalRuleCount}", app.adBlockEngine.totalRuleCount > 4000)
+    assertFalse(app.adBlockEngine.isPopupOrAdNavigation("https://www.google.com/search?q=android"))
+    assertEquals(
+      com.example.browser.BlockVerdict.ALLOW,
+      app.adBlockEngine.evaluateRequest("https://accounts.google.com/o/oauth2/v2/auth", "example.com", true, false, emptyList())
+    )
   }
 }
 

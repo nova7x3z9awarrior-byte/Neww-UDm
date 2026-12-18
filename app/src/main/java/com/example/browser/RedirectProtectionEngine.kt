@@ -133,7 +133,8 @@ class RedirectProtectionEngine(
     )
 
     private val downloadExtensions = setOf(
-        ".mp4", ".m3u8", ".mpd", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4s",
+        ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".flv", ".3gp", ".wmv",
+        ".ts", ".m2ts", ".m4s", ".m3u8", ".mpd", ".ogv", ".mpeg", ".mpg",
         ".mp3", ".aac", ".m4a", ".ogg", ".flac", ".wav", ".vtt", ".srt",
         ".zip", ".rar", ".7z", ".tar", ".gz", ".pdf", ".apk", ".iso", ".epub",
         ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".exe", ".dmg"
@@ -284,11 +285,37 @@ class RedirectProtectionEngine(
     fun isPairAlwaysAllowed(
         sourceUrl: String?,
         destinationUrl: String,
-        allowedRedirectPairs: Map<String, Set<String>>
+        allowedRedirectPairs: Map<String, Set<String>>,
+        allowedRedirectDomains: List<String> = emptyList()
     ): Boolean {
+        val dstHost = adBlockEngine.extractHost(destinationUrl)?.lowercase()?.removePrefix("www.") ?: return false
+        val dstBase = adBlockEngine.extractBaseDomain(dstHost)
+        if (allowedRedirectDomains.any { d ->
+                val clean = d.trim().lowercase().removePrefix("www.")
+                clean.isNotEmpty() && (dstBase == clean || dstHost == clean || dstHost.endsWith(".$clean"))
+            }
+        ) return true
+        if (allowedRedirectPairs["*"]?.contains(dstBase) == true) return true
         val srcBase = adBlockEngine.extractHost(sourceUrl.orEmpty())?.let(adBlockEngine::extractBaseDomain) ?: return false
-        val dstBase = adBlockEngine.extractHost(destinationUrl)?.let(adBlockEngine::extractBaseDomain) ?: return false
         return allowedRedirectPairs[srcBase]?.contains(dstBase) == true
+    }
+
+    fun isPairAlwaysBlocked(
+        sourceUrl: String?,
+        destinationUrl: String,
+        blockedRedirectPairs: Map<String, Set<String>>,
+        blockedRedirectDomains: List<String> = emptyList()
+    ): Boolean {
+        val dstHost = adBlockEngine.extractHost(destinationUrl)?.lowercase()?.removePrefix("www.") ?: return false
+        val dstBase = adBlockEngine.extractBaseDomain(dstHost)
+        if (blockedRedirectDomains.any { d ->
+                val clean = d.trim().lowercase().removePrefix("www.")
+                clean.isNotEmpty() && (dstBase == clean || dstHost == clean || dstHost.endsWith(".$clean"))
+            }
+        ) return true
+        if (blockedRedirectPairs["*"]?.contains(dstBase) == true) return true
+        val srcBase = adBlockEngine.extractHost(sourceUrl.orEmpty())?.let(adBlockEngine::extractBaseDomain) ?: return false
+        return blockedRedirectPairs[srcBase]?.contains(dstBase) == true
     }
 
     fun evaluate(
@@ -300,7 +327,10 @@ class RedirectProtectionEngine(
         allowedSites: List<String>,
         allowedRedirectPairs: Map<String, Set<String>>,
         popupPolicy: PopupPolicy,
-        enabledLists: Set<String>
+        enabledLists: Set<String>,
+        blockedRedirectPairs: Map<String, Set<String>> = emptyMap(),
+        allowedRedirectDomains: List<String> = emptyList(),
+        blockedRedirectDomains: List<String> = emptyList()
     ): RedirectDecision {
         val cleanUrl = if (adBlockingEnabled && !siteDisabled) {
             adBlockEngine.stripTrackingParams(context.destinationUrl, enabledLists)
@@ -380,7 +410,20 @@ class RedirectProtectionEngine(
             )
         }
 
-        if (isPairAlwaysAllowed(context.sourceUrl, cleanUrl, allowedRedirectPairs)) {
+        if (isPairAlwaysBlocked(context.sourceUrl, cleanUrl, blockedRedirectPairs, blockedRedirectDomains)) {
+            return RedirectDecision(
+                category = RedirectCategory.HIGHLY_SUSPICIOUS,
+                action = RedirectAction.BLOCK,
+                riskScore = 95,
+                reason = "Blocked by your redirect rule",
+                sourceDomain = srcDomainDisplay,
+                destinationDomain = destDomainDisplay,
+                resolvedUrl = cleanUrl,
+                triggeredSignals = listOf("user_blocked_rule")
+            )
+        }
+
+        if (isPairAlwaysAllowed(context.sourceUrl, cleanUrl, allowedRedirectPairs, allowedRedirectDomains)) {
             return RedirectDecision(
                 category = RedirectCategory.TRUSTED_NORMAL,
                 action = RedirectAction.ALLOW,
@@ -393,11 +436,15 @@ class RedirectProtectionEngine(
         }
 
         // 4. Legitimate search, OAuth/SSO, payments, CAPTCHAs, media & CDN downloads -> TRUSTED_NORMAL
+        val isSearchOrigin = adBlockEngine.isSearchEngineHost(context.sourceUrl) ||
+            adBlockEngine.isSearchClickRedirect(context.sourceUrl)
+        val allowViaSearchGrace = context.inSearchGrace &&
+            (!context.isNewWindow || isSearchOrigin) &&
+            threat.score < 55 &&
+            !isAdFilterMatched(cleanUrl, context.sourceUrl, context.isNewWindow, adBlockingEnabled, enabledLists)
         if (adBlockEngine.isSearchEngineHost(cleanUrl) ||
             adBlockEngine.isSearchClickRedirect(cleanUrl) ||
-            (context.inSearchGrace &&
-                threat.score < 55 &&
-                !isAdFilterMatched(cleanUrl, context.sourceUrl, context.isNewWindow, adBlockingEnabled, enabledLists))
+            allowViaSearchGrace
         ) {
             return RedirectDecision(
                 category = RedirectCategory.TRUSTED_NORMAL,
@@ -442,6 +489,22 @@ class RedirectProtectionEngine(
         }
 
         // 5. Same-domain navigation is normal browsing (unless confirmed ad script/popup inside same site)
+        if (context.isNewWindow &&
+            context.sourceUrl.isNotBlank() &&
+            normalizeUrlForMatch(cleanUrl) == normalizeUrlForMatch(context.sourceUrl)
+        ) {
+            return RedirectDecision(
+                category = RedirectCategory.HIGHLY_SUSPICIOUS,
+                action = RedirectAction.BLOCK,
+                riskScore = 85,
+                reason = "Blocked duplicate same-page pop-under",
+                sourceDomain = srcDomainDisplay,
+                destinationDomain = destDomainDisplay,
+                resolvedUrl = cleanUrl,
+                triggeredSignals = listOf("same_url_popunder")
+            )
+        }
+
         if (!isCrossDomain && !context.isNewWindow && context.initiationMethod != NavigationInitiation.META_REFRESH) {
             return RedirectDecision(
                 category = RedirectCategory.TRUSTED_NORMAL,
@@ -522,8 +585,17 @@ class RedirectProtectionEngine(
             signals += "intent_mismatch"
         }
 
-        // Popup / new window signal (cross-domain window.open or target=_blank not matching a tapped <a href>)
-        if (context.isNewWindow && isCrossDomain && (!context.hasUserGesture || !matchesIntendedTarget)) {
+        // Popup / new window signal (cross-domain or same-domain JS_OPEN redirector not matching a tapped <a href>)
+        val isSameSiteRedirectorPopup = context.isNewWindow && !isCrossDomain &&
+            context.initiationMethod == NavigationInitiation.JS_OPEN &&
+            !matchesIntendedTarget &&
+            (!context.hasUserGesture || context.tapType != "link" ||
+                Regex("(/go/|/out/|/visit/|/jump/|/clk/|/redir|[?&](url|to|target|dest)=)", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(cleanUrl))
+        if (isSameSiteRedirectorPopup) {
+            score += 48
+            signals += "unexpected_new_window"
+        } else if (context.isNewWindow && isCrossDomain && (!context.hasUserGesture || !matchesIntendedTarget)) {
             score += if (!matchesIntendedTarget && context.initiationMethod == NavigationInitiation.JS_OPEN) {
                 24
             } else {

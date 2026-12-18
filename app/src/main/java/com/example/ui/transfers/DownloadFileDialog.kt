@@ -31,7 +31,6 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Visibility
@@ -86,7 +85,6 @@ fun DownloadFileDialog(
     recentFolders: List<String>,
     isMeteredNetwork: Boolean = false,
     onProbeUrl: (url: String, proxyHost: String, proxyPort: Int) -> Unit,
-    onPreviewStream: (title: String, url: String, headers: Map<String, String>) -> Unit,
     onCopyToast: (String) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: (DownloadRequestOptions) -> Unit
@@ -187,148 +185,163 @@ fun DownloadFileDialog(
     ) {
         Surface(
             color = p.surface,
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(20.dp),
             border = BorderStroke(1.dp, p.borderStrong),
             modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .heightIn(max = 680.dp)
+                .fillMaxWidth(0.93f)
+                .heightIn(max = 560.dp)
                 .testTag("download_file_dialog")
         ) {
-            Column(
-                modifier = Modifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(11.dp)
-            ) {
-                // Header: "Download file!" + Batch/Probe icon
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
-                    Text(
-                        text = "Download file!",
-                        color = p.textPrimary,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(p.accentSoft)
-                            .clickable {
-                                if (urlText.isNotBlank()) {
-                                    onProbeUrl(urlText.trim(), proxyHost, proxyPort.toIntOrNull() ?: 8080)
-                                    onCopyToast("Checking link details...")
-                                }
-                            },
-                        contentAlignment = Alignment.Center
+                    // Compact Header Row: Title + Resume Chip + Quick Actions
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlaylistAdd,
-                            contentDescription = "Refresh / probe link",
-                            tint = p.accent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-
-                // Link Resume Status + Quick Icons (Copy, Preview, Headers, Expand)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val resumeLabel = when {
-                        prompt.isProbing -> "Link (Checking...)"
-                        prompt.resumeSupported == true -> "Link (Resume: Yes)"
-                        prompt.resumeSupported == false -> "Link (Resume: No)"
-                        else -> "Link"
-                    }
-                    Text(
-                        text = resumeLabel,
-                        color = p.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy link",
-                            tint = p.textSecondary,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(19.dp)
-                                .clickable {
-                                    if (urlText.isNotBlank()) {
-                                        copyToClipboard(context, urlText)
-                                        onCopyToast("Link copied")
-                                    }
-                                }
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.PlayCircleOutline,
-                            contentDescription = "Preview video/audio",
-                            tint = p.textSecondary,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(20.dp)
-                                .clickable {
-                                    if (urlText.isNotBlank()) {
-                                        onPreviewStream(buildCombinedFileName(), urlText.trim(), prompt.headers)
-                                    }
-                                }
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.Visibility,
-                            contentDescription = "Inspect headers",
-                            tint = if (showHeaders) p.accent else p.textSecondary,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(20.dp)
-                                .clickable { showHeaders = !showHeaders }
-                        )
-                        Icon(
-                            imageVector = if (expandUrl) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "Expand link",
-                            tint = p.textSecondary,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(20.dp)
-                                .clickable { expandUrl = !expandUrl }
-                        )
-                    }
-                }
-
-                // URL Input Line with Share & Edit icons
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Share,
-                        contentDescription = "Share link",
-                        tint = p.textSecondary,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(19.dp)
-                            .clickable {
-                                if (urlText.isNotBlank()) {
-                                    val send = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_TEXT, urlText)
-                                    }
-                                    context.startActivity(Intent.createChooser(send, "Share link"))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = "Download",
+                                color = p.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            val resumeBadge = when {
+                                prompt.isProbing -> "Checking..."
+                                prompt.resumeSupported == true -> "Resume"
+                                prompt.resumeSupported == false -> "No resume"
+                                else -> null
+                            }
+                            if (resumeBadge != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (prompt.resumeSupported == true) p.accentSoft else p.input)
+                                        .border(
+                                            1.dp,
+                                            if (prompt.resumeSupported == true) p.accent.copy(alpha = 0.4f) else p.borderSubtle,
+                                            RoundedCornerShape(6.dp)
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = resumeBadge,
+                                        color = if (prompt.resumeSupported == true) p.accent else p.textSecondary,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
                                 }
                             }
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Box {
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        if (urlText.isNotBlank()) {
+                                            onProbeUrl(urlText.trim(), proxyHost, proxyPort.toIntOrNull() ?: 8080)
+                                            onCopyToast("Checking link details...")
+                                        }
+                                    }
+                                    .padding(6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlaylistAdd,
+                                    contentDescription = "Refresh / probe link",
+                                    tint = p.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        if (urlText.isNotBlank()) {
+                                            copyToClipboard(context, urlText)
+                                            onCopyToast("Link copied")
+                                        }
+                                    }
+                                    .padding(6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy link",
+                                    tint = p.textSecondary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showHeaders = !showHeaders }
+                                    .padding(6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Visibility,
+                                    contentDescription = "Inspect headers",
+                                    tint = if (showHeaders) p.accent else p.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        if (urlText.isNotBlank()) {
+                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_TEXT, urlText)
+                                            }
+                                            context.startActivity(Intent.createChooser(send, "Share link"))
+                                        }
+                                    }
+                                    .padding(6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Share,
+                                    contentDescription = "Share link",
+                                    tint = p.textSecondary,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Compact URL Input Row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.input)
+                            .border(1.dp, p.borderSubtle, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
                             if (urlText.isEmpty()) {
-                                Text("Paste or enter https:// link...", color = p.textSecondary, fontSize = 13.sp)
+                                Text("Paste https:// link...", color = p.textSecondary, fontSize = 11.sp)
                             }
                             BasicTextField(
                                 value = urlText,
@@ -350,9 +363,9 @@ fun DownloadFileDialog(
                                         }
                                     }
                                 },
-                                maxLines = if (expandUrl) 4 else 1,
+                                maxLines = if (expandUrl) 3 else 1,
                                 singleLine = !expandUrl,
-                                textStyle = UdmMonoTextStyle.copy(color = p.textSecondary, fontSize = 12.sp),
+                                textStyle = UdmMonoTextStyle.copy(color = p.textSecondary, fontSize = 11.sp),
                                 cursorBrush = SolidColor(p.accent),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -360,390 +373,425 @@ fun DownloadFileDialog(
                                     .testTag("dl_prompt_url_input")
                             )
                         }
-                        Spacer(Modifier.height(4.dp))
-                        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
-                    }
-                    Icon(
-                        imageVector = Icons.Rounded.Edit,
-                        contentDescription = "Edit URL",
-                        tint = p.textSecondary,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(18.dp)
-                            .clickable {
-                                expandUrl = true
-                                urlFocusRequester.requestFocus()
-                            }
-                    )
-                }
-
-                AnimatedVisibility(visible = showHeaders) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(p.input)
-                            .border(1.dp, p.borderSubtle, RoundedCornerShape(12.dp))
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text("Headers", color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        if (prompt.headers.isEmpty() && prompt.responseHeaders.isEmpty()) {
-                            Text("No custom or response headers yet.", color = p.textSecondary, fontSize = 11.sp)
-                        } else {
-                            prompt.headers.forEach { (k, v) ->
-                                Text("$k: $v", style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            prompt.responseHeaders.entries.take(5).forEach { (k, v) ->
-                                Text("<- $k: $v", style = UdmMonoTextStyle, color = p.textPrimary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                }
-
-                // Save as: Name + Extension
-                Text("Save as:", color = p.textSecondary, fontSize = 12.sp)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        BasicTextField(
-                            value = baseName,
-                            onValueChange = {
-                                userEditedName = true
-                                baseName = it
-                            },
-                            maxLines = 3,
-                            textStyle = TextStyle(color = p.textPrimary, fontSize = 14.sp, lineHeight = 19.sp),
-                            cursorBrush = SolidColor(p.accent),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("dl_prompt_name_input")
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
-                    }
-                    Column(modifier = Modifier.width(68.dp)) {
-                        BasicTextField(
-                            value = extName,
-                            onValueChange = { newExt ->
-                                userEditedName = true
-                                extName = newExt
-                                if (!userEditedFolder) {
-                                    val candidateName = "${baseName.trim()}.${newExt.trim().removePrefix(".")}"
-                                    saveFolder = computeCategorizedPath(candidateName, prompt.isHls)
-                                }
-                            },
-                            singleLine = true,
-                            textStyle = UdmMonoTextStyle.copy(color = p.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                            cursorBrush = SolidColor(p.accent),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
-                    }
-                }
-
-                // Exact file size readout
-                val sizeSummary = remember(prompt.knownSizeBytes, prompt.isProbing) {
-                    when {
-                        prompt.knownSizeBytes > 0L -> {
-                            val exact = NumberFormat.getIntegerInstance(Locale.US).format(prompt.knownSizeBytes)
-                            "${formatBytes(prompt.knownSizeBytes)} ($exact bytes)"
-                        }
-                        prompt.isProbing -> "Checking file size..."
-                        prompt.isHls -> "Streaming playlist (HLS)"
-                        else -> "Size unknown"
-                    }
-                }
-                Text(
-                    text = sizeSummary,
-                    style = UdmMonoTextStyle,
-                    color = p.textSecondary,
-                    fontSize = 12.sp
-                )
-
-                // Device Storage readout
-                Text(
-                    text = buildAnnotatedString {
-                        withStyle(SpanStyle(color = p.textSecondary)) { append("Storage: ") }
-                        withStyle(SpanStyle(color = p.accent, fontWeight = FontWeight.SemiBold)) {
-                            append(storageStats)
-                        }
-                        withStyle(SpanStyle(color = p.textSecondary)) { append(" free") }
-                    },
-                    style = UdmMonoTextStyle,
-                    fontSize = 12.sp
-                )
-
-                // Folder Path Row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Box {
-                        Icon(
-                            imageVector = Icons.Rounded.History,
-                            contentDescription = "Recent folders",
-                            tint = p.textSecondary,
+                        Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .size(20.dp)
-                                .clickable { showFolderHistory = true }
-                        )
-                        DropdownMenu(
-                            expanded = showFolderHistory,
-                            onDismissRequest = { showFolderHistory = false },
-                            containerColor = p.surface2
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    expandUrl = true
+                                    urlFocusRequester.requestFocus()
+                                }
+                                .padding(4.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            recentFolders.forEach { folder ->
-                                DropdownMenuItem(
-                                    text = { Text(folder, style = UdmMonoTextStyle, color = p.textPrimary, fontSize = 12.sp) },
-                                    onClick = {
-                                        userEditedFolder = true
-                                        saveFolder = folder
-                                        showFolderHistory = false
-                                    }
-                                )
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "Edit URL",
+                                tint = p.textSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { expandUrl = !expandUrl }
+                                .padding(4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (expandUrl) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Expand link",
+                                tint = p.textSecondary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showHeaders) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.input)
+                                .border(1.dp, p.borderSubtle, RoundedCornerShape(10.dp))
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text("Headers", color = p.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            if (prompt.headers.isEmpty() && prompt.responseHeaders.isEmpty()) {
+                                Text("No custom or response headers yet.", color = p.textSecondary, fontSize = 10.sp)
+                            } else {
+                                prompt.headers.forEach { (k, v) ->
+                                    Text("$k: $v", style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                prompt.responseHeaders.entries.take(4).forEach { (k, v) ->
+                                    Text("<- $k: $v", style = UdmMonoTextStyle, color = p.textPrimary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
                     }
 
-                    Column(modifier = Modifier.weight(1f)) {
-                        BasicTextField(
-                            value = saveFolder,
-                            onValueChange = {
-                                userEditedFolder = true
-                                saveFolder = it
-                            },
-                            maxLines = 2,
-                            textStyle = TextStyle(color = p.textPrimary, fontSize = 13.sp),
-                            cursorBrush = SolidColor(p.accent),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
+                    // Filename + Extension Compact Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("File name", color = p.textSecondary, fontSize = 10.sp)
+                            Spacer(Modifier.height(2.dp))
+                            BasicTextField(
+                                value = baseName,
+                                onValueChange = {
+                                    userEditedName = true
+                                    baseName = it
+                                },
+                                maxLines = 2,
+                                textStyle = TextStyle(color = p.textPrimary, fontSize = 13.sp, lineHeight = 17.sp),
+                                cursorBrush = SolidColor(p.accent),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("dl_prompt_name_input")
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
+                        }
+                        Column(modifier = Modifier.width(62.dp)) {
+                            Text("Ext", color = p.textSecondary, fontSize = 10.sp)
+                            Spacer(Modifier.height(2.dp))
+                            BasicTextField(
+                                value = extName,
+                                onValueChange = { newExt ->
+                                    userEditedName = true
+                                    extName = newExt
+                                    if (!userEditedFolder) {
+                                        val candidateName = "${baseName.trim()}.${newExt.trim().removePrefix(".")}"
+                                        saveFolder = computeCategorizedPath(candidateName, prompt.isHls)
+                                    }
+                                },
+                                singleLine = true,
+                                textStyle = UdmMonoTextStyle.copy(color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                                cursorBrush = SolidColor(p.accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
+                        }
                     }
 
-                    Icon(
-                        imageVector = Icons.Rounded.CreateNewFolder,
-                        contentDescription = "New subfolder",
-                        tint = p.accent,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(21.dp)
-                            .clickable { showNewSubfolderRow = !showNewSubfolderRow }
+                    // Single-line combined File Size + Free Storage
+                    val sizeSummary = remember(prompt.knownSizeBytes, prompt.isProbing, prompt.isHls) {
+                        when {
+                            prompt.knownSizeBytes > 0L -> formatBytes(prompt.knownSizeBytes)
+                            prompt.isProbing -> "Checking size..."
+                            prompt.isHls -> "HLS stream"
+                            else -> "Size unknown"
+                        }
+                    }
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = p.textPrimary, fontWeight = FontWeight.SemiBold)) { append(sizeSummary) }
+                            withStyle(SpanStyle(color = p.textSecondary)) { append("  •  Free: ") }
+                            withStyle(SpanStyle(color = p.accent, fontWeight = FontWeight.SemiBold)) { append(storageStats) }
+                        },
+                        style = UdmMonoTextStyle,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                }
 
-                AnimatedVisibility(visible = showNewSubfolderRow) {
+                    // Save Folder Compact Row
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        BasicTextField(
-                            value = newSubfolderName,
-                            onValueChange = { newSubfolderName = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = p.textPrimary, fontSize = 12.sp),
-                            cursorBrush = SolidColor(p.accent),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(p.input)
-                                .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            decorationBox = { inner ->
-                                if (newSubfolderName.isEmpty()) {
-                                    Text("Subfolder name (e.g. Movies)", color = p.textSecondary, fontSize = 12.sp)
-                                }
-                                inner()
+                        Box {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showFolderHistory = true }
+                                    .padding(5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.History,
+                                    contentDescription = "Recent folders",
+                                    tint = p.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
-                        )
-                        Text(
-                            text = "ADD",
-                            color = p.accent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
+                            DropdownMenu(
+                                expanded = showFolderHistory,
+                                onDismissRequest = { showFolderHistory = false },
+                                containerColor = p.surface2
+                            ) {
+                                recentFolders.forEach { folder ->
+                                    DropdownMenuItem(
+                                        text = { Text(folder, style = UdmMonoTextStyle, color = p.textPrimary, fontSize = 12.sp) },
+                                        onClick = {
+                                            userEditedFolder = true
+                                            saveFolder = folder
+                                            showFolderHistory = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            BasicTextField(
+                                value = saveFolder,
+                                onValueChange = {
+                                    userEditedFolder = true
+                                    saveFolder = it
+                                },
+                                singleLine = true,
+                                textStyle = TextStyle(color = p.textPrimary, fontSize = 12.sp),
+                                cursorBrush = SolidColor(p.accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(p.borderStrong))
+                        }
+
+                        Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    val clean = DownloadEngine.sanitizeFileName(newSubfolderName).trim()
-                                    if (clean.isNotBlank()) {
-                                        userEditedFolder = true
-                                        saveFolder = saveFolder.trimEnd('/') + "/$clean"
-                                        newSubfolderName = ""
-                                        showNewSubfolderRow = false
+                                .clickable { showNewSubfolderRow = !showNewSubfolderRow }
+                                .padding(5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CreateNewFolder,
+                                contentDescription = "New subfolder",
+                                tint = p.accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showNewSubfolderRow) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            BasicTextField(
+                                value = newSubfolderName,
+                                onValueChange = { newSubfolderName = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = p.textPrimary, fontSize = 12.sp),
+                                cursorBrush = SolidColor(p.accent),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(p.input)
+                                    .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                decorationBox = { inner ->
+                                    if (newSubfolderName.isEmpty()) {
+                                        Text("Subfolder name", color = p.textSecondary, fontSize = 11.sp)
                                     }
+                                    inner()
                                 }
-                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                            Text(
+                                text = "ADD",
+                                color = p.accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        val clean = DownloadEngine.sanitizeFileName(newSubfolderName).trim()
+                                        if (clean.isNotBlank()) {
+                                            userEditedFolder = true
+                                            saveFolder = saveFolder.trimEnd('/') + "/$clean"
+                                            newSubfolderName = ""
+                                            showNewSubfolderRow = false
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    if (settings.meteredWarning && isMeteredNetwork && !wifiOnly) {
+                        Text(
+                            text = "Metered network active • Mobile data charges may apply",
+                            color = p.accent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
                         )
                     }
-                }
 
-                if (settings.meteredWarning && isMeteredNetwork && !wifiOnly) {
-                    Text(
-                        text = "Metered network active • Mobile data charges may apply",
-                        color = p.accent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                // Checkboxes Row 1: Wifi only | Retry | Use proxy
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    UdmCheckboxItem("Wifi only", wifiOnly, Modifier.weight(1f)) { wifiOnly = !wifiOnly }
-                    UdmCheckboxItem("Retry", retryEnabled, Modifier.weight(0.8f)) { retryEnabled = !retryEnabled }
-                    UdmCheckboxItem("Use proxy", useProxy, Modifier.weight(1f)) { useProxy = !useProxy }
-                }
-
-                AnimatedVisibility(visible = useProxy) {
+                    // Compact 2-row Quick Options Grid
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        BasicTextField(
-                            value = proxyHost,
-                            onValueChange = { proxyHost = it },
-                            singleLine = true,
-                            textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 12.sp),
-                            cursorBrush = SolidColor(p.accent),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(p.input)
-                                .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            decorationBox = { inner ->
-                                if (proxyHost.isEmpty()) Text("Proxy host (127.0.0.1)", color = p.textSecondary, fontSize = 12.sp)
-                                inner()
-                            }
-                        )
-                        BasicTextField(
-                            value = proxyPort,
-                            onValueChange = { proxyPort = it.filter { ch -> ch.isDigit() } },
-                            singleLine = true,
-                            textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 12.sp),
-                            cursorBrush = SolidColor(p.accent),
-                            modifier = Modifier
-                                .width(74.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(p.input)
-                                .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            decorationBox = { inner ->
-                                if (proxyPort.isEmpty()) Text("8080", color = p.textSecondary, fontSize = 12.sp)
-                                inner()
-                            }
-                        )
+                        UdmCheckboxItem("Wi-Fi only", wifiOnly, Modifier.weight(1f)) { wifiOnly = !wifiOnly }
+                        UdmCheckboxItem("Auto-retry", retryEnabled, Modifier.weight(1f)) { retryEnabled = !retryEnabled }
+                        UdmCheckboxItem("Hidden", hiddenFile, Modifier.weight(0.9f)) { hiddenFile = !hiddenFile }
                     }
-                }
 
-                UdmCheckboxItem("Hidden file", hiddenFile) { hiddenFile = !hiddenFile }
-                UdmCheckboxItem("Use advance download method", useAdvanceMethod) { useAdvanceMethod = !useAdvanceMethod }
-                UdmCheckboxItem("Advance option", showAdvanceOptions) { showAdvanceOptions = !showAdvanceOptions }
-
-                AnimatedVisibility(visible = showAdvanceOptions) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(p.input)
-                            .border(1.dp, p.borderSubtle, RoundedCornerShape(12.dp))
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Parallel connections", color = p.textSecondary, fontSize = 11.sp)
-                            Text("${partsCount.toInt()} parts", style = UdmMonoTextStyle, color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        UdmCheckboxItem("Multi-part", useAdvanceMethod, Modifier.weight(1f)) { useAdvanceMethod = !useAdvanceMethod }
+                        UdmCheckboxItem("Use proxy", useProxy, Modifier.weight(1f)) { useProxy = !useProxy }
+                        UdmCheckboxItem("More", showAdvanceOptions, Modifier.weight(0.9f)) { showAdvanceOptions = !showAdvanceOptions }
+                    }
+
+                    AnimatedVisibility(visible = useProxy) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            BasicTextField(
+                                value = proxyHost,
+                                onValueChange = { proxyHost = it },
+                                singleLine = true,
+                                textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 11.sp),
+                                cursorBrush = SolidColor(p.accent),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(p.input)
+                                    .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                decorationBox = { inner ->
+                                    if (proxyHost.isEmpty()) Text("Proxy host (127.0.0.1)", color = p.textSecondary, fontSize = 11.sp)
+                                    inner()
+                                }
+                            )
+                            BasicTextField(
+                                value = proxyPort,
+                                onValueChange = { proxyPort = it.filter { ch -> ch.isDigit() } },
+                                singleLine = true,
+                                textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 11.sp),
+                                cursorBrush = SolidColor(p.accent),
+                                modifier = Modifier
+                                    .width(68.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(p.input)
+                                    .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                decorationBox = { inner ->
+                                    if (proxyPort.isEmpty()) Text("8080", color = p.textSecondary, fontSize = 11.sp)
+                                    inner()
+                                }
+                            )
                         }
-                        Slider(
-                            value = partsCount,
-                            onValueChange = { partsCount = it },
-                            valueRange = 1f..32f,
-                            colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent)
-                        )
-                        Text("Referer header", color = p.textSecondary, fontSize = 11.sp)
-                        BasicTextField(
-                            value = customReferer,
-                            onValueChange = { customReferer = it },
-                            singleLine = true,
-                            textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 11.sp),
-                            cursorBrush = SolidColor(p.accent),
+                    }
+
+                    AnimatedVisibility(visible = showAdvanceOptions) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(p.surface)
-                                .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 8.dp, vertical = 6.dp)
-                        )
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.input)
+                                .border(1.dp, p.borderSubtle, RoundedCornerShape(10.dp))
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Parallel connections", color = p.textSecondary, fontSize = 11.sp)
+                                Text("${partsCount.toInt()} parts", style = UdmMonoTextStyle, color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Slider(
+                                value = partsCount,
+                                onValueChange = { partsCount = it },
+                                valueRange = 1f..32f,
+                                colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent)
+                            )
+                            Text("Referer header", color = p.textSecondary, fontSize = 10.sp)
+                            BasicTextField(
+                                value = customReferer,
+                                onValueChange = { customReferer = it },
+                                singleLine = true,
+                                textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 11.sp),
+                                cursorBrush = SolidColor(p.accent),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(p.surface)
+                                    .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                            )
+                            UdmCheckboxItem(
+                                label = "System Download Manager",
+                                checked = useSystemManager
+                            ) { useSystemManager = !useSystemManager }
+                        }
                     }
                 }
-
-                UdmCheckboxItem(
-                    label = "Use system download manager (UDM can't track this download)",
-                    checked = useSystemManager
-                ) { useSystemManager = !useSystemManager }
 
                 HairlineDivider()
 
-                // Bottom Action Row: ADD | CANCEL | START
+                // Pinned Bottom Action Row: ADD | CANCEL | START (always visible without scrolling)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "ADD",
                         color = p.accent,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(8.dp))
                             .clickable(enabled = urlText.isNotBlank()) {
                                 onConfirm(buildRequestOptions(startImmediately = false))
                             }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
                             .testTag("dl_prompt_add_btn")
                     )
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = "CANCEL",
                             color = p.textSecondary,
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(8.dp))
                                 .clickable { onDismiss() }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
                                 .testTag("dl_prompt_cancel_btn")
                         )
-                        Text(
-                            text = "START",
-                            color = if (urlText.isNotBlank()) p.accent else p.textSecondary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
+                        Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
+                                .background(if (urlText.isNotBlank()) p.accent else p.surface2)
                                 .clickable(enabled = urlText.isNotBlank()) {
                                     onConfirm(buildRequestOptions(startImmediately = true))
                                 }
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .testTag("dl_prompt_start_btn")
-                        )
+                                .padding(horizontal = 14.dp, vertical = 7.dp)
+                                .testTag("dl_prompt_start_btn"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "START",
+                                color = if (urlText.isNotBlank()) p.accentFg else p.textSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -762,15 +810,15 @@ private fun UdmCheckboxItem(
     Row(
         modifier = modifier
             .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(7.dp))
             .clickable { onToggle() }
-            .padding(vertical = 3.dp),
+            .padding(vertical = 2.dp, horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(19.dp)
+                .size(16.dp)
                 .clip(RoundedCornerShape(4.dp))
                 .background(if (checked) p.accent else Color.Transparent)
                 .border(1.5.dp, if (checked) p.accent else p.textSecondary, RoundedCornerShape(4.dp)),
@@ -781,15 +829,16 @@ private fun UdmCheckboxItem(
                     imageVector = Icons.Rounded.Check,
                     contentDescription = null,
                     tint = p.accentFg,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(12.dp)
                 )
             }
         }
         Text(
             text = label,
             color = p.textPrimary,
-            fontSize = 13.sp,
-            lineHeight = 17.sp
+            fontSize = 11.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

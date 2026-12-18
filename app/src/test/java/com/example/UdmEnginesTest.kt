@@ -887,7 +887,7 @@ class UdmEnginesTest {
 
             // 9. Bounded LRU verdict cache & collision-free keying
             recovered.clearVerdictCache()
-            for (i in 0 until 2150) {
+            for (i in 0 until 4250) {
                 recovered.evaluateRequest(
                     requestUrl = "https://cdn.example.com/asset_$i.png",
                     pageHost = "example.com",
@@ -898,7 +898,7 @@ class UdmEnginesTest {
                     resourceType = ResourceType.IMAGE
                 )
             }
-            assertTrue(recovered.verdictCacheSize() <= 2048)
+            assertTrue(recovered.verdictCacheSize() <= 4096)
             assertEquals(
                 BlockVerdict.ALLOW,
                 recovered.evaluateRequest("https://cdn.example.com/a/1.js", "example.com", true, false, emptyList())
@@ -1682,9 +1682,346 @@ class UdmEnginesTest {
         assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("isShieldActiveForUrl"))
         assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("inlineAdScriptRe"))
         assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("isDisconnectedHijack"))
+        assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("isTargetBlankHijack"))
+        assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("__udmOrigHref"))
         assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("lockWindowOpen(node.contentWindow)"))
         assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("document.documentElement || document"))
         assertFalse(AdBlockEngine.EARLY_SHIELD_JS.contains("var popListenerSigRe = /(window\\\\.open|_blank"))
+
+        // 4. Search transition grace must NOT waive popups after user has already landed on destination site
+        val popupDuringSearchGraceOnSite = engine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-grace-pop",
+                sourceUrl = "https://movies-site.example/watch",
+                destinationUrl = "https://unknown-offer.org/win",
+                isMainFrame = true,
+                isNewWindow = true,
+                hasUserGesture = true,
+                initiationMethod = NavigationInitiation.JS_OPEN,
+                intendedTargetUrl = null,
+                tapType = "interactive",
+                inSearchGrace = true
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = emptyMap(),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists
+        )
+        assertEquals(RedirectAction.CONFIRM, popupDuringSearchGraceOnSite.action)
+
+        // 5. Same-URL duplicate popunders & same-site /go/ JS_OPEN redirector popups are caught
+        val duplicatePopunder = engine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-dup-pop",
+                sourceUrl = "https://movies-site.example/watch",
+                destinationUrl = "https://movies-site.example/watch",
+                isMainFrame = true,
+                isNewWindow = true,
+                hasUserGesture = true,
+                initiationMethod = NavigationInitiation.JS_OPEN
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = emptyMap(),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists
+        )
+        assertEquals(RedirectAction.BLOCK, duplicatePopunder.action)
+
+        val sameSiteRedirectorPop = engine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-samesite-pop",
+                sourceUrl = "https://movies-site.example/watch",
+                destinationUrl = "https://movies-site.example/go/9981",
+                isMainFrame = true,
+                isNewWindow = true,
+                hasUserGesture = true,
+                initiationMethod = NavigationInitiation.JS_OPEN,
+                intendedTargetUrl = null,
+                tapType = "interactive"
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = emptyMap(),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists
+        )
+        assertEquals(RedirectAction.CONFIRM, sameSiteRedirectorPop.action)
+    }
+
+    @Test
+    fun upgradePack_persistentRedirectRulesFloatingOfferSweepAndExpandedMediaFormatsWork() {
+        val adBlock = AdBlockEngine()
+        val engine = RedirectProtectionEngine(adBlock)
+        val allLists = AdBlockEngine.ALL_LIST_IDS
+
+        // 1. Floating promo/offer card cosmetic sweeper is present in COSMETIC_ADBLOCK_JS
+        assertTrue(AdBlockEngine.COSMETIC_ADBLOCK_JS.contains("sweepFloatingOfferCards"))
+        assertTrue(AdBlockEngine.COSMETIC_ADBLOCK_JS.contains("special offer for you"))
+        assertTrue(AdBlockEngine.COSMETIC_ADBLOCK_JS.contains("best deal"))
+
+        // 2. Persistent blockedRedirectPairs / blockedRedirectDomains silently block repeat clicks without CONFIRM
+        val blockedByPair = engine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-rule-1",
+                sourceUrl = "https://movies-site.example/watch",
+                destinationUrl = "https://promo-partner.org/landing",
+                isMainFrame = true,
+                isNewWindow = true,
+                hasUserGesture = true,
+                initiationMethod = NavigationInitiation.JS_OPEN
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = emptyMap(),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists,
+            blockedRedirectPairs = mapOf("movies-site.example" to setOf("promo-partner.org"))
+        )
+        assertEquals(RedirectAction.BLOCK, blockedByPair.action)
+
+        val blockedByWildcardDomain = engine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-rule-2",
+                sourceUrl = "https://another-site.example/home",
+                destinationUrl = "https://sub.always-block.org/offer",
+                isMainFrame = true,
+                isNewWindow = false,
+                hasUserGesture = true,
+                initiationMethod = NavigationInitiation.LINK_CLICK
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = emptyMap(),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists,
+            blockedRedirectDomains = listOf("always-block.org")
+        )
+        assertEquals(RedirectAction.BLOCK, blockedByWildcardDomain.action)
+
+        // 3. Persistent allowedRedirectPairs (including wildcard '*') & allowedRedirectDomains bypass CONFIRM silently
+        val allowedByDomain = engine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-rule-3",
+                sourceUrl = "https://movies-site.example/watch",
+                destinationUrl = "https://trusted-mirror.org/stream",
+                isMainFrame = true,
+                isNewWindow = true,
+                hasUserGesture = true,
+                initiationMethod = NavigationInitiation.JS_OPEN,
+                tapType = "interactive"
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = emptyMap(),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists,
+            allowedRedirectDomains = listOf("trusted-mirror.org")
+        )
+        assertEquals(RedirectAction.ALLOW, allowedByDomain.action)
+
+        val allowedByWildcardPair = engine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-rule-4",
+                sourceUrl = "https://blog.example/post",
+                destinationUrl = "https://cloud-cdn.net/dl",
+                isMainFrame = true,
+                isNewWindow = true,
+                hasUserGesture = true,
+                initiationMethod = NavigationInitiation.JS_OPEN,
+                tapType = "interactive"
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = mapOf("*" to setOf("cloud-cdn.net")),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists
+        )
+        assertEquals(RedirectAction.ALLOW, allowedByWildcardPair.action)
+
+        // 4. Expanded video formats and query-parameter filenames in DownloadEngine & MediaExtractorEngine
+        assertEquals(
+            "Episode_04.mkv",
+            DownloadEngine.inferFileName(
+                "https://storage.example/dl?token=xyz&response-content-disposition=attachment%3B%20filename%3D%22Episode_04.mkv%22",
+                isHls = false
+            )
+        )
+        assertEquals("FeatureFilm.mp4", DownloadEngine.inferFileName("https://cdn.example/get?filename=FeatureFilm.mp4", isHls = false))
+        assertEquals("Video", DownloadEngine.resolveCategoryForFile("clip.wmv"))
+        assertEquals("Video", DownloadEngine.resolveCategoryForFile("stream.m2ts"))
+        assertEquals("Video", DownloadEngine.resolveCategoryForFile("sample.ogv"))
+        assertEquals("Video", DownloadEngine.resolveCategoryForFile("legacy.mpeg"))
+        assertEquals("video/x-ms-wmv", DownloadEngine.guessMimeType("clip.wmv"))
+        assertEquals("video/mp2t", DownloadEngine.guessMimeType("stream.m2ts"))
+        assertEquals("video/ogg", DownloadEngine.guessMimeType("sample.ogv"))
+        assertEquals("video/mpeg", DownloadEngine.guessMimeType("legacy.mpeg"))
+        assertTrue(MediaExtractorEngine.MEDIA_SNIFFER_JS.contains("m2ts"))
+        assertTrue(MediaExtractorEngine.MEDIA_SNIFFER_JS.contains("wmv"))
+        assertTrue(MediaExtractorEngine.MEDIA_SNIFFER_JS.contains("ogv"))
+        assertTrue(MediaExtractorEngine.MEDIA_SNIFFER_JS.contains("onDomMediaSnapshot"))
+
+        // 5. Current-page media isolation: navigating clears old page videos, hash changes do not, stale probes are dropped
+        val scopedExtractor = MediaExtractorEngine { OkHttpClient() }
+        scopedExtractor.onPageNavigated("tabA", "https://stream.example/watch/ep1")
+        scopedExtractor.onDomMediaDetected(
+            tabId = "tabA",
+            url = "https://cdn.example/ep1_720p.mp4",
+            pageUrl = "https://stream.example/watch/ep1",
+            mimeHint = "video/mp4",
+            titleHint = "Episode 1",
+            headers = emptyMap(),
+            fromFetchOrXhr = false
+        )
+        assertEquals(1, scopedExtractor.getMediaForTab("tabA").size)
+
+        // Same page with #player hash preserves detected video
+        scopedExtractor.onPageNavigated("tabA", "https://stream.example/watch/ep1#player")
+        assertEquals(1, scopedExtractor.getMediaForTab("tabA").size)
+
+        // Navigating to a new page clears old video and ignores late callback from previous URL
+        scopedExtractor.onPageNavigated("tabA", "https://stream.example/watch/ep2")
+        assertTrue(scopedExtractor.getMediaForTab("tabA").isEmpty())
+        scopedExtractor.inspectNetworkRequest(
+            tabId = "tabA",
+            url = "https://cdn.example/ep1_1080p.mp4",
+            pageUrl = "https://stream.example/watch/ep1",
+            headers = emptyMap()
+        )
+        assertTrue(scopedExtractor.getMediaForTab("tabA").isEmpty())
+
+        // Inline DOM video swap keeps only currently present/playing DOM stream
+        scopedExtractor.onDomMediaSnapshot(
+            tabId = "tabA",
+            pageUrl = "https://stream.example/watch/ep2",
+            activeUrls = listOf("https://cdn.example/ep2_old.mp4"),
+            playingUrl = "https://cdn.example/ep2_old.mp4",
+            titleHint = "Ep 2",
+            headers = emptyMap()
+        )
+        assertEquals(listOf("https://cdn.example/ep2_old.mp4"), scopedExtractor.getMediaForTab("tabA").map { it.url })
+        scopedExtractor.onDomMediaSnapshot(
+            tabId = "tabA",
+            pageUrl = "https://stream.example/watch/ep2",
+            activeUrls = listOf("https://cdn.example/ep2_new.mp4"),
+            playingUrl = "https://cdn.example/ep2_new.mp4",
+            titleHint = "Ep 2",
+            headers = emptyMap()
+        )
+        assertEquals(listOf("https://cdn.example/ep2_new.mp4"), scopedExtractor.getMediaForTab("tabA").map { it.url })
+
+        // 6. Floating VPN / Shadow DOM promo shield assertions
+        assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("attachShadow"))
+        assertTrue(AdBlockEngine.COSMETIC_ADBLOCK_JS.contains("use vpn"))
+        assertTrue(AdBlockEngine.COSMETIC_ADBLOCK_JS.contains("__udmShadowHosts"))
+
+        // 7. Smart video filename resolution: keep real filenames, resolve generic/random ones from title / page URL + quality
+        assertFalse(MediaExtractorEngine.isGenericOrRandomFileName("Avengers-Doomsday.2026.720p.mkv"))
+        assertFalse(MediaExtractorEngine.isGenericOrRandomFileName("Episode_04.mp4"))
+        assertTrue(MediaExtractorEngine.isGenericOrRandomFileName("index.m3u8"))
+        assertTrue(MediaExtractorEngine.isGenericOrRandomFileName("master.m3u8"))
+        assertTrue(MediaExtractorEngine.isGenericOrRandomFileName("playlist.m3u8"))
+        assertTrue(MediaExtractorEngine.isGenericOrRandomFileName("stream1a.mp4"))
+        assertTrue(MediaExtractorEngine.isGenericOrRandomFileName("a9f3e2c1b0.mp4"))
+
+        assertEquals(
+            "Avengers-Doomsday.2026.720p.mkv",
+            MediaExtractorEngine.resolveSmartMediaFileName(
+                mediaUrl = "https://cdn.example/files/Avengers-Doomsday.2026.720p.mkv",
+                pageUrl = "https://movies.example/watch/something-else",
+                titleHint = "Other Title",
+                format = "MKV"
+            )
+        )
+        assertEquals(
+            "Avengers Doomsday 2026_1080p.mp4",
+            MediaExtractorEngine.resolveSmartMediaFileName(
+                mediaUrl = "https://edge12.example/hls/stream1a/index.m3u8",
+                pageUrl = "https://movies.example/watch/avengers-doomsday-2026",
+                titleHint = "Avengers Doomsday 2026 - Watch Online",
+                format = "HLS",
+                quality = "1080p"
+            )
+        )
+        assertEquals(
+            "Stranger Things S05e01_720p.mp4",
+            MediaExtractorEngine.resolveSmartMediaFileName(
+                mediaUrl = "https://cdn9.example/v/a9f3e2c1b0.mp4",
+                pageUrl = "https://series.example/watch/stranger-things-s05e01",
+                titleHint = "Watch",
+                format = "MP4",
+                quality = "720p"
+            )
+        )
+
+        // 8. Embedded player & stream chunk/key safelisting even under STRICT mode
+        assertEquals(
+            BlockVerdict.ALLOW,
+            adBlock.evaluateRequest(
+                requestUrl = "https://s8k2m1.top/embed/avengers-1",
+                pageHost = "movies.example",
+                adBlockingEnabled = true,
+                siteDisabled = false,
+                allowedSites = emptyList(),
+                isMainFrame = false,
+                resourceType = ResourceType.SUBDOCUMENT,
+                protectionMode = ProtectionMode.STRICT
+            )
+        )
+        assertEquals(
+            BlockVerdict.ALLOW,
+            adBlock.evaluateRequest(
+                requestUrl = "https://v9a2c.sbs/hls/master.key",
+                pageHost = "s8k2m1.top",
+                adBlockingEnabled = true,
+                siteDisabled = false,
+                allowedSites = emptyList(),
+                isMainFrame = false,
+                resourceType = ResourceType.XHR,
+                protectionMode = ProtectionMode.STRICT
+            )
+        )
+        assertEquals(
+            BlockVerdict.ALLOW,
+            adBlock.evaluateRequest(
+                requestUrl = "https://cdn9.xyz/videoplayback?id=42",
+                pageHost = "movies.example",
+                adBlockingEnabled = true,
+                siteDisabled = false,
+                allowedSites = emptyList(),
+                isMainFrame = false,
+                resourceType = ResourceType.MEDIA,
+                protectionMode = ProtectionMode.STRICT
+            )
+        )
+
+        // 9. Stronger synthetic link, overlay & popunder domain shields
+        assertTrue(adBlock.isPopupOrAdNavigation("https://sub.popmyads.com/pop"))
+        assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("isCrossSiteSyntheticHijack"))
+        assertTrue(AdBlockEngine.EARLY_SHIELD_JS.contains("touchstart"))
+        assertTrue(AdBlockEngine.COSMETIC_ADBLOCK_JS.contains("unlock hd"))
     }
 }
 

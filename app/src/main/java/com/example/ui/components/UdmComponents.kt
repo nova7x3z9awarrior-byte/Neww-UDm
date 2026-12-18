@@ -1,16 +1,11 @@
 package com.example.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -47,7 +42,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -298,30 +292,25 @@ fun RedirectAlertBottomSheet(
     onAllowOnce: () -> Unit,
     onBlock: () -> Unit
 ) {
-    val lime = Color(0xFFB8F53D)
-    val limeFg = Color(0xFF080A08)
-    val amoledBg = Color(0xFF000000)
-    val cardBg = Color(0xFF0D0D0D)
-    val cardBorder = Color(0xFF242424)
-    val mutedText = Color(0xFF9A9A9A)
+    val p = LocalUdmPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
-        onDismissRequest = onBlock,
+        onDismissRequest = onAllowOnce,
         sheetState = sheetState,
-        containerColor = amoledBg,
-        contentColor = Color.White,
+        containerColor = p.surface,
+        contentColor = p.textPrimary,
         tonalElevation = 0.dp,
-        scrimColor = Color.Black.copy(alpha = 0.72f),
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        scrimColor = Color.Black.copy(alpha = 0.65f),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
         dragHandle = {
             Box(
                 modifier = Modifier
-                    .padding(top = 12.dp, bottom = 6.dp)
-                    .width(38.dp)
-                    .height(4.dp)
+                    .padding(top = 8.dp, bottom = 4.dp)
+                    .width(32.dp)
+                    .height(3.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF2C2C2C))
+                    .background(p.borderStrong)
             )
         },
         modifier = Modifier.testTag("redirect_alert_sheet")
@@ -329,108 +318,103 @@ fun RedirectAlertBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(amoledBg)
+                .background(p.surface)
                 .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(horizontal = 20.dp)
-                .padding(top = 6.dp, bottom = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 16.dp)
+                .padding(top = 2.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(lime.copy(alpha = 0.14f))
-                        .border(1.dp, lime.copy(alpha = 0.55f), RoundedCornerShape(12.dp)),
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.accentSoft)
+                        .border(1.dp, p.accent.copy(alpha = 0.5f), RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Shield,
                         contentDescription = "Redirect alert",
-                        tint = lime,
-                        modifier = Modifier.size(20.dp)
+                        tint = p.accent,
+                        modifier = Modifier.size(17.dp)
                     )
                 }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
-                        text = "REDIRECT ALERT",
-                        color = lime,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.1.sp
-                    )
-                    Text(
-                        text = if (isPopup) "This website is trying to open a pop-up window." else "This website is trying to redirect you.",
-                        color = Color.White,
-                        fontSize = 15.sp,
+                        text = if (isPopup) "Pop-up blocked" else "Redirect blocked",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold
                     )
+                    if (reason.isNotBlank()) {
+                        Text(
+                            text = reason,
+                            color = p.textSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(cardBg)
-                    .border(1.dp, cardBorder, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(p.input)
+                    .border(1.dp, p.borderSubtle, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Text(
-                    text = "Destination",
-                    color = mutedText,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = targetDomain,
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = targetDomain,
+                        color = p.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (sourceDomain.isNotBlank()) {
+                        Text(
+                            text = "from $sourceDomain",
+                            color = p.textSecondary,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                }
                 Text(
                     text = targetUrl,
                     style = UdmMonoTextStyle,
-                    color = lime,
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp,
-                    maxLines = 3,
+                    color = p.accent,
+                    fontSize = 10.sp,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (sourceDomain.isNotBlank()) {
-                    Text(
-                        text = "From: $sourceDomain",
-                        color = mutedText,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (reason.isNotBlank()) {
-                    Text(
-                        text = reason,
-                        color = Color(0xFFC4C4C4),
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp
-                    )
-                }
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
                     onClick = onBlock,
-                    border = BorderStroke(1.dp, Color(0xFF333333)),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    border = BorderStroke(1.dp, p.dangerBorder),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .minimumInteractiveComponentSize()
@@ -439,17 +423,17 @@ fun RedirectAlertBottomSheet(
                 ) {
                     Text(
                         text = "Block",
-                        color = Color.White,
-                        fontSize = 13.sp,
+                        color = p.danger,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
                 }
-                Button(
+                OutlinedButton(
                     onClick = onAllowOnce,
-                    colors = ButtonDefaults.buttonColors(containerColor = lime, contentColor = limeFg),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    border = BorderStroke(1.dp, p.borderStrong),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .minimumInteractiveComponentSize()
@@ -457,74 +441,31 @@ fun RedirectAlertBottomSheet(
                         .testTag("redirect_allow_btn")
                 ) {
                     Text(
+                        text = "Once",
+                        color = p.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+                Button(
+                    onClick = onAlwaysAllow,
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .height(48.dp)
+                        .testTag("redirect_always_allow_btn")
+                ) {
+                    Text(
                         text = "Allow",
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
                     )
                 }
-            }
-
-            OutlinedButton(
-                onClick = onAlwaysAllow,
-                border = BorderStroke(1.dp, lime.copy(alpha = 0.65f)),
-                shape = RoundedCornerShape(14.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .height(48.dp)
-                    .testTag("redirect_always_allow_btn")
-            ) {
-                Text(
-                    text = "Always allow",
-                    color = lime,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
-                )
-            }
-        }
-    }
-}
-
-@Composable
-fun UdmToastOverlay(
-    message: String?,
-    modifier: Modifier = Modifier
-) {
-    val p = LocalUdmPalette.current
-    AnimatedVisibility(
-        visible = !message.isNullOrBlank(),
-        enter = fadeIn(tween(150)) + slideInVertically(initialOffsetY = { -it }),
-        exit = fadeOut(tween(180)) + slideOutVertically(targetOffsetY = { -it }),
-        modifier = modifier
-    ) {
-        Surface(
-            color = p.surface2,
-            shape = CircleShape,
-            border = BorderStroke(1.dp, p.accent),
-            shadowElevation = 10.dp
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(p.accent)
-                )
-                Text(
-                    text = message.orEmpty(),
-                    color = p.textPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
     }

@@ -1,6 +1,7 @@
 package com.example.download
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -9,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -17,6 +20,7 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.UdmApplication
+import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.UdmSettings
 import kotlinx.coroutines.CoroutineScope
@@ -29,10 +33,15 @@ import kotlinx.coroutines.launch
 class DownloadForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var appLogoBitmap: Bitmap? = null
+    private val activeNotificationIds = mutableSetOf<Int>()
 
     override fun onCreate() {
         super.onCreate()
         ensureChannels(this)
+        appLogoBitmap = runCatching {
+            BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
+        }.getOrNull()
         val app = application as UdmApplication
         scope.launch {
             app.downloadEngine.downloadsFlow.collectLatest { items ->
@@ -40,28 +49,43 @@ class DownloadForegroundService : Service() {
                     it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.MUXING
                 }
                 if (active.isEmpty()) {
+                    clearItemNotifications()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 } else {
-                    val totalSpeed = active.sumOf { it.speedBytesPerSec }
-                    val totalBytes = active.sumOf { it.totalBytes.coerceAtLeast(0L) }
-                    val doneBytes = active.sumOf { it.downloadedBytes }
-                    val pct = if (totalBytes > 0L) ((doneBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else -1
-                    updateNotification(active.size, totalSpeed, pct)
+                    updateGroupedNotifications(active)
                 }
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val engine = (application as UdmApplication).downloadEngine
         when (intent?.action) {
             ACTION_STOP -> {
+                clearItemNotifications()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_PAUSE_ALL -> {
-                (application as UdmApplication).downloadEngine.pauseAll()
+                engine.pauseAll()
+                return START_NOT_STICKY
+            }
+            ACTION_PAUSE_ONE -> {
+                val id = intent.getStringExtra(EXTRA_DOWNLOAD_ID).orEmpty()
+                if (id.isNotBlank()) engine.pauseDownload(id)
+                return START_NOT_STICKY
+            }
+            ACTION_CANCEL_ONE -> {
+                val id = intent.getStringExtra(EXTRA_DOWNLOAD_ID).orEmpty()
+                if (id.isNotBlank()) {
+                    engine.removeDownload(id, deleteLocalFile = true)
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    val nid = notificationIdFor(id)
+                    nm.cancel(nid)
+                    activeNotificationIds.remove(nid)
+                }
                 return START_NOT_STICKY
             }
             else -> {
@@ -71,47 +95,126 @@ class DownloadForegroundService : Service() {
         }
     }
 
+    private fun hasNotificationPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun clearItemNotifications() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        activeNotificationIds.forEach { nm.cancel(it) }
+        activeNotificationIds.clear()
+    }
+
     private fun startForegroundWithSummary(count: Int, speedBytes: Long, progressPct: Int) {
-        val notification = buildNotification(count, speedBytes, progressPct)
+        val notification = buildSummaryNotification(count, speedBytes, progressPct)
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else 0
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
-    private fun updateNotification(count: Int, speedBytes: Long, progressPct: Int) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
+    private fun updateGroupedNotifications(active: List<DownloadEntity>) {
+        if (!hasNotificationPermission()) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(count, speedBytes, progressPct))
+
+        val totalSpeed = active.sumOf { it.speedBytesPerSec }
+        val totalBytes = active.sumOf { it.totalBytes.coerceAtLeast(0L) }
+        val doneBytes = active.sumOf { it.downloadedBytes }
+        val summaryPct = if (totalBytes > 0L) ((doneBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else -1
+
+        val currentIds = mutableSetOf<Int>()
+        active.forEachIndexed { index, item ->
+            val nid = notificationIdFor(item.id)
+            currentIds.add(nid)
+            nm.notify(nid, buildItemNotification(item, nid, index))
+        }
+
+        val stale = activeNotificationIds.filterNot { it in currentIds }
+        stale.forEach { nm.cancel(it) }
+        activeNotificationIds.clear()
+        activeNotificationIds.addAll(currentIds)
+
+        nm.notify(NOTIFICATION_ID, buildSummaryNotification(active.size, totalSpeed, summaryPct))
     }
 
-    private fun buildNotification(count: Int, speedBytes: Long, progressPct: Int): android.app.Notification {
+    private fun buildSummaryNotification(count: Int, speedBytes: Long, progressPct: Int): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val pauseIntent = PendingIntent.getService(
+        val pauseAllIntent = PendingIntent.getService(
             this, 1,
             Intent(this, DownloadForegroundService::class.java).apply { action = ACTION_PAUSE_ALL },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val speedText = if (speedBytes > 0L) formatSpeed(speedBytes) else "Starting..."
+        val title = if (count == 1) "1 active download" else "$count active downloads"
         return NotificationCompat.Builder(this, CHANNEL_ACTIVE)
             .setSmallIcon(R.drawable.ic_stat_download)
-            .setContentTitle("Downloading $count file${if (count > 1) "s" else ""}")
-            .setContentText(speedText)
+            .apply { appLogoBitmap?.let { setLargeIcon(it) } }
+            .setContentTitle(title)
+            .setContentText(if (progressPct >= 0) "$progressPct% • $speedText" else speedText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setGroup(GROUP_KEY_ACTIVE)
+            .setGroupSummary(true)
             .setContentIntent(openIntent)
             .setProgress(100, progressPct.coerceAtLeast(0), progressPct < 0)
-            .addAction(0, "Pause all", pauseIntent)
+            .addAction(0, "Pause all", pauseAllIntent)
+            .build()
+    }
+
+    private fun buildItemNotification(item: DownloadEntity, nid: Int, orderIndex: Int): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, nid,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val pauseIntent = PendingIntent.getService(
+            this, nid * 2,
+            Intent(this, DownloadForegroundService::class.java).apply {
+                action = ACTION_PAUSE_ONE
+                putExtra(EXTRA_DOWNLOAD_ID, item.id)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val cancelIntent = PendingIntent.getService(
+            this, nid * 2 + 1,
+            Intent(this, DownloadForegroundService::class.java).apply {
+                action = ACTION_CANCEL_ONE
+                putExtra(EXTRA_DOWNLOAD_ID, item.id)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val pct = if (item.totalBytes > 0L) {
+            ((item.downloadedBytes * 100L) / item.totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            -1
+        }
+        val indeterminate = pct < 0 || item.status == DownloadStatus.MUXING
+        val detailLine = formatProgressLine(item, pct)
+
+        return NotificationCompat.Builder(this, CHANNEL_ACTIVE)
+            .setSmallIcon(R.drawable.ic_stat_download)
+            .apply { appLogoBitmap?.let { setLargeIcon(it) } }
+            .setContentTitle(item.fileName)
+            .setContentText(detailLine)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setGroup(GROUP_KEY_ACTIVE)
+            .setSortKey(orderIndex.toString().padStart(4, '0'))
+            .setContentIntent(openIntent)
+            .setProgress(100, pct.coerceAtLeast(0), indeterminate)
+            .addAction(0, "Pause", pauseIntent)
+            .addAction(0, "Cancel", cancelIntent)
             .build()
     }
 
     override fun onDestroy() {
+        clearItemNotifications()
         scope.cancel()
         super.onDestroy()
     }
@@ -122,9 +225,17 @@ class DownloadForegroundService : Service() {
         const val ACTION_START = "com.example.udm.ACTION_START"
         const val ACTION_STOP = "com.example.udm.ACTION_STOP"
         const val ACTION_PAUSE_ALL = "com.example.udm.ACTION_PAUSE_ALL"
+        const val ACTION_PAUSE_ONE = "com.example.udm.ACTION_PAUSE_ONE"
+        const val ACTION_CANCEL_ONE = "com.example.udm.ACTION_CANCEL_ONE"
+        const val EXTRA_DOWNLOAD_ID = "extra_download_id"
+
         private const val CHANNEL_ACTIVE = "udm_downloads_active"
         private const val CHANNEL_COMPLETE = "udm_downloads_complete"
+        private const val GROUP_KEY_ACTIVE = "com.example.udm.ACTIVE_DOWNLOADS"
         private const val NOTIFICATION_ID = 4101
+
+        private fun notificationIdFor(downloadId: String): Int =
+            4200 + ((downloadId.hashCode() and 0x7FFFFFFF) % 50000)
 
         fun ensureChannels(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -146,8 +257,10 @@ class DownloadForegroundService : Service() {
 
             ensureChannels(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val logo = runCatching { BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher) }.getOrNull()
             val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
                 .setSmallIcon(R.drawable.ic_stat_download)
+                .apply { logo?.let { setLargeIcon(it) } }
                 .setContentTitle("Download finished")
                 .setContentText(fileName)
                 .setAutoCancel(true)
@@ -163,8 +276,10 @@ class DownloadForegroundService : Service() {
 
             ensureChannels(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val logo = runCatching { BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher) }.getOrNull()
             val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
                 .setSmallIcon(R.drawable.ic_stat_download)
+                .apply { logo?.let { setLargeIcon(it) } }
                 .setContentTitle("Download failed: $fileName")
                 .setContentText(errorMsg.ifBlank { "Tap Transfers to retry or refresh link" })
                 .setAutoCancel(true)
@@ -172,9 +287,43 @@ class DownloadForegroundService : Service() {
             nm.notify(("err_$fileName").hashCode(), notif)
         }
 
+        private fun formatProgressLine(item: DownloadEntity, pct: Int): String {
+            if (item.status == DownloadStatus.MUXING) {
+                return "${formatBytes(item.downloadedBytes)} • Muxing video"
+            }
+            val done = formatBytes(item.downloadedBytes)
+            val sizePart = if (item.totalBytes > 0L) "$done / ${formatBytes(item.totalBytes)} ($pct%)" else done
+            val speedPart = if (item.speedBytesPerSec > 0L) formatSpeed(item.speedBytesPerSec) else "Starting..."
+            val etaPart = formatEta(item)
+            return if (etaPart != null) "$sizePart • $speedPart • $etaPart" else "$sizePart • $speedPart"
+        }
+
+        private fun formatBytes(bytes: Long): String {
+            if (bytes <= 0L) return "0 B"
+            val kb = bytes / 1024.0
+            val mb = kb / 1024.0
+            val gb = mb / 1024.0
+            return when {
+                gb >= 1.0 -> "%.2f GB".format(gb)
+                mb >= 1.0 -> "%.1f MB".format(mb)
+                kb >= 1.0 -> "%.0f KB".format(kb)
+                else -> "$bytes B"
+            }
+        }
+
+        private fun formatEta(item: DownloadEntity): String? {
+            if (item.speedBytesPerSec <= 0L || item.totalBytes <= 0L) return null
+            val rem = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
+            val sec = (rem / item.speedBytesPerSec).coerceAtLeast(1L)
+            val m = sec / 60L
+            val s = sec % 60L
+            return if (m > 0L) "${m}m ${s}s" else "${s}s"
+        }
+
         private fun formatSpeed(bytesPerSec: Long): String {
+            if (bytesPerSec <= 0L) return "0 KB/s"
             val mb = bytesPerSec / (1024.0 * 1024.0)
-            return if (mb >= 1.0) "%.1f MB/s".format(mb) else "${bytesPerSec / 1024} KB/s"
+            return if (mb >= 0.1) "%.1f MB/s".format(mb) else "${bytesPerSec / 1024} KB/s"
         }
     }
 }

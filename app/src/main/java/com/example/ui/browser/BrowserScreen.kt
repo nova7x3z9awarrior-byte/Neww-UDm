@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -219,10 +220,34 @@ fun BrowserScreen(
     val hasPage = activeTab.url.isNotBlank()
     val isBookmarked = hasPage && bookmarks.any { it.url == activeTab.url }
 
-    val visibleDetectedCount = remember(detectedMedia, settings.hideSmallFilesInFindVideos, settings.minVideoFileSizeBytes) {
+    val currentPageKey = remember(activeTab.url) {
+        MediaExtractorEngine.normalizePageKey(activeTab.url)
+    }
+
+    val visibleDetectedCount = remember(
+        detectedMedia,
+        currentPageKey,
+        settings.hideSmallFilesInFindVideos,
+        settings.minVideoFileSizeBytes,
+        settings.defaultFilesCategory
+    ) {
         detectedMedia.count { item ->
+            val matchesPage = currentPageKey.isBlank() ||
+                item.pageUrl.isBlank() ||
+                MediaExtractorEngine.normalizePageKey(item.pageUrl) == currentPageKey
+            if (!matchesPage) return@count false
+
+            val passesCategory = when (settings.defaultFilesCategory) {
+                "Video" -> item.category == com.example.browser.MediaCategory.VIDEO
+                "Audio" -> item.category == com.example.browser.MediaCategory.AUDIO
+                "Image" -> item.category == com.example.browser.MediaCategory.IMAGE
+                else -> item.category != com.example.browser.MediaCategory.IMAGE || item.sizeBytes >= 50L * 1024L
+            }
+            if (!passesCategory) return@count false
+
             if (!settings.hideSmallFilesInFindVideos) true
             else if ((item.isHls || item.isDash) && item.sizeBytes <= 0L) true
+            else if (item.category == com.example.browser.MediaCategory.IMAGE) item.sizeBytes >= 50L * 1024L
             else if (item.sizeBytes <= 0L) true
             else item.sizeBytes >= settings.minVideoFileSizeBytes
         }
@@ -1030,13 +1055,9 @@ fun BrowserScreen(
             detectedItems = detectedMedia,
             settings = settings,
             isRefreshLinkMode = refreshTargetDownloadId != null,
+            currentPageUrl = activeTab.url,
             initialCategoryOverride = filesDialogCategoryOverride,
             onDismiss = { showFilesDialog = false },
-            onPreview = { media ->
-                showFilesDialog = false
-                val subs = media.subtitles.ifEmpty { viewModel.mediaExtractor.getSubtitlesForTab(activeTab.id) }
-                viewModel.launchPlayer(media.name, media.url, media.headers, subs)
-            },
             onDownload = { media ->
                 showFilesDialog = false
                 if (refreshTargetDownloadId != null) {
@@ -1483,7 +1504,7 @@ private fun UdmWebViewContainer(
                     useWideViewPort = true
                     builtInZoomControls = true
                     displayZoomControls = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     userAgentString = if (tab.desktopSite) DESKTOP_UA else MOBILE_UA
                     textZoom = settings.textSizePct
                     cacheMode = if (tab.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
@@ -1604,6 +1625,14 @@ private fun UdmWebViewContainer(
                 addJavascriptInterface(
                     object {
                         @JavascriptInterface
+                        fun onPageUrlChanged(newUrl: String) {
+                            if (newUrl.startsWith("http://", true) || newUrl.startsWith("https://", true)) {
+                                (tag as? WebViewUiCallbacks)?.currentMainUrl = newUrl
+                                viewModel.mediaExtractor.onPageNavigated(tabId, newUrl)
+                            }
+                        }
+
+                        @JavascriptInterface
                         fun onMediaDetected(url: String, mime: String, title: String, isNetworkHook: Boolean) {
                             val mediaUri = runCatching { Uri.parse(url) }.getOrNull() ?: return
                             val scheme = mediaUri.scheme?.lowercase()
@@ -1612,7 +1641,7 @@ private fun UdmWebViewContainer(
 
                             val t = latestTab()
                             val s = latestSettings()
-                            val page = t.url
+                            val page = (tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
                             val pageHost = runCatching { Uri.parse(page).host?.lowercase()?.removePrefix("[")?.removeSuffix("]") }.getOrNull()
                             if (isPrivateOrLoopbackHost(mediaHost) && mediaHost != pageHost) return
 
@@ -1631,6 +1660,31 @@ private fun UdmWebViewContainer(
                                 titleHint = title,
                                 headers = headers,
                                 fromFetchOrXhr = isNetworkHook,
+                                searchSources = s.searchSources,
+                                subtitlesEnabled = s.subtitlesEnabled
+                            )
+                        }
+
+                        @JavascriptInterface
+                        fun onDomMediaSnapshot(activeUrlsJoined: String, playingUrl: String, title: String) {
+                            val t = latestTab()
+                            val s = latestSettings()
+                            val page = (tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+                            val cookie = runCatching { CookieManager.getInstance().getCookie(page) }.getOrNull().orEmpty()
+                            val ua = if (t.desktopSite) DESKTOP_UA else MOBILE_UA
+                            val headers = buildMap {
+                                if (page.isNotBlank()) put("Referer", page)
+                                if (cookie.isNotBlank()) put("Cookie", cookie)
+                                put("User-Agent", ua)
+                            }
+                            val activeUrls = activeUrlsJoined.split('\n').filter { it.isNotBlank() }
+                            viewModel.mediaExtractor.onDomMediaSnapshot(
+                                tabId = tabId,
+                                pageUrl = page,
+                                activeUrls = activeUrls,
+                                playingUrl = playingUrl,
+                                titleHint = title,
+                                headers = headers,
                                 searchSources = s.searchSources,
                                 subtitlesEnabled = s.subtitlesEnabled
                             )
@@ -1715,6 +1769,9 @@ private fun UdmWebViewContainer(
                                     siteDisabled = t.disableAdblockOnSite,
                                     allowedSites = s.allowedSites,
                                     allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+                                    blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+                                    allowedRedirectDomains = s.allowedRedirectDomains,
+                                    blockedRedirectDomains = s.blockedRedirectDomains,
                                     popupPolicy = s.popupPolicy,
                                     enabledLists = enabledLists
                                 )
@@ -1847,6 +1904,7 @@ private fun UdmWebViewContainer(
                         super.onPageStarted(view, url, favicon)
                         val safeUrl = url ?: return
                         (view?.tag as? WebViewUiCallbacks)?.currentMainUrl = safeUrl
+                        viewModel.mediaExtractor.onPageNavigated(tabId, safeUrl)
                         if (System.currentTimeMillis() - tapTargetState.ts > 1600L) {
                             clearTapTarget()
                         }
@@ -1926,7 +1984,9 @@ private fun UdmWebViewContainer(
                         cb?.onLoadFinished?.invoke()
                         val safeUrl = url ?: return
                         cb?.currentMainUrl = safeUrl
+                        viewModel.mediaExtractor.onPageNavigated(tabId, safeUrl)
                         val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: safeUrl
+                        viewModel.mediaExtractor.onPageTitleUpdated(tabId, safeUrl, pageTitle)
                         val t = latestTab()
                         val s = latestSettings()
                         val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
@@ -1942,6 +2002,11 @@ private fun UdmWebViewContainer(
                             )
                         }
                         viewModel.recordHistoryIfEnabled(t, pageTitle, safeUrl)
+                        if (!viewModel.adBlockEngine.isSearchEngineHost(safeUrl) &&
+                            !viewModel.adBlockEngine.isSearchClickRedirect(safeUrl)
+                        ) {
+                            viewModel.clearSearchTransitionGrace(tabId)
+                        }
 
                         val skipRuntimeShield = isSiteShieldExempt(safeUrl, s, t) ||
                             isAuthOrCheckoutUrl(safeUrl) ||
@@ -1998,6 +2063,78 @@ private fun UdmWebViewContainer(
                             )
                             if (verdict != BlockVerdict.ALLOW) {
                                 viewModel.recordShieldBlock(verdict)
+                                val lowerReq = reqUrl.lowercase()
+                                if (lowerReq.contains("imasdk.googleapis.com") || lowerReq.contains("ima3.js")) {
+                                    val imaStub = """
+                                        (function(){
+                                          window.google=window.google||{};
+                                          var noop=function(){};
+                                          var AdEvType={ALL_ADS_COMPLETED:'allAdsCompleted',CONTENT_RESUME_REQUESTED:'contentResumeRequested',CONTENT_PAUSE_REQUESTED:'contentPauseRequested',COMPLETE:'complete',LOADED:'loaded',STARTED:'started',SKIPPED:'skipped'};
+                                          var ErrEvType={AD_ERROR:'adError'};
+                                          var MgrEvType={ADS_MANAGER_LOADED:'adsManagerLoaded'};
+                                          function FakeAdsManager(){
+                                            this._ls={};
+                                            this.addEventListener=function(t,fn){(this._ls[t]=this._ls[t]||[]).push(fn);};
+                                            this.removeEventListener=noop;
+                                            this._emit=function(t,d){var a=this._ls[t]||[];for(var i=0;i<a.length;i++){try{a[i](d||{});}catch(e){}}};
+                                            this.init=noop;
+                                            this.resize=noop;
+                                            this.setVolume=noop;
+                                            this.getVolume=function(){return 1;};
+                                            this.getRemainingTime=function(){return 0;};
+                                            this.destroy=noop;
+                                            this.stop=noop;
+                                            this.pause=noop;
+                                            this.resume=noop;
+                                            this.start=function(){
+                                              var self=this;
+                                              setTimeout(function(){
+                                                self._emit(AdEvType.CONTENT_RESUME_REQUESTED,{});
+                                                self._emit(AdEvType.ALL_ADS_COMPLETED,{});
+                                                self._emit(AdEvType.COMPLETE,{});
+                                              },0);
+                                            };
+                                          }
+                                          window.google.ima={
+                                            settings:{setVpaidMode:noop,setLocale:noop,setDisableCustomPlaybackForIOS10Plus:noop,setNumRedirects:noop,setPlayerType:noop,setPlayerVersion:noop},
+                                            ViewMode:{NORMAL:'normal',FULLSCREEN:'fullscreen'},
+                                            ImaSdkSettings:{VpaidMode:{DISABLED:0,ENABLED:1,INSECURE:2}},
+                                            AdDisplayContainer:function(){this.initialize=noop;this.destroy=noop;},
+                                            AdsRenderingSettings:function(){},
+                                            AdsRequest:function(){},
+                                            AdEvent:{Type:AdEvType},
+                                            AdErrorEvent:{Type:ErrEvType},
+                                            AdsManagerLoadedEvent:{Type:MgrEvType},
+                                            AdsLoader:function(){
+                                              this._ls={};
+                                              this.getSettings=function(){return window.google.ima.settings;};
+                                              this.addEventListener=function(t,fn){(this._ls[t]=this._ls[t]||[]).push(fn);};
+                                              this.removeEventListener=noop;
+                                              this.contentComplete=noop;
+                                              this.destroy=noop;
+                                              this.requestAds=function(){
+                                                var ls=this._ls;
+                                                setTimeout(function(){
+                                                  var mgr=new FakeAdsManager();
+                                                  var loaded=(ls[MgrEvType.ADS_MANAGER_LOADED]||[]);
+                                                  if(loaded.length){
+                                                    for(var i=0;i<loaded.length;i++){try{loaded[i]({getAdsManager:function(){return mgr;}});}catch(e){}}
+                                                  }else{
+                                                    var errs=ls[ErrEvType.AD_ERROR]||[];
+                                                    for(var j=0;j<errs.length;j++){try{errs[j]({getError:function(){return {getMessage:function(){return 'Ad blocked';}};}});}catch(e){}}
+                                                  }
+                                                },0);
+                                              };
+                                            }
+                                          };
+                                        })();
+                                    """.trimIndent()
+                                    return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(imaStub.toByteArray()))
+                                }
+                                if (lowerReq.contains("/vast") || lowerReq.contains("/vmap") || lowerReq.contains("vast.xml") || lowerReq.contains("vmap.xml")) {
+                                    val emptyVast = "<VAST version=\"3.0\"></VAST>"
+                                    return WebResourceResponse("application/xml", "utf-8", ByteArrayInputStream(emptyVast.toByteArray()))
+                                }
                                 val mime = if (resType == ResourceType.SCRIPT ||
                                     reqUrl.substringBefore('?').endsWith(".js", ignoreCase = true)
                                 ) {
@@ -2026,6 +2163,30 @@ private fun UdmWebViewContainer(
                         return super.shouldInterceptRequest(view, request)
                     }
 
+                    override fun onLoadResource(view: WebView?, url: String?) {
+                        super.onLoadResource(view, url)
+                        val resUrl = url ?: return
+                        if (!resUrl.startsWith("http://", true) && !resUrl.startsWith("https://", true)) return
+                        val t = latestTab()
+                        val s = latestSettings()
+                        val liveMainUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+                        val cookie = runCatching { CookieManager.getInstance().getCookie(resUrl) }.getOrNull()
+                        val ua = if (t.desktopSite) DESKTOP_UA else MOBILE_UA
+                        val headers = buildMap {
+                            if (liveMainUrl.isNotBlank()) put("Referer", liveMainUrl)
+                            if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                            put("User-Agent", ua)
+                        }
+                        viewModel.mediaExtractor.inspectNetworkRequest(
+                            tabId = tabId,
+                            url = resUrl,
+                            pageUrl = liveMainUrl,
+                            headers = headers,
+                            searchSources = s.searchSources,
+                            subtitlesEnabled = s.subtitlesEnabled
+                        )
+                    }
+
                     override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                         super.doUpdateVisitedHistory(view, url, isReload)
                         val newUrl = url ?: return
@@ -2036,7 +2197,7 @@ private fun UdmWebViewContainer(
                         }
                         val t = latestTab()
                         val s = latestSettings()
-                        val prevUrl = t.url
+                        val prevUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
                         val srcHost = viewModel.adBlockEngine.extractHost(prevUrl)
                         val dstHost = viewModel.adBlockEngine.extractHost(newUrl)
                         val dstBase = dstHost?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
@@ -2071,6 +2232,9 @@ private fun UdmWebViewContainer(
                                 siteDisabled = t.disableAdblockOnSite,
                                 allowedSites = s.allowedSites,
                                 allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+                                blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+                                allowedRedirectDomains = s.allowedRedirectDomains,
+                                blockedRedirectDomains = s.blockedRedirectDomains,
                                 popupPolicy = s.popupPolicy,
                                 enabledLists = enabledLists
                             )
@@ -2101,6 +2265,7 @@ private fun UdmWebViewContainer(
                             }
                         }
                         (view?.tag as? WebViewUiCallbacks)?.currentMainUrl = newUrl
+                        viewModel.mediaExtractor.onPageNavigated(tabId, newUrl)
                         viewModel.updateTab(tabId) {
                             it.copy(
                                 url = newUrl,
@@ -2215,6 +2380,9 @@ private fun UdmWebViewContainer(
                                 siteDisabled = t.disableAdblockOnSite,
                                 allowedSites = s.allowedSites,
                                 allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+                                blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+                                allowedRedirectDomains = s.allowedRedirectDomains,
+                                blockedRedirectDomains = s.blockedRedirectDomains,
                                 popupPolicy = s.popupPolicy,
                                 enabledLists = enabledLists
                             )
@@ -2326,6 +2494,9 @@ private fun UdmWebViewContainer(
                             siteDisabled = t.disableAdblockOnSite,
                             allowedSites = s.allowedSites,
                             allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+                            blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+                            allowedRedirectDomains = s.allowedRedirectDomains,
+                            blockedRedirectDomains = s.blockedRedirectDomains,
                             popupPolicy = s.popupPolicy,
                             enabledLists = enabledLists
                         )
@@ -2383,9 +2554,10 @@ private fun UdmWebViewContainer(
                         if (request?.isForMainFrame != true) return
                         val failingUrl = request.url?.toString().orEmpty()
                         val s = latestSettings()
+                        val code = error?.errorCode
                         if (s.tryHttpsFirst &&
                             failingUrl.startsWith("https://", ignoreCase = true) &&
-                            error?.errorCode == ERROR_CONNECT &&
+                            (code == ERROR_CONNECT || code == ERROR_FAILED_SSL_HANDSHAKE || code == ERROR_TIMEOUT) &&
                             navLoopGuard.httpFallbackTried.add(failingUrl)
                         ) {
                             val httpUrl = "http://" + failingUrl.removePrefix("https://")
@@ -2404,6 +2576,15 @@ private fun UdmWebViewContainer(
                         error: SslError?
                     ) {
                         handler?.cancel()
+                        val errUrl = error?.url.orEmpty()
+                        val currentMain = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: latestTab().url
+                        val isMainFrameSsl = errUrl.isBlank() ||
+                            errUrl.equals(currentMain, ignoreCase = true) ||
+                            viewModel.adBlockEngine.extractHost(errUrl)?.equals(
+                                viewModel.adBlockEngine.extractHost(currentMain),
+                                ignoreCase = true
+                            ) == true
+                        if (!isMainFrameSsl) return
                         (tag as? WebViewUiCallbacks)?.onLoadFinished?.invoke()
                         viewModel.updateTab(tabId) {
                             it.copy(isLoading = false, loadProgress = 100)
@@ -2452,6 +2633,23 @@ private fun UdmWebViewContainer(
                     override fun onReceivedTitle(view: WebView?, title: String?) {
                         if (!title.isNullOrBlank()) {
                             viewModel.updateTab(tabId) { it.copy(title = title) }
+                            val mainUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() }
+                                ?: latestTab().url
+                            if (mainUrl.isNotBlank()) {
+                                viewModel.mediaExtractor.onPageTitleUpdated(tabId, mainUrl, title)
+                            }
+                        }
+                    }
+
+                    override fun onPermissionRequest(request: PermissionRequest?) {
+                        if (request == null) return
+                        val protectedMedia = request.resources?.filter {
+                            it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                        }.orEmpty()
+                        if (protectedMedia.isNotEmpty()) {
+                            request.grant(protectedMedia.toTypedArray())
+                        } else {
+                            request.deny()
                         }
                     }
 
@@ -2515,6 +2713,9 @@ private fun UdmWebViewContainer(
                                 siteDisabled = t.disableAdblockOnSite,
                                 allowedSites = s.allowedSites,
                                 allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+                                blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+                                allowedRedirectDomains = s.allowedRedirectDomains,
+                                blockedRedirectDomains = s.blockedRedirectDomains,
                                 popupPolicy = s.popupPolicy,
                                 enabledLists = enabledLists
                             )
@@ -2560,6 +2761,8 @@ private fun UdmWebViewContainer(
                             )
                         if (transport != null && allowTransportProbe) {
                             val probeWebView = WebView(wrappedContext).apply {
+                                setWillNotDraw(true)
+                                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                                 this.settings.javaScriptEnabled = isFromSearch || isUserGesture
                                 this.settings.javaScriptCanOpenWindowsAutomatically = false
                                 this.settings.domStorageEnabled = false
@@ -2591,6 +2794,22 @@ private fun UdmWebViewContainer(
                                     disposeProbe(pv)
                                 }
 
+                                override fun shouldInterceptRequest(
+                                    pv: WebView?,
+                                    req: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val reqUrl = req?.url?.toString().orEmpty()
+                                    if (req?.isForMainFrame == true &&
+                                        (reqUrl.startsWith("http://", true) || reqUrl.startsWith("https://", true))
+                                    ) {
+                                        pv?.post { consume(pv, reqUrl) }
+                                        return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                    }
+                                    return if (reqUrl.startsWith("http://", true) || reqUrl.startsWith("https://", true)) {
+                                        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                    } else null
+                                }
+
                                 override fun shouldOverrideUrlLoading(
                                     pv: WebView?,
                                     req: WebResourceRequest?
@@ -2605,6 +2824,16 @@ private fun UdmWebViewContainer(
                                     favicon: Bitmap?
                                 ) {
                                     consume(pv, url)
+                                }
+
+                                override fun onReceivedSslError(
+                                    pv: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?
+                                ) {
+                                    handler?.cancel()
+                                    handled = true
+                                    disposeProbe(pv)
                                 }
 
                                 override fun onRenderProcessGone(
@@ -2756,6 +2985,9 @@ private fun UdmWebViewContainer(
                     webView.loadUrl(tab.url)
                 }
             }
+        },
+        onRelease = { container ->
+            container.removeAllViews()
         },
         modifier = Modifier.fillMaxSize()
     )

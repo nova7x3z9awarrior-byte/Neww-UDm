@@ -1,6 +1,7 @@
 package com.example.ui.settings
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -85,7 +86,6 @@ import com.example.ui.components.UdmSwitch
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
 import com.example.ui.theme.accentColorsFor
-import com.example.ui.transfers.UdmDialogShell
 import java.text.DateFormat
 import java.text.NumberFormat
 import java.util.Date
@@ -295,9 +295,9 @@ fun BrowserSettingsPage(
     onBack: () -> Unit
 ) {
     val p = LocalUdmPalette.current
-    var showStartPageDialog by remember { mutableStateOf(false) }
-    var showPrivacyDialog by remember { mutableStateOf(false) }
-    var showHistoryDialog by remember { mutableStateOf(false) }
+    var expandStartPage by remember { mutableStateOf(false) }
+    var expandPrivacy by remember { mutableStateOf(false) }
+    var expandHistory by remember { mutableStateOf(false) }
 
     BackHandler { onBack() }
 
@@ -324,8 +324,41 @@ fun BrowserSettingsPage(
                                 icon = Icons.Rounded.GridView,
                                 title = "Start page",
                                 subtitle = settings.startPageMode,
-                                onClick = { showStartPageDialog = true }
+                                onClick = { expandStartPage = !expandStartPage }
                             )
+                            AnimatedVisibility(visible = expandStartPage) {
+                                val opts = listOf("Often visited sites · Bookmarks", "Bookmarks only", "Blank page")
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(p.input)
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    opts.forEach { o ->
+                                        val active = settings.startPageMode == o
+                                        BentoCard(
+                                            shape = RoundedCornerShape(14.dp),
+                                            backgroundColor = if (active) p.accentSoft else p.surface,
+                                            borderColor = if (active) p.accent else p.borderSubtle,
+                                            onClick = {
+                                                viewModel.updateSettings { it.copy(startPageMode = o) }
+                                                expandStartPage = false
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(12.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(o, color = if (active) p.textPrimary else p.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                                if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -340,8 +373,65 @@ fun BrowserSettingsPage(
                                 icon = Icons.Rounded.Lock,
                                 title = "Privacy and site data",
                                 subtitle = "Private browsing ${if (settings.privateBrowsingDefault) "on" else "off"} · History ${if (settings.saveHistory) "saved" else "off"}",
-                                onClick = { showPrivacyDialog = true }
+                                onClick = { expandPrivacy = !expandPrivacy }
                             )
+                            AnimatedVisibility(visible = expandPrivacy) {
+                                var pinInput by remember(expandPrivacy) { mutableStateOf("") }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(p.input)
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
+                                        Column {
+                                            SwitchSettingRow("Private browsing by default", null, settings.privateBrowsingDefault) { v ->
+                                                viewModel.updateSettings { it.copy(privateBrowsingDefault = v) }
+                                            }
+                                            HairlineDivider()
+                                            SwitchSettingRow("Save browsing history", null, settings.saveHistory) { v ->
+                                                viewModel.updateSettings { it.copy(saveHistory = v) }
+                                            }
+                                        }
+                                    }
+                                    OutlinedTextField(
+                                        value = pinInput,
+                                        onValueChange = { pinInput = it },
+                                        label = { Text("Set new Vault PIN (use Remove PIN to clear)", fontSize = 12.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = p.accent,
+                                            unfocusedBorderColor = p.borderSubtle,
+                                            focusedTextColor = p.textPrimary,
+                                            unfocusedTextColor = p.textPrimary
+                                        )
+                                    )
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = {
+                                                viewModel.updateVaultPin(pinInput)
+                                                pinInput = ""
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Save PIN", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                                        if (settings.vaultPin.isNotBlank()) {
+                                            Button(
+                                                onClick = {
+                                                    pinInput = ""
+                                                    viewModel.updateVaultPin("")
+                                                },
+                                                colors = ButtonDefaults.buttonColors(containerColor = p.surface2, contentColor = p.textPrimary),
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) { Text("Remove PIN", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                                        }
+                                    }
+                                }
+                            }
                             HairlineDivider()
                             NavSettingRow(
                                 icon = Icons.Rounded.Shield,
@@ -369,9 +459,37 @@ fun BrowserSettingsPage(
                             NavSettingRow(
                                 icon = Icons.Rounded.History,
                                 title = "History",
-                                subtitle = "",
-                                onClick = { showHistoryDialog = true }
+                                subtitle = if (history.isEmpty()) "" else "${history.size} visited pages",
+                                onClick = { expandHistory = !expandHistory }
                             )
+                            AnimatedVisibility(visible = expandHistory) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(p.input)
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (history.isEmpty()) {
+                                        Text("No browsing history yet.", color = p.textSecondary, fontSize = 12.sp)
+                                    } else {
+                                        history.take(15).forEach { h ->
+                                            BentoCard(shape = RoundedCornerShape(12.dp), backgroundColor = p.surface) {
+                                                Column(Modifier.fillMaxWidth().padding(10.dp)) {
+                                                    Text(h.title, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(h.url, style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                        }
+                                        Button(
+                                            onClick = { viewModel.clearHistory(); expandHistory = false },
+                                            colors = ButtonDefaults.buttonColors(containerColor = p.dangerBg, contentColor = p.danger),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) { Text("Clear history", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -389,105 +507,6 @@ fun BrowserSettingsPage(
                         )
                     }
                 }
-            }
-        }
-    }
-
-    if (showStartPageDialog) {
-        val opts = listOf("Often visited sites · Bookmarks", "Bookmarks only", "Blank page")
-        UdmDialogShell("Start page", settings.startPageMode, Icons.Rounded.GridView, { showStartPageDialog = false }) {
-            opts.forEach { o ->
-                val active = settings.startPageMode == o
-                BentoCard(
-                    shape = RoundedCornerShape(14.dp),
-                    backgroundColor = if (active) p.accentSoft else p.input,
-                    borderColor = if (active) p.accent else p.borderSubtle,
-                    onClick = {
-                        viewModel.updateSettings { it.copy(startPageMode = o) }
-                        showStartPageDialog = false
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(o, color = if (active) p.textPrimary else p.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-        }
-    }
-
-    if (showPrivacyDialog) {
-        var pinInput by remember(showPrivacyDialog) { mutableStateOf("") }
-        UdmDialogShell("Privacy and site data", "Browsing privacy & vault lock", Icons.Rounded.Lock, { showPrivacyDialog = false }) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
-                Column {
-                    SwitchSettingRow("Private browsing by default", null, settings.privateBrowsingDefault) { v ->
-                        viewModel.updateSettings { it.copy(privateBrowsingDefault = v) }
-                    }
-                    HairlineDivider()
-                    SwitchSettingRow("Save browsing history", null, settings.saveHistory) { v ->
-                        viewModel.updateSettings { it.copy(saveHistory = v) }
-                    }
-                }
-            }
-            OutlinedTextField(
-                value = pinInput,
-                onValueChange = { pinInput = it },
-                label = { Text("Set new Vault PIN (use Remove PIN to clear)", fontSize = 12.sp) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = p.accent,
-                    unfocusedBorderColor = p.borderSubtle,
-                    focusedTextColor = p.textPrimary,
-                    unfocusedTextColor = p.textPrimary
-                )
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        viewModel.updateVaultPin(pinInput)
-                        pinInput = ""
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f)
-                ) { Text("Save PIN", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-                if (settings.vaultPin.isNotBlank()) {
-                    Button(
-                        onClick = {
-                            pinInput = ""
-                            viewModel.updateVaultPin("")
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = p.surface2, contentColor = p.textPrimary),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Remove PIN", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                }
-            }
-        }
-    }
-
-    if (showHistoryDialog) {
-        UdmDialogShell("History", "${history.size} visited pages", Icons.Rounded.History, { showHistoryDialog = false }) {
-            if (history.isEmpty()) {
-                Text("No browsing history yet.", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(12.dp))
-            } else {
-                history.take(15).forEach { h ->
-                    BentoCard(shape = RoundedCornerShape(12.dp), backgroundColor = p.input) {
-                        Column(Modifier.fillMaxWidth().padding(10.dp)) {
-                            Text(h.title, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(h.url, style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-                Button(
-                    onClick = { viewModel.clearHistory(); showHistoryDialog = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.dangerBg, contentColor = p.danger),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Clear history", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
             }
         }
     }
@@ -581,27 +600,68 @@ fun BrowserGeneralPage(
 
                         BentoCard(
                             shape = RoundedCornerShape(16.dp),
-                            onClick = { showAddEngine = true },
+                            onClick = { showAddEngine = !showAddEngine },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    Box(
-                                        modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(p.surface2),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Rounded.Add, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
+                            Column {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                        Box(
+                                            modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(p.surface2),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Rounded.Add, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
+                                        }
+                                        Column {
+                                            Text("Add search engine", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                            Text("Use a site such as SearXNG or Kagi.", color = p.textSecondary, fontSize = 12.sp)
+                                        }
                                     }
-                                    Column {
-                                        Text("Add search engine", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                        Text("Use a site such as SearXNG or Kagi.", color = p.textSecondary, fontSize = 12.sp)
+                                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
+                                }
+                                AnimatedVisibility(visible = showAddEngine) {
+                                    var name by remember { mutableStateOf("") }
+                                    var url by remember { mutableStateOf("") }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(p.input)
+                                            .padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            value = name, onValueChange = { name = it }, label = { Text("Name (e.g. Kagi)", fontSize = 12.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
+                                        )
+                                        OutlinedTextField(
+                                            value = url, onValueChange = { url = it }, label = { Text("kagi.com/search?q=%s", fontSize = 12.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
+                                        )
+                                        Button(
+                                            onClick = {
+                                                val cleanName = name.trim()
+                                                val cleanUrl = url.trim()
+                                                val alreadyExists = engines.any { it.name.equals(cleanName, ignoreCase = true) }
+                                                if (cleanName.isNotBlank() && cleanUrl.isNotBlank() && !alreadyExists) {
+                                                    viewModel.updateSettings {
+                                                        it.copy(
+                                                            customSearchEngines = it.customSearchEngines + CustomSearchEngine(cleanName, cleanUrl),
+                                                            searchEngine = cleanName
+                                                        )
+                                                    }
+                                                    showAddEngine = false
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) { Text("Add engine", fontWeight = FontWeight.Bold) }
                                     }
                                 }
-                                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -679,41 +739,6 @@ fun BrowserGeneralPage(
         }
     }
 
-    if (showAddEngine) {
-        var name by remember { mutableStateOf("") }
-        var url by remember { mutableStateOf("") }
-        UdmDialogShell("Add search engine", "Custom search URL", Icons.Rounded.Add, { showAddEngine = false }) {
-            OutlinedTextField(
-                value = name, onValueChange = { name = it }, label = { Text("Name (e.g. Kagi)", fontSize = 12.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
-            )
-            OutlinedTextField(
-                value = url, onValueChange = { url = it }, label = { Text("kagi.com/search?q=%s", fontSize = 12.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
-            )
-            Button(
-                onClick = {
-                    val cleanName = name.trim()
-                    val cleanUrl = url.trim()
-                    val alreadyExists = engines.any { it.name.equals(cleanName, ignoreCase = true) }
-                    if (cleanName.isNotBlank() && cleanUrl.isNotBlank() && !alreadyExists) {
-                        viewModel.updateSettings {
-                            it.copy(
-                                customSearchEngines = it.customSearchEngines + CustomSearchEngine(cleanName, cleanUrl),
-                                searchEngine = cleanName
-                            )
-                        }
-                        showAddEngine = false
-                    } else if (alreadyExists) {
-                        viewModel.showToast("Search engine \"$cleanName\" already exists")
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Add engine", fontWeight = FontWeight.Bold) }
-        }
-    }
 }
 
 @Composable
@@ -723,16 +748,23 @@ fun BrowserPopupsPage(
     onBack: () -> Unit
 ) {
     val p = LocalUdmPalette.current
-    var showAllowedSites by remember { mutableStateOf(false) }
-    var showAllowedRedirectPairs by remember { mutableStateOf(false) }
+    var expandAllowedSites by remember { mutableStateOf(false) }
     BackHandler { onBack() }
 
     val enabledListsCount = settings.filterLists.count { it.enabled }
     val activeRulesLabel = remember(settings.filterLists) {
         NumberFormat.getIntegerInstance().format(viewModel.adBlockEngine.activeRuleCount(settings.filterLists))
     }
-    val allowedRedirectCount = remember(settings.allowedRedirectPairs) {
-        settings.allowedRedirectPairs.values.sumOf { it.size }
+    val redirectRulesCount = remember(
+        settings.allowedRedirectPairs,
+        settings.blockedRedirectPairs,
+        settings.allowedRedirectDomains,
+        settings.blockedRedirectDomains
+    ) {
+        settings.allowedRedirectPairs.values.sumOf { it.size } +
+            settings.blockedRedirectPairs.values.sumOf { it.size } +
+            settings.allowedRedirectDomains.size +
+            settings.blockedRedirectDomains.size
     }
 
     val policies = listOf(
@@ -901,7 +933,7 @@ fun BrowserPopupsPage(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { showAllowedSites = true }
+                                    .clickable { expandAllowedSites = !expandAllowedSites }
                                     .padding(16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -912,22 +944,71 @@ fun BrowserPopupsPage(
                                     Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
                                 }
                             }
+                            AnimatedVisibility(visible = expandAllowedSites) {
+                                var newSite by remember { mutableStateOf("") }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(p.input)
+                                        .padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        OutlinedTextField(
+                                            value = newSite, onValueChange = { newSite = it }, placeholder = { Text("example.com", fontSize = 12.sp) },
+                                            singleLine = true, modifier = Modifier.weight(1f),
+                                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
+                                        )
+                                        Button(
+                                            onClick = {
+                                                if (newSite.isNotBlank()) {
+                                                    viewModel.addAllowedSite(newSite)
+                                                    newSite = ""
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                                            shape = RoundedCornerShape(12.dp)
+                                        ) { Text("Add", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                                    }
+                                    if (settings.allowedSites.isEmpty()) {
+                                        Text("No allowed sites", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp))
+                                    } else {
+                                        settings.allowedSites.forEach { site ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface2).padding(horizontal = 12.dp, vertical = 6.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(site, color = p.textPrimary, fontSize = 12.sp)
+                                                Icon(
+                                                    Icons.Rounded.Close,
+                                                    contentDescription = "Remove",
+                                                    tint = p.textSecondary,
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .size(16.dp)
+                                                        .clickable { viewModel.removeAllowedSite(site) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             HairlineDivider()
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { showAllowedRedirectPairs = true }
+                                    .clickable { viewModel.setSettingsPage(SettingsPage.BROWSER_REDIRECT_RULES) }
                                     .padding(16.dp)
                                     .testTag("setting_allowed_redirects_row"),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                    Text("Always-allowed redirects", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                    Text("Site pairs you chose to always allow", color = p.textSecondary, fontSize = 12.sp)
+                                    Text("Redirect rules (Allow & Block)", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text("Manage allowed and blocked redirect domains", color = p.textSecondary, fontSize = 12.sp)
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(if (allowedRedirectCount == 0) "None" else allowedRedirectCount.toString(), color = p.textSecondary, fontSize = 12.sp)
+                                    Text(if (redirectRulesCount == 0) "None" else redirectRulesCount.toString(), color = p.textSecondary, fontSize = 12.sp)
                                     Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(18.dp))
                                 }
                             }
@@ -1003,104 +1084,6 @@ fun BrowserPopupsPage(
         }
     }
 
-    if (showAllowedSites) {
-        var newSite by remember { mutableStateOf("") }
-        UdmDialogShell("Allowed sites", "Sites where ads are allowed", Icons.Rounded.Language, { showAllowedSites = false }) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = newSite, onValueChange = { newSite = it }, placeholder = { Text("example.com", fontSize = 12.sp) },
-                    singleLine = true, modifier = Modifier.weight(1f),
-                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
-                )
-                Button(
-                    onClick = {
-                        if (newSite.isNotBlank()) {
-                            viewModel.addAllowedSite(newSite)
-                            newSite = ""
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                    shape = RoundedCornerShape(12.dp)
-                ) { Text("Add", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-            }
-            if (settings.allowedSites.isEmpty()) {
-                Text("No allowed sites", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(vertical = 6.dp))
-            } else {
-                settings.allowedSites.forEach { site ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface2).padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(site, color = p.textPrimary, fontSize = 12.sp)
-                        Icon(
-                            Icons.Rounded.Close,
-                            contentDescription = "Remove",
-                            tint = p.textSecondary,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(16.dp)
-                                .clickable { viewModel.removeAllowedSite(site) }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    if (showAllowedRedirectPairs) {
-        UdmDialogShell(
-            "Always-allowed redirects",
-            "Redirects you allowed permanently",
-            Icons.Rounded.OpenInNew,
-            { showAllowedRedirectPairs = false }
-        ) {
-            if (settings.allowedRedirectPairs.isEmpty()) {
-                Text("No saved redirect rules yet.", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
-            } else {
-                settings.allowedRedirectPairs.entries.forEach { (srcBase, targets) ->
-                    targets.forEach { dstBase ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(p.surface2)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "$srcBase → $dstBase",
-                                style = UdmMonoTextStyle,
-                                color = p.textPrimary,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(end = 8.dp)
-                            )
-                            Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = "Remove redirect rule",
-                                tint = p.textSecondary,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .size(16.dp)
-                                    .clickable { viewModel.removeAllowedRedirectPair(srcBase, dstBase) }
-                            )
-                        }
-                    }
-                }
-                Button(
-                    onClick = {
-                        viewModel.clearAllowedRedirectPairs()
-                        showAllowedRedirectPairs = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.dangerBg, contentColor = p.danger),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Clear all redirect rules", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-            }
-        }
-    }
 }
 
 @Composable
@@ -1274,8 +1257,9 @@ fun BrowserMorePage(
                                                 .border(1.dp, if (active) p.accent else p.borderSubtle, CircleShape)
                                                 .clickable {
                                                     if (sz == "Custom") {
-                                                        showCustomSizeDialog = true
+                                                        showCustomSizeDialog = !showCustomSizeDialog
                                                     } else {
+                                                        showCustomSizeDialog = false
                                                         val bytes = SettingsRepository.parseSizeBytes(sz)
                                                         viewModel.updateSettings { it.copy(minVideoFileSizeLabel = sz, minVideoFileSizeBytes = bytes) }
                                                     }
@@ -1284,6 +1268,30 @@ fun BrowserMorePage(
                                         ) {
                                             Text(sz, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                         }
+                                    }
+                                }
+                                AnimatedVisibility(visible = showCustomSizeDialog) {
+                                    var customMb by remember { mutableStateOf("3") }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedTextField(
+                                            value = customMb, onValueChange = { customMb = it }, label = { Text("Custom size (MB)", fontSize = 12.sp) }, singleLine = true, modifier = Modifier.weight(1f),
+                                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
+                                        )
+                                        Button(
+                                            onClick = {
+                                                val v = customMb.toDoubleOrNull()?.coerceAtLeast(0.1) ?: 1.0
+                                                val label = if (v == v.toInt().toDouble()) "${v.toInt()} MB" else "$v MB"
+                                                val bytes = (v * 1024L * 1024L).toLong()
+                                                viewModel.updateSettings { it.copy(minVideoFileSizeLabel = label, minVideoFileSizeBytes = bytes) }
+                                                showCustomSizeDialog = false
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                                            shape = RoundedCornerShape(12.dp)
+                                        ) { Text("Save", fontWeight = FontWeight.Bold) }
                                     }
                                 }
                             }
@@ -1375,27 +1383,6 @@ fun BrowserMorePage(
         }
     }
 
-    if (showCustomSizeDialog) {
-        var customMb by remember { mutableStateOf("3") }
-        UdmDialogShell("Custom minimum size", "Hide files smaller than (MB)", Icons.Rounded.Tune, { showCustomSizeDialog = false }) {
-            OutlinedTextField(
-                value = customMb, onValueChange = { customMb = it }, label = { Text("Size in MB", fontSize = 12.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
-            )
-            Button(
-                onClick = {
-                    val v = customMb.toDoubleOrNull()?.coerceAtLeast(0.1) ?: 1.0
-                    val label = if (v == v.toInt().toDouble()) "${v.toInt()} MB" else "$v MB"
-                    val bytes = (v * 1024L * 1024L).toLong()
-                    viewModel.updateSettings { it.copy(minVideoFileSizeLabel = label, minVideoFileSizeBytes = bytes) }
-                    showCustomSizeDialog = false
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Save", fontWeight = FontWeight.Bold) }
-        }
-    }
 }
 
 @Composable

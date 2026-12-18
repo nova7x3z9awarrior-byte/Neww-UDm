@@ -18,10 +18,10 @@ import com.example.browser.BlockVerdict
 import com.example.browser.DetectedMediaItem
 import com.example.browser.FilterUpdateState
 import com.example.browser.MediaCategory
+import com.example.browser.MediaExtractorEngine
 import com.example.browser.NavigationInitiation
 import com.example.browser.RedirectCategory
 import com.example.browser.RedirectProtectionEngine
-import com.example.browser.SubtitleTrack
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
@@ -68,6 +68,7 @@ enum class SettingsPage {
     BROWSER_GENERAL,
     BROWSER_POPUPS,
     BROWSER_FILTER_LISTS,
+    BROWSER_REDIRECT_RULES,
     BROWSER_MORE
 }
 
@@ -104,13 +105,6 @@ data class PendingRedirectRequest(
     val riskScore: Int = 50,
     val category: RedirectCategory = RedirectCategory.SUSPICIOUS_REDIRECT,
     val initiationMethod: NavigationInitiation = NavigationInitiation.UNKNOWN
-)
-
-data class PlayerLaunchRequest(
-    val title: String,
-    val url: String,
-    val headers: Map<String, String> = emptyMap(),
-    val subtitles: List<SubtitleTrack> = emptyList()
 )
 
 data class PendingDownloadPrompt(
@@ -192,16 +186,13 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     val pendingRedirect: StateFlow<PendingRedirectRequest?> = _pendingRedirect.asStateFlow()
     private val pendingRedirectQueue = ArrayDeque<PendingRedirectRequest>()
 
-    // Write-through cache for Always-Allow pairs in case another navigation fires before DataStore emits
+    // Write-through caches for Always-Allow & Always-Block pairs before DataStore emits
     private val sessionAllowedRedirects = ConcurrentHashMap<String, MutableSet<String>>()
+    private val sessionBlockedRedirects = ConcurrentHashMap<String, MutableSet<String>>()
 
     // Link Refresh target download ID
     private val _refreshTargetDownloadId = MutableStateFlow<String?>(null)
     val refreshTargetDownloadId: StateFlow<String?> = _refreshTargetDownloadId.asStateFlow()
-
-    // In-app Video Player
-    private val _playerRequest = MutableStateFlow<PlayerLaunchRequest?>(null)
-    val playerRequest: StateFlow<PlayerLaunchRequest?> = _playerRequest.asStateFlow()
 
     // Pre-download confirmation modal ("Download file!")
     private val _pendingDownloadPrompt = MutableStateFlow<PendingDownloadPrompt?>(null)
@@ -283,12 +274,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun showToast(msg: String) {
+        // Top header toast overlay removed per UX update; kept as no-op for caller compatibility.
         toastJob?.cancel()
-        _toastMessage.value = msg
-        toastJob = viewModelScope.launch {
-            delay(2300L)
-            _toastMessage.value = null
-        }
+        _toastMessage.value = null
     }
 
     fun selectMainTab(tab: MainNavTab) {
@@ -313,7 +301,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 _settingsPage.value = SettingsPage.BROWSER
                 true
             }
-            SettingsPage.BROWSER_FILTER_LISTS -> {
+            SettingsPage.BROWSER_FILTER_LISTS, SettingsPage.BROWSER_REDIRECT_RULES -> {
                 _settingsPage.value = SettingsPage.BROWSER_POPUPS
                 true
             }
@@ -356,7 +344,18 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         knownSizeBytes: Long = -1L
     ) {
         val hlsFlag = isHls || url.lowercase().substringBefore('?').endsWith(".m3u8")
-        val rawName = fileName?.takeIf { it.isNotBlank() } ?: DownloadEngine.inferFileName(url, hlsFlag)
+        val effectivePageUrl = pageUrl.ifBlank {
+            _browserTabs.value.firstOrNull { it.id == _activeBrowserTabId.value }?.url.orEmpty()
+        }
+        val activePageTitle = _browserTabs.value
+            .firstOrNull { it.id == _activeBrowserTabId.value || (effectivePageUrl.isNotBlank() && it.url == effectivePageUrl) }
+            ?.title.orEmpty()
+        val providedName = fileName?.takeIf { it.isNotBlank() }
+        val rawName = if (providedName != null && !MediaExtractorEngine.isGenericOrRandomFileName(providedName)) {
+            providedName
+        } else {
+            DownloadEngine.inferFileName(url, hlsFlag, effectivePageUrl, activePageTitle)
+        }
         val initialName = if (settings.value.assistantEnabled) {
             DownloadEngine.cleanSmartFileName(rawName)
         } else {
@@ -365,7 +364,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         _pendingDownloadPrompt.value = PendingDownloadPrompt(
             url = url.trim(),
             fileName = initialName,
-            pageUrl = pageUrl,
+            pageUrl = effectivePageUrl,
             headers = headers,
             isHls = hlsFlag,
             knownSizeBytes = knownSizeBytes,
@@ -391,12 +390,19 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         _pendingDownloadPrompt.update { cur -> cur?.copy(isProbing = true) }
         viewModelScope.launch {
             val probe: DownloadMetadataProbe = downloadEngine.probeDownloadMetadata(cleanUrl, headers, proxyHost, proxyPort)
+            val activeTabTitle = _browserTabs.value
+                .firstOrNull { it.id == _activeBrowserTabId.value }
+                ?.title.orEmpty()
             _pendingDownloadPrompt.update { cur ->
                 if (cur == null) null
                 else {
-                    val resolvedName = if (cur.fileName.isBlank() || cur.fileName.startsWith("download_")) {
-                        val candidate = probe.suggestedName?.takeIf { it.isNotBlank() }
-                            ?: DownloadEngine.inferFileName(cleanUrl, probe.isHls)
+                    val shouldReplaceName = cur.fileName.isBlank() ||
+                        cur.fileName.startsWith("download_") ||
+                        MediaExtractorEngine.isGenericOrRandomFileName(cur.fileName)
+                    val resolvedName = if (shouldReplaceName) {
+                        val candidate = probe.suggestedName
+                            ?.takeIf { it.isNotBlank() && !MediaExtractorEngine.isGenericOrRandomFileName(it) }
+                            ?: DownloadEngine.inferFileName(cleanUrl, probe.isHls, cur.pageUrl, activeTabTitle)
                         if (settings.value.assistantEnabled) DownloadEngine.cleanSmartFileName(candidate)
                         else DownloadEngine.sanitizeFileName(candidate)
                     } else cur.fileName
@@ -887,6 +893,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         adBlockEngine.clearVerdictCache()
         redirectProtectionEngine.clearCaches()
         sessionAllowedRedirects.clear()
+        sessionBlockedRedirects.clear()
         updateSettings { s ->
             s.copy(
                 protectionMode = ProtectionMode.STANDARD,
@@ -897,7 +904,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 filterLists = DEFAULT_FILTER_LISTS,
                 filterListsCount = DEFAULT_FILTER_LISTS.size,
                 allowedSites = emptyList(),
-                allowedRedirectPairs = emptyMap()
+                allowedRedirectPairs = emptyMap(),
+                blockedRedirectPairs = emptyMap(),
+                allowedRedirectDomains = emptyList(),
+                blockedRedirectDomains = emptyList()
             )
         }
         showToast("Ad-blocking & redirect defaults restored")
@@ -984,6 +994,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         return System.currentTimeMillis() <= until
     }
 
+    fun clearSearchTransitionGrace(tabId: String) {
+        tabSearchGraceUntilMs.remove(tabId)
+    }
+
     fun markUserInitiatedHistoryNav(tabId: String, durationMs: Long = 3500L) {
         tabUserHistoryNavUntilMs[tabId] = System.currentTimeMillis() + durationMs
     }
@@ -996,7 +1010,22 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     // Redirect & Popup Permission handling
     fun isRedirectAlreadyAllowed(fromUrl: String?, toUrl: String): Boolean {
         val currentPairs = mergedAllowedRedirectPairs()
-        return redirectProtectionEngine.isPairAlwaysAllowed(fromUrl, toUrl, currentPairs)
+        return redirectProtectionEngine.isPairAlwaysAllowed(
+            sourceUrl = fromUrl,
+            destinationUrl = toUrl,
+            allowedRedirectPairs = currentPairs,
+            allowedRedirectDomains = settings.value.allowedRedirectDomains
+        )
+    }
+
+    fun isRedirectAlreadyBlocked(fromUrl: String?, toUrl: String): Boolean {
+        val currentPairs = mergedBlockedRedirectPairs()
+        return redirectProtectionEngine.isPairAlwaysBlocked(
+            sourceUrl = fromUrl,
+            destinationUrl = toUrl,
+            blockedRedirectPairs = currentPairs,
+            blockedRedirectDomains = settings.value.blockedRedirectDomains
+        )
     }
 
     fun mergedAllowedRedirectPairs(): Map<String, Set<String>> {
@@ -1009,22 +1038,122 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         return merged
     }
 
-    fun removeAllowedRedirectPair(sourceBase: String, targetBase: String) {
-        sessionAllowedRedirects[sourceBase]?.remove(targetBase)
-        updateSettings { s ->
-            val current = s.allowedRedirectPairs.mapValues { it.value.toMutableSet() }.toMutableMap()
-            current[sourceBase]?.remove(targetBase)
-            if (current[sourceBase]?.isEmpty() == true) {
-                current.remove(sourceBase)
-            }
-            s.copy(allowedRedirectPairs = current)
+    fun mergedBlockedRedirectPairs(): Map<String, Set<String>> {
+        val persisted = settings.value.blockedRedirectPairs
+        if (sessionBlockedRedirects.isEmpty()) return persisted
+        val merged = persisted.mapValues { it.value.toMutableSet() }.toMutableMap()
+        sessionBlockedRedirects.forEach { (src, targets) ->
+            merged.getOrPut(src) { mutableSetOf() }.addAll(targets)
         }
+        return merged
+    }
+
+    private fun normalizeRuleDomain(raw: String, allowWildcard: Boolean = false): String? {
+        val trimmed = raw.trim().lowercase()
+        if (trimmed.isBlank()) return if (allowWildcard) "*" else null
+        if (allowWildcard && trimmed == "*") return "*"
+        val noScheme = trimmed.removePrefix("https://").removePrefix("http://")
+            .substringBefore('/').substringBefore('?').substringBefore(':')
+            .removePrefix("www.")
+        if (noScheme.isBlank() || !noScheme.contains('.')) return null
+        return adBlockEngine.extractBaseDomain(noScheme).ifBlank { noScheme }
+    }
+
+    fun addRedirectRule(sourceInput: String, targetInput: String, allow: Boolean): Boolean {
+        val src = normalizeRuleDomain(sourceInput, allowWildcard = true) ?: "*"
+        val dst = normalizeRuleDomain(targetInput, allowWildcard = false) ?: return false
+        redirectProtectionEngine.clearCaches()
+        if (allow) {
+            sessionBlockedRedirects[src]?.remove(dst)
+            sessionAllowedRedirects.getOrPut(src) { java.util.Collections.synchronizedSet(mutableSetOf()) }.add(dst)
+        } else {
+            sessionAllowedRedirects[src]?.remove(dst)
+            sessionBlockedRedirects.getOrPut(src) { java.util.Collections.synchronizedSet(mutableSetOf()) }.add(dst)
+        }
+        if (src == "*") {
+            updateSettings { s ->
+                val newAllowed = (s.allowedRedirectDomains.filterNot { it == dst } + if (allow) listOf(dst) else emptyList()).distinct()
+                val newBlocked = (s.blockedRedirectDomains.filterNot { it == dst } + if (!allow) listOf(dst) else emptyList()).distinct()
+                s.copy(allowedRedirectDomains = newAllowed, blockedRedirectDomains = newBlocked)
+            }
+        } else {
+            updateSettings { s ->
+                val allowedMap = s.allowedRedirectPairs.mapValues { it.value.toMutableSet() }.toMutableMap()
+                val blockedMap = s.blockedRedirectPairs.mapValues { it.value.toMutableSet() }.toMutableMap()
+                if (allow) {
+                    blockedMap[src]?.remove(dst)
+                    if (blockedMap[src]?.isEmpty() == true) blockedMap.remove(src)
+                    allowedMap.getOrPut(src) { mutableSetOf() }.add(dst)
+                } else {
+                    allowedMap[src]?.remove(dst)
+                    if (allowedMap[src]?.isEmpty() == true) allowedMap.remove(src)
+                    blockedMap.getOrPut(src) { mutableSetOf() }.add(dst)
+                }
+                s.copy(
+                    allowedRedirectPairs = allowedMap.mapValues { it.value.toSet() },
+                    blockedRedirectPairs = blockedMap.mapValues { it.value.toSet() }
+                )
+            }
+        }
+        return true
+    }
+
+    fun removeRedirectRule(sourceOrWildcard: String, target: String, allow: Boolean) {
+        val src = sourceOrWildcard.trim().ifBlank { "*" }
+        redirectProtectionEngine.clearCaches()
+        if (allow) sessionAllowedRedirects[src]?.remove(target) else sessionBlockedRedirects[src]?.remove(target)
+        if (src == "*") {
+            updateSettings { s ->
+                if (allow) s.copy(allowedRedirectDomains = s.allowedRedirectDomains - target)
+                else s.copy(blockedRedirectDomains = s.blockedRedirectDomains - target)
+            }
+        } else {
+            updateSettings { s ->
+                val map = (if (allow) s.allowedRedirectPairs else s.blockedRedirectPairs)
+                    .mapValues { it.value.toMutableSet() }.toMutableMap()
+                map[src]?.remove(target)
+                if (map[src]?.isEmpty() == true) map.remove(src)
+                if (allow) s.copy(allowedRedirectPairs = map.mapValues { it.value.toSet() })
+                else s.copy(blockedRedirectPairs = map.mapValues { it.value.toSet() })
+            }
+        }
+    }
+
+    fun toggleRedirectRuleDisposition(sourceOrWildcard: String, target: String, currentlyAllowed: Boolean) {
+        removeRedirectRule(sourceOrWildcard, target, currentlyAllowed)
+        addRedirectRule(sourceOrWildcard, target, !currentlyAllowed)
+    }
+
+    fun updateRedirectRule(
+        oldSource: String,
+        oldTarget: String,
+        oldAllowed: Boolean,
+        newSourceInput: String,
+        newTargetInput: String,
+        newAllowed: Boolean
+    ): Boolean {
+        val normalizedDst = normalizeRuleDomain(newTargetInput, allowWildcard = false) ?: return false
+        val normalizedSrc = normalizeRuleDomain(newSourceInput, allowWildcard = true) ?: "*"
+        removeRedirectRule(oldSource, oldTarget, oldAllowed)
+        return addRedirectRule(normalizedSrc, normalizedDst, newAllowed)
+    }
+
+    fun removeAllowedRedirectPair(sourceBase: String, targetBase: String) {
+        removeRedirectRule(sourceBase, targetBase, allow = true)
     }
 
     fun clearAllowedRedirectPairs() {
         sessionAllowedRedirects.clear()
-        updateSettings { it.copy(allowedRedirectPairs = emptyMap()) }
-        showToast("Always-allowed redirect rules cleared")
+        sessionBlockedRedirects.clear()
+        redirectProtectionEngine.clearCaches()
+        updateSettings {
+            it.copy(
+                allowedRedirectPairs = emptyMap(),
+                blockedRedirectPairs = emptyMap(),
+                allowedRedirectDomains = emptyList(),
+                blockedRedirectDomains = emptyList()
+            )
+        }
     }
 
     private fun clearPendingRedirectsForTab(tabId: String) {
@@ -1086,11 +1215,18 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         val fromBase = adBlockEngine.extractHost(req.sourceUrl)?.let(adBlockEngine::extractBaseDomain)
         val toBase = adBlockEngine.extractHost(req.targetUrl)?.let(adBlockEngine::extractBaseDomain)
         if (!fromBase.isNullOrBlank() && !toBase.isNullOrBlank()) {
+            sessionBlockedRedirects[fromBase]?.remove(toBase)
             sessionAllowedRedirects.getOrPut(fromBase) { java.util.Collections.synchronizedSet(mutableSetOf()) }.add(toBase)
             updateSettings { s ->
-                val updated = s.allowedRedirectPairs.mapValues { it.value.toSet() }.toMutableMap()
-                updated[fromBase] = (updated[fromBase].orEmpty() + toBase)
-                s.copy(allowedRedirectPairs = updated)
+                val updatedAllowed = s.allowedRedirectPairs.mapValues { it.value.toSet() }.toMutableMap()
+                updatedAllowed[fromBase] = (updatedAllowed[fromBase].orEmpty() + toBase)
+                val updatedBlocked = s.blockedRedirectPairs.mapValues { it.value.toMutableSet() }.toMutableMap()
+                updatedBlocked[fromBase]?.remove(toBase)
+                if (updatedBlocked[fromBase]?.isEmpty() == true) updatedBlocked.remove(fromBase)
+                s.copy(
+                    allowedRedirectPairs = updatedAllowed,
+                    blockedRedirectPairs = updatedBlocked.mapValues { it.value.toSet() }
+                )
             }
         }
         redirectProtectionEngine.issueOneTimeApproval(req.tabId, req.targetUrl)
@@ -1107,7 +1243,23 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun blockPendingRedirect() {
         val req = _pendingRedirect.value ?: return
         redirectProtectionEngine.recordBlockedCooldown(req.tabId, req.targetUrl)
+        val fromBase = adBlockEngine.extractHost(req.sourceUrl)?.let(adBlockEngine::extractBaseDomain)
         val blockedBase = adBlockEngine.extractHost(req.targetUrl)?.let(adBlockEngine::extractBaseDomain)
+        if (!fromBase.isNullOrBlank() && !blockedBase.isNullOrBlank()) {
+            sessionAllowedRedirects[fromBase]?.remove(blockedBase)
+            sessionBlockedRedirects.getOrPut(fromBase) { java.util.Collections.synchronizedSet(mutableSetOf()) }.add(blockedBase)
+            updateSettings { s ->
+                val updatedBlocked = s.blockedRedirectPairs.mapValues { it.value.toSet() }.toMutableMap()
+                updatedBlocked[fromBase] = (updatedBlocked[fromBase].orEmpty() + blockedBase)
+                val updatedAllowed = s.allowedRedirectPairs.mapValues { it.value.toMutableSet() }.toMutableMap()
+                updatedAllowed[fromBase]?.remove(blockedBase)
+                if (updatedAllowed[fromBase]?.isEmpty() == true) updatedAllowed.remove(fromBase)
+                s.copy(
+                    blockedRedirectPairs = updatedBlocked,
+                    allowedRedirectPairs = updatedAllowed.mapValues { it.value.toSet() }
+                )
+            }
+        }
         val iter = pendingRedirectQueue.iterator()
         while (iter.hasNext()) {
             val queued = iter.next()
@@ -1118,7 +1270,6 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
         advanceRedirectQueue()
         _shieldsStats.update { it.copy(popupsBlocked = it.popupsBlocked + 1) }
-        showToast("Blocked redirect to ${req.targetDomain}")
     }
 
     private fun navigateAfterPermission(req: PendingRedirectRequest) {
@@ -1198,25 +1349,6 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteCredential(id: Long) {
         viewModelScope.launch { browserDao.deleteCredential(id) }
-    }
-
-    // In-app Player
-    fun launchPlayer(
-        title: String,
-        url: String,
-        headers: Map<String, String> = emptyMap(),
-        subtitles: List<SubtitleTrack> = emptyList()
-    ) {
-        _playerRequest.value = PlayerLaunchRequest(
-            title = title,
-            url = url,
-            headers = headers,
-            subtitles = subtitles
-        )
-    }
-
-    fun closePlayer() {
-        _playerRequest.value = null
     }
 
     // Watches checker & Vault PIN helpers

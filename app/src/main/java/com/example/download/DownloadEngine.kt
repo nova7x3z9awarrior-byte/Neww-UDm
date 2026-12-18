@@ -15,6 +15,7 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.example.browser.MediaExtractorEngine
 import com.example.data.local.DownloadChunkEntity
 import com.example.data.local.DownloadDao
 import com.example.data.local.DownloadEntity
@@ -267,6 +268,7 @@ class DownloadEngine(
             val item = downloadDao.getById(id) ?: return@launch
             if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED || item.status == DownloadStatus.MUXING) {
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED)
+                flushPersistedByteProgress(id)
             }
             scheduleNextFromQueue()
         }
@@ -279,8 +281,19 @@ class DownloadEngine(
                 .forEach {
                     activeJobs.remove(it.id)?.cancel()
                     downloadDao.updateStatus(it.id, DownloadStatus.PAUSED)
+                    flushPersistedByteProgress(it.id)
                 }
             syncForegroundService()
+        }
+    }
+
+    private suspend fun flushPersistedByteProgress(id: String) {
+        val chunks = downloadDao.getChunks(id)
+        val chunkBytes = chunks.sumOf { (it.currentByte - it.startByte).coerceAtLeast(0L) }
+        val partBytes = File(activeDir, "$id.part").takeIf { it.exists() }?.length() ?: 0L
+        val best = if (chunks.isNotEmpty()) chunkBytes else partBytes
+        if (best > 0L) {
+            downloadDao.updateDownloadedBytesOnly(id, best)
         }
     }
 
@@ -662,6 +675,7 @@ class DownloadEngine(
                 downloadId = item.id,
                 url = item.url,
                 headers = headers,
+                etag = probe.etag,
                 partFile = partFile,
                 totalBytes = totalBytes,
                 partsCount = effectiveParts,
@@ -675,6 +689,7 @@ class DownloadEngine(
                 downloadId = item.id,
                 url = item.url,
                 headers = headers,
+                etag = probe.etag,
                 partFile = partFile,
                 knownTotal = totalBytes,
                 acceptRanges = probe.acceptRanges,
@@ -692,6 +707,7 @@ class DownloadEngine(
         downloadId: String,
         url: String,
         headers: Map<String, String>,
+        etag: String,
         partFile: File,
         totalBytes: Long,
         partsCount: Int,
@@ -759,10 +775,11 @@ class DownloadEngine(
                 coroutineScope {
                     val workers = chunks.filter { !it.completed }.map { chunk ->
                         async {
-                            downloadChunkWithRetry(
+                                downloadChunkWithRetry(
                                 downloadId = downloadId,
                                 url = url,
                                 headers = headers,
+                                etag = etag,
                                 chunk = chunk,
                                 channel = channel,
                                 totalDownloaded = totalDownloaded,
@@ -789,6 +806,7 @@ class DownloadEngine(
         downloadId: String,
         url: String,
         headers: Map<String, String>,
+        etag: String,
         chunk: DownloadChunkEntity,
         channel: FileChannel,
         totalDownloaded: AtomicLong,
@@ -808,6 +826,9 @@ class DownloadEngine(
                 val reqBuilder = Request.Builder()
                     .url(url)
                     .header("Range", "bytes=$cursor-${chunk.endByte}")
+                if (etag.isNotBlank() && !etag.startsWith("W/")) {
+                    reqBuilder.header("If-Range", etag)
+                }
                 headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
 
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -885,6 +906,7 @@ class DownloadEngine(
         downloadId: String,
         url: String,
         headers: Map<String, String>,
+        etag: String,
         partFile: File,
         knownTotal: Long,
         acceptRanges: Boolean,
@@ -908,6 +930,9 @@ class DownloadEngine(
                 val reqBuilder = Request.Builder().url(url).get()
                 if (existingBytes > 0L && acceptRanges) {
                     reqBuilder.header("Range", "bytes=$existingBytes-")
+                    if (etag.isNotBlank() && !etag.startsWith("W/")) {
+                        reqBuilder.header("If-Range", etag)
+                    }
                 }
                 headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
 
@@ -1116,7 +1141,7 @@ class DownloadEngine(
                     val ranges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
                     val etag = resp.header("ETag") ?: ""
                     val disp = resp.header("Content-Disposition")
-                    val name = disp?.let { Regex("filename=\"?([^\";]+)\"?").find(it)?.groupValues?.getOrNull(1) }
+                    val name = parseContentDispositionFileName(disp)
                     val respMap = buildMap {
                         for (i in 0 until resp.headers.size) {
                             put(resp.headers.name(i), resp.headers.value(i))
@@ -1140,7 +1165,7 @@ class DownloadEngine(
                     ?: -1L
                 val acceptRanges = resp.code == 206 || resp.header("Accept-Ranges")?.contains("bytes", true) == true
                 val disp = resp.header("Content-Disposition")
-                val name = disp?.let { Regex("filename=\"?([^\";]+)\"?").find(it)?.groupValues?.getOrNull(1) }
+                val name = parseContentDispositionFileName(disp)
                 val respMap = buildMap {
                     for (i in 0 until resp.headers.size) {
                         put(resp.headers.name(i), resp.headers.value(i))
@@ -1149,6 +1174,15 @@ class DownloadEngine(
                 ProbeResult(total, acceptRanges, resp.header("ETag") ?: "", name, respMap)
             }
         }.getOrDefault(ProbeResult(-1L, false, "", null))
+    }
+
+    private fun parseContentDispositionFileName(disposition: String?): String? {
+        if (disposition.isNullOrBlank()) return null
+        val rfc5987 = Regex("filename\\*=UTF-8''([^;]+)", RegexOption.IGNORE_CASE).find(disposition)?.groupValues?.getOrNull(1)
+        if (!rfc5987.isNullOrBlank()) {
+            return runCatching { URLDecoder.decode(rfc5987.trim(), "UTF-8") }.getOrDefault(rfc5987.trim())
+        }
+        return Regex("filename=\"?([^\";]+)\"?", RegexOption.IGNORE_CASE).find(disposition)?.groupValues?.getOrNull(1)?.trim()
     }
 
     fun isCurrentlyOnMeteredNetwork(): Boolean {
@@ -1302,7 +1336,7 @@ class DownloadEngine(
             if (isHls) return "Video"
             val ext = fileName.substringAfterLast('.', "").lowercase()
             return when (ext) {
-                "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "3gp", "ts", "m3u8", "mpd" -> "Video"
+                "mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "3gp", "wmv", "ts", "m2ts", "ogv", "mpeg", "mpg", "m3u8", "mpd" -> "Video"
                 "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "wma" -> "Audio"
                 "jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "heic" -> "Images"
                 "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub", "srt", "vtt" -> "Documents"
@@ -1357,26 +1391,73 @@ class DownloadEngine(
             }
         }
 
-        fun inferFileName(url: String, isHls: Boolean): String {
-            val fromPath = runCatching {
-                URI(url).path?.substringAfterLast('/')?.takeIf { it.isNotBlank() && it.contains('.') }
+        fun inferFileName(
+            url: String,
+            isHls: Boolean,
+            pageUrl: String = "",
+            titleHint: String = ""
+        ): String {
+            val fromQuery = runCatching {
+                val q = URI(url).rawQuery ?: return@runCatching null
+                val keys = setOf("filename", "file", "name", "title", "dl", "response-content-disposition")
+                for (pair in q.split('&')) {
+                    val eq = pair.indexOf('=')
+                    if (eq <= 0) continue
+                    val k = pair.substring(0, eq).lowercase()
+                    if (k !in keys) continue
+                    val rawVal = URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim()
+                    val dispMatch = Regex("filename\\*?=(?:UTF-8''|\"?)([^\";]+)", RegexOption.IGNORE_CASE).find(rawVal)
+                    val candidate = (dispMatch?.groupValues?.getOrNull(1) ?: rawVal)
+                        .substringAfterLast('/')
+                        .trim('"', '\'', ' ')
+                    if (candidate.isNotBlank() && candidate.contains('.')) {
+                        return@runCatching candidate
+                    }
+                }
+                null
             }.getOrNull()
-            if (!fromPath.isNullOrBlank()) {
-                return if (isHls && fromPath.endsWith(".m3u8", true)) {
-                    fromPath.replace(".m3u8", ".mp4", true)
-                } else fromPath
+
+            val fromPath = runCatching {
+                val seg = URI(url).path?.substringAfterLast('/') ?: ""
+                val decoded = runCatching { URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
+                decoded.takeIf { it.isNotBlank() && it.contains('.') }
+            }.getOrNull()
+
+            val chosen = fromQuery ?: fromPath
+            if (!chosen.isNullOrBlank() && !MediaExtractorEngine.isGenericOrRandomFileName(chosen)) {
+                return if (isHls && (chosen.endsWith(".m3u8", true) || chosen.endsWith(".mpd", true))) {
+                    chosen.replace(Regex("\\.(m3u8|mpd)$", RegexOption.IGNORE_CASE), ".mp4")
+                } else chosen
             }
+
+            if (titleHint.isNotBlank() || pageUrl.isNotBlank() || !chosen.isNullOrBlank()) {
+                val smart = MediaExtractorEngine.resolveSmartMediaFileName(
+                    mediaUrl = url,
+                    pageUrl = pageUrl,
+                    titleHint = titleHint,
+                    format = if (isHls) "HLS" else chosen?.substringAfterLast('.', "")?.uppercase().orEmpty()
+                )
+                if (!MediaExtractorEngine.isGenericOrRandomFileName(smart)) return smart
+            }
+
             return if (isHls) "stream_${System.currentTimeMillis() % 100000}.mp4"
             else "download_${System.currentTimeMillis() % 100000}.bin"
         }
 
         fun guessMimeType(fileName: String): String {
             val ext = fileName.substringAfterLast('.', "").lowercase()
-            return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+            return runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull() ?: when (ext) {
                 "mp4", "m4v" -> "video/mp4"
-                "ts" -> "video/mp2t"
+                "ts", "m2ts" -> "video/mp2t"
                 "mkv" -> "video/x-matroska"
                 "webm" -> "video/webm"
+                "mov" -> "video/quicktime"
+                "avi" -> "video/x-msvideo"
+                "flv" -> "video/x-flv"
+                "3gp" -> "video/3gpp"
+                "wmv" -> "video/x-ms-wmv"
+                "ogv" -> "video/ogg"
+                "mpeg", "mpg" -> "video/mpeg"
                 "mp3" -> "audio/mpeg"
                 "aac" -> "audio/aac"
                 "m4a" -> "audio/mp4"

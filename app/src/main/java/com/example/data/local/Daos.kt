@@ -45,6 +45,9 @@ interface DownloadDao {
     @Query("UPDATE downloads SET status = :status, speedBytesPerSec = 0, errorMessage = :error WHERE id = :id")
     suspend fun updateStatus(id: String, status: DownloadStatus, error: String = "")
 
+    @Query("UPDATE downloads SET downloadedBytes = :downloadedBytes, speedBytesPerSec = 0 WHERE id = :id")
+    suspend fun updateDownloadedBytesOnly(id: String, downloadedBytes: Long)
+
     @Query("UPDATE downloads SET url = :newUrl, headersJson = :headersJson, isHls = :isHls, mimeType = :mimeType, status = :status, errorMessage = '' WHERE id = :id")
     suspend fun refreshUrl(id: String, newUrl: String, headersJson: String, isHls: Boolean, mimeType: String, status: DownloadStatus)
 

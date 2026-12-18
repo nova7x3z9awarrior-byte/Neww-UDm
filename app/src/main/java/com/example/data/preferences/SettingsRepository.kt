@@ -133,6 +133,9 @@ data class UdmSettings(
     val filterLists: List<FilterListConfig> = DEFAULT_FILTER_LISTS,
     val allowedSites: List<String> = emptyList(),
     val allowedRedirectPairs: Map<String, Set<String>> = emptyMap(),
+    val blockedRedirectPairs: Map<String, Set<String>> = emptyMap(),
+    val allowedRedirectDomains: List<String> = emptyList(),
+    val blockedRedirectDomains: List<String> = emptyList(),
     val popupPolicy: PopupPolicy = PopupPolicy.ASK_ME,
     val blockPopups: Boolean = true,
 
@@ -306,6 +309,13 @@ class SettingsRepository(private val context: Context) {
                 put(src, JSONArray(targets.toList()))
             }
         })
+        obj.put("blockedRedirectPairs", JSONObject().apply {
+            s.blockedRedirectPairs.forEach { (src, targets) ->
+                put(src, JSONArray(targets.toList()))
+            }
+        })
+        obj.put("allowedRedirectDomains", JSONArray(s.allowedRedirectDomains))
+        obj.put("blockedRedirectDomains", JSONArray(s.blockedRedirectDomains))
         obj.put("popupPolicy", s.popupPolicy.name)
         obj.put("blockPopups", s.blockPopups)
         obj.put("hideSmallFilesInFindVideos", s.hideSmallFilesInFindVideos)
@@ -406,8 +416,8 @@ class SettingsRepository(private val context: Context) {
                 }
             } else d.filterLists
 
-            val decodedRedirectPairs = buildMap<String, Set<String>> {
-                val pairsObj = o.optJSONObject("allowedRedirectPairs")
+            fun decodeRedirectPairsMap(key: String): Map<String, Set<String>> = buildMap {
+                val pairsObj = o.optJSONObject(key)
                 if (pairsObj != null) {
                     val keys = pairsObj.keys()
                     while (keys.hasNext()) {
@@ -424,6 +434,21 @@ class SettingsRepository(private val context: Context) {
                     }
                 }
             }
+
+            fun decodeStringList(key: String): List<String> = buildList {
+                val arr = o.optJSONArray(key)
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val v = arr.optString(i).trim().lowercase()
+                        if (v.isNotEmpty()) add(v)
+                    }
+                }
+            }
+
+            val decodedRedirectPairs = decodeRedirectPairsMap("allowedRedirectPairs")
+            val decodedBlockedRedirectPairs = decodeRedirectPairsMap("blockedRedirectPairs")
+            val decodedAllowedRedirectDomains = decodeStringList("allowedRedirectDomains")
+            val decodedBlockedRedirectDomains = decodeStringList("blockedRedirectDomains")
 
             d.copy(
                 updateFrequency = o.optString("updateFrequency", d.updateFrequency),
@@ -458,6 +483,9 @@ class SettingsRepository(private val context: Context) {
                 filterLists = decodedFilterLists,
                 allowedSites = allowed,
                 allowedRedirectPairs = decodedRedirectPairs,
+                blockedRedirectPairs = decodedBlockedRedirectPairs,
+                allowedRedirectDomains = decodedAllowedRedirectDomains,
+                blockedRedirectDomains = decodedBlockedRedirectDomains,
                 popupPolicy = runCatching { PopupPolicy.valueOf(o.optString("popupPolicy")) }.getOrDefault(d.popupPolicy),
                 blockPopups = o.optBoolean("blockPopups", d.blockPopups),
                 hideSmallFilesInFindVideos = o.optBoolean("hideSmallFilesInFindVideos", d.hideSmallFilesInFindVideos),

@@ -109,7 +109,6 @@ import com.example.ui.components.UdmSwitch
 import com.example.ui.components.dotMatrixBackground
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
-import java.io.File
 
 @Composable
 fun TransfersScreen(
@@ -815,21 +814,22 @@ private fun TransferItemCard(
     val leftMeta = if (settings.downloadPageStyle == DownloadPageStyle.COMPACT) {
         when (item.status) {
             DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
-            DownloadStatus.DOWNLOADING -> "${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
+            DownloadStatus.DOWNLOADING -> "$pct% • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
             DownloadStatus.MUXING -> "Converting to MP4..."
             DownloadStatus.QUEUED -> "Queued (${item.partsCount} parts)"
             DownloadStatus.ERROR -> item.errorMessage.ifBlank { "Error • Tap menu to Refresh link" }
-            DownloadStatus.PAUSED -> if (item.errorMessage.isNotBlank()) item.errorMessage else "Paused"
+            DownloadStatus.PAUSED -> if (item.errorMessage.isNotBlank()) item.errorMessage else "Paused ($pct%)"
         }
     } else {
         val tot = if (item.totalBytes > 0L) formatBytes(item.totalBytes) else "?"
+        val sizeWithPct = if (item.totalBytes > 0L) "${formatBytes(item.downloadedBytes)} / $tot ($pct%)" else formatBytes(item.downloadedBytes)
         when (item.status) {
             DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
-            DownloadStatus.DOWNLOADING -> "${formatBytes(item.downloadedBytes)} / $tot • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
+            DownloadStatus.DOWNLOADING -> "$sizeWithPct • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
             DownloadStatus.MUXING -> "${formatBytes(item.downloadedBytes)} • Muxing MP4"
-            DownloadStatus.QUEUED -> "${formatBytes(item.downloadedBytes)} / $tot • Queued"
+            DownloadStatus.QUEUED -> "$sizeWithPct • Queued"
             DownloadStatus.ERROR -> item.errorMessage.ifBlank { "Failed • Tap Refresh link" }
-            DownloadStatus.PAUSED -> "${formatBytes(item.downloadedBytes)} / $tot • Paused"
+            DownloadStatus.PAUSED -> "$sizeWithPct • Paused"
         }
     }
 
@@ -939,19 +939,20 @@ private fun TransferItemCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "$pct%",
-                    style = UdmMonoTextStyle,
-                    color = when {
-                        isDownloading -> p.accent
-                        isFinished -> p.textPrimary
-                        isError -> p.danger
-                        else -> p.textSecondary
-                    },
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                if (item.status != DownloadStatus.DOWNLOADING) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "$pct%",
+                        style = UdmMonoTextStyle,
+                        color = when {
+                            isFinished -> p.textPrimary
+                            isError -> p.danger
+                            else -> p.textSecondary
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }
@@ -1125,15 +1126,6 @@ fun UdmDialogShell(
 private fun openCompletedItem(context: Context, viewModel: UdmViewModel, item: DownloadEntity) {
     if (item.status != DownloadStatus.FINISHED) {
         viewModel.showToast("Download not finished yet")
-        return
-    }
-    if (item.mimeType.startsWith("video/") || item.mimeType.startsWith("audio/")) {
-        val playUrl = when {
-            item.localPath.isNotBlank() && File(item.localPath).exists() -> android.net.Uri.fromFile(File(item.localPath)).toString()
-            item.contentUri.isNotBlank() -> item.contentUri
-            else -> item.url
-        }
-        viewModel.launchPlayer(item.fileName, playUrl)
         return
     }
     val intent = viewModel.downloadEngine.openFileIntent(item)

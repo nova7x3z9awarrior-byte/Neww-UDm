@@ -138,8 +138,9 @@ class AdBlockEngine(
     private val verdictCacheLock = Any()
 
     private val mediaSafeExtensions = listOf(
-        ".mp4", ".m3u8", ".mpd", ".mkv", ".webm", ".ts", ".m4s",
-        ".mp3", ".aac", ".m4a", ".ogg", ".flac", ".wav", ".vtt", ".srt", ".ass", ".ttml"
+        ".mp4", ".m3u8", ".mpd", ".mkv", ".webm", ".ts", ".m4s", ".init", ".key",
+        ".cmfv", ".cmfa", ".f4v", ".m2ts", ".mov", ".m4v", ".avi", ".flv", ".ogv", ".wmv",
+        ".mp3", ".aac", ".m4a", ".ogg", ".opus", ".flac", ".wav", ".vtt", ".srt", ".ass", ".ttml"
     )
 
     private val downloadSafeExtensions = listOf(
@@ -504,6 +505,11 @@ class AdBlockEngine(
             "||hilltopads.net^", "||admaven.com^", "||onclicka.com^", "||galaksion.com^",
             "||richads.com^", "||adcash.com^", "||evadav.com^", "||rollerads.com^",
             "||mondiad.com^", "||getadmiral.com^", "||blockadblock.com^",
+            "||popmyads.com^", "||popundertotal.com^", "||onclickmax.com^", "||onclickalgo.com^",
+            "||clksite.com^", "||usrpubtrk.com^", "||trafficstars.com^", "||adspyglass.com^",
+            "||a-ads.com^", "||bidvertiser.com^", "||octoclick.com^", "||megapu.sh^",
+            "||propush.me^", "||notix.io^", "||notifysrv.com^", "||zeropark.com^",
+            "||voluumtrk.com^", "||los-pollos.com^", "||chaturbate.com^\$popup,third-party",
             "/pop.js", "/popunder", "/popup.js", "/inpage.js", "/interstitial.js",
             "/vignette.js", "/underpop.js", "/popads.js", "/popcash.js", "/adsterra.js",
             "/monetag.js", "/apu.php", "/afu.php", "/ntfc.php", "/invoke.js",
@@ -582,7 +588,8 @@ class AdBlockEngine(
         val annoy = target.getValue(LIST_UBLOCK_ANNOYANCES)
         listOf(
             "||sumome.com^", "||optinmonster.com^", "||privy.com^", "||hellobar.com^",
-            "##.newsletter-popup", "##[class*=\"exit-intent\"]", "##[class*=\"app-upsell\"]"
+            "##.newsletter-popup", "##[class*=\"exit-intent\"]", "##[class*=\"app-upsell\"]",
+            "##[class*=\"vpn-banner\"]", "##[class*=\"offer-banner\"]", "##[class*=\"promo-popup\"]"
         ).forEach { parseRuleLine(it, LIST_UBLOCK_ANNOYANCES, annoy) }
     }
 
@@ -1102,14 +1109,23 @@ class AdBlockEngine(
 
         val lower = requestUrl.lowercase()
         val pathOnly = lower.substringBefore('?')
-        if (mediaSafeExtensions.any { pathOnly.endsWith(it) }) {
+        val hasExplicitAdEndpoint = lower.contains("/pagead/") || lower.contains("/aclk?") ||
+            lower.contains("googlesyndication") || lower.contains("doubleclick") ||
+            lower.contains("imasdk.googleapis.com") || lower.contains("adservice.google.") ||
+            lower.contains("vast_tag=") || lower.contains("/vast") || lower.contains("/vmap")
+
+        if (!hasExplicitAdEndpoint && mediaSafeExtensions.any { pathOnly.endsWith(it) }) {
+            return BlockVerdict.ALLOW
+        }
+        if (!hasExplicitAdEndpoint && resourceType == ResourceType.MEDIA) {
             return BlockVerdict.ALLOW
         }
 
         val host = extractHost(requestUrl) ?: return BlockVerdict.ALLOW
-        val hasExplicitAdEndpoint = lower.contains("/pagead/") || lower.contains("/aclk?") ||
-            lower.contains("googlesyndication") || lower.contains("doubleclick") ||
-            lower.contains("imasdk.googleapis.com") || lower.contains("adservice.google.")
+        if (!hasExplicitAdEndpoint && isLikelyVideoStreamOrPlayerEmbed(lower, pathOnly, resourceType)) {
+            val streamHostUnsafe = isKnownExplicitAdHostInBuckets(host)
+            if (!streamHostUnsafe) return BlockVerdict.ALLOW
+        }
 
         if (!hasExplicitAdEndpoint && isCompatProtectedUrl(requestUrl)) {
             return BlockVerdict.ALLOW
@@ -1152,6 +1168,33 @@ class AdBlockEngine(
             verdictCache[cacheKey] = verdict
         }
         return verdict
+    }
+
+    private fun isLikelyVideoStreamOrPlayerEmbed(lowerUrl: String, pathOnly: String, resourceType: ResourceType): Boolean {
+        if (adAttribParams.any { p -> lowerUrl.contains("$p=") }) return false
+        if (resourceType == ResourceType.MEDIA) return true
+        if (lowerUrl.contains("videoplayback") || lowerUrl.contains("mime=video") || lowerUrl.contains("mime=audio") ||
+            pathOnly.contains("/hls/") || pathOnly.contains("/dash/") ||
+            pathOnly.contains("/manifest") || pathOnly.contains("/playlist") ||
+            pathOnly.endsWith("/master.txt") || pathOnly.contains("/chunk") || pathOnly.contains("/seg-")
+        ) {
+            return true
+        }
+        if (resourceType == ResourceType.SUBDOCUMENT &&
+            (pathOnly.contains("/embed") || pathOnly.contains("/player") || pathOnly.startsWith("/e/") || pathOnly.contains("/e/") || pathOnly.contains("/v/"))
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isKnownExplicitAdHostInBuckets(host: String): Boolean {
+        val buckets = snapshotRef.get().buckets
+        for (listId in listOf(LIST_UBLOCK_BADWARE, LIST_UBLOCK_FILTERS, LIST_EASYLIST, LIST_ADGUARD_MOBILE)) {
+            val b = buckets[listId] ?: continue
+            if (matchesDomainSet(host, b.domains) || matchesDomainSet(host, b.thirdPartyDomains)) return true
+        }
+        return false
     }
 
     private fun evaluateRequestUncached(
@@ -1233,7 +1276,9 @@ class AdBlockEngine(
                 resourceType == ResourceType.DOCUMENT
         }
 
-        if (isThirdParty && heuristicTypes &&
+        val pathOnly = lower.substringBefore('?')
+        val skipHeuristicForPlayerOrStream = isLikelyVideoStreamOrPlayerEmbed(lower, pathOnly, resourceType)
+        if (isThirdParty && heuristicTypes && !skipHeuristicForPlayerOrStream &&
             (enabledLists.contains(LIST_UBLOCK_FILTERS) || enabledLists.contains(LIST_UBLOCK_BADWARE))
         ) {
             val threat = assessThreat(
@@ -1241,7 +1286,12 @@ class AdBlockEngine(
                 pageUrl = if (normalizedPageHost.isNotBlank()) "https://$normalizedPageHost/" else null,
                 enabledLists = enabledLists
             )
-            val threshold = if (protectionMode == ProtectionMode.STRICT) 40 else 70
+            // Keep SUBDOCUMENT threshold higher so mirror video iframe embeds don't falsely fail
+            val threshold = when {
+                resourceType == ResourceType.SUBDOCUMENT -> 85
+                protectionMode == ProtectionMode.STRICT -> 45
+                else -> 70
+            }
             if (threat.score >= threshold) {
                 return BlockVerdict.BLOCK_POPUP
             }
@@ -1755,7 +1805,7 @@ class AdBlockEngine(
         }
 
         if (selectors.isEmpty()) return ""
-        return selectors.take(400).joinToString(", ") +
+        return selectors.take(1500).joinToString(", ") +
             " { display: none !important; visibility: hidden !important; width: 0 !important; height: 0 !important; min-height: 0 !important; max-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; pointer-events: none !important; }"
     }
 
@@ -1900,9 +1950,9 @@ class AdBlockEngine(
         const val LIST_PETER_LOWE = "peter_lowe"
         const val LIST_UBLOCK_ANNOYANCES = "ublock_annoyances"
 
-        private const val CACHE_FORMAT_VERSION = 2
-        private const val MAX_VERDICT_CACHE_ENTRIES = 2048
-        private const val MAX_REMOTE_RULES_PER_LIST = 6_000
+        private const val CACHE_FORMAT_VERSION = 3
+        private const val MAX_VERDICT_CACHE_ENTRIES = 4096
+        private const val MAX_REMOTE_RULES_PER_LIST = 45_000
         private const val SYNC_INTERVAL_MS = 24L * 60L * 60L * 1000L
         private val BARE_TAG_SELECTOR_REGEX = Regex("^[a-zA-Z*]+$")
 
@@ -1917,7 +1967,8 @@ class AdBlockEngine(
             ),
             LIST_UBLOCK_FILTERS to listOf(
                 "https://ublockorigin.github.io/uAssets/filters/filters.txt",
-                "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssetsCDN@main/filters/filters.min.txt"
+                "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssetsCDN@main/filters/filters.min.txt",
+                "https://ublockorigin.github.io/uAssets/filters/filters-general.txt"
             ),
             LIST_UBLOCK_PRIVACY to listOf(
                 "https://ublockorigin.github.io/uAssets/filters/privacy.txt",
@@ -1925,7 +1976,8 @@ class AdBlockEngine(
             ),
             LIST_UBLOCK_BADWARE to listOf(
                 "https://ublockorigin.github.io/uAssets/filters/badware.txt",
-                "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssetsCDN@main/filters/badware.txt"
+                "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssetsCDN@main/filters/badware.txt",
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/popup.txt"
             ),
             LIST_UBLOCK_UNBREAK to listOf(
                 "https://ublockorigin.github.io/uAssets/filters/unbreak.txt",
@@ -1936,18 +1988,21 @@ class AdBlockEngine(
                 "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssetsCDN@main/filters/quick-fixes.txt"
             ),
             LIST_HAGEZI_PRO to listOf(
-                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt"
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt",
+                "https://small.oisd.nl/"
             ),
             LIST_ADGUARD_MOBILE to listOf(
                 "https://filters.adtidy.org/android/filters/2.txt",
-                "https://filters.adtidy.org/extension/ublock/filters/11.txt"
+                "https://filters.adtidy.org/extension/ublock/filters/11.txt",
+                "https://filters.adtidy.org/extension/ublock/filters/14.txt"
             ),
             LIST_PETER_LOWE to listOf(
                 "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0"
             ),
             LIST_UBLOCK_ANNOYANCES to listOf(
                 "https://ublockorigin.github.io/uAssets/filters/annoyances.txt",
-                "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssetsCDN@main/filters/annoyances.txt"
+                "https://cdn.jsdelivr.net/gh/uBlockOrigin/uAssetsCDN@main/filters/annoyances.txt",
+                "https://ublockorigin.github.io/uAssets/filters/annoyances-overlays.txt"
             )
         )
 
@@ -2084,18 +2139,22 @@ class AdBlockEngine(
                     }
 
                     function isHijackPopupUrl(urlStr, activeGesture) {
+                        if (!urlStr || urlStr === 'about:blank' || /^\s*javascript:/i.test(urlStr)) return true;
                         var abs = resolveAbsUrl(urlStr);
                         if (!abs || abs === 'about:blank' || abs.indexOf('javascript:') === 0) return true;
+                        if (/(accounts\.google\.|login\.microsoftonline|appleid\.apple|stripe\.com|paypal\.com|paypalobjects\.com|razorpay\.com|adyen\.com|klarna\.com|auth|login|oauth|sso|checkout|payment)/i.test(abs)) {
+                            return false;
+                        }
                         if (adHostRe.test(abs) || adUrlPatternRe.test(abs)) return true;
                         if (!activeGesture) return true;
                         var tap = window.__udmLastTap;
                         var age = Date.now() - (tap ? tap.ts : 0);
                         var pageHost = getHost(location.href);
                         var targetHost = getHost(abs);
+                        if (!tap || age > 2000 || tap.tapType !== 'link') {
+                            return true;
+                        }
                         if (targetHost && !isSameBaseDomain(targetHost, pageHost)) {
-                            if (!tap || age > 2000 || tap.tapType !== 'link') {
-                                return true;
-                            }
                             if (tap.host && isSameBaseDomain(tap.host, pageHost)) {
                                 // First-party wrapper link (e.g. search /url? or redirect link) opening target on user gesture
                                 return false;
@@ -2103,6 +2162,8 @@ class AdBlockEngine(
                             if (!tap.host || !isSameBaseDomain(targetHost, tap.host)) {
                                 return true;
                             }
+                        } else if (!matchesCurrentLinkTap(abs)) {
+                            return true;
                         }
                         return false;
                     }
@@ -2112,11 +2173,18 @@ class AdBlockEngine(
                         var orig = win.__udmOrigOpen || win.open;
                         win.__udmOrigOpen = orig;
                         var safeOpen = function(u, n, f) {
-                            var urlStr = u ? String(u) : '';
+                            var rawStr = (u === undefined || u === null) ? '' : String(u).trim();
+                            if (!rawStr || rawStr === 'about:blank' || /^\s*javascript:/i.test(rawStr)) {
+                                if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
+                                    window.UDMBridge.onPopupAttempt('about:blank', false);
+                                }
+                                return createDummyWindow();
+                            }
+                            var absUrl = resolveAbsUrl(rawStr);
                             var activeGesture = !!(navigator.userActivation && navigator.userActivation.isActive);
-                            var hijack = isHijackPopupUrl(urlStr, activeGesture);
+                            var hijack = isHijackPopupUrl(rawStr, activeGesture);
                             if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
-                                window.UDMBridge.onPopupAttempt(resolveAbsUrl(urlStr), activeGesture && !hijack);
+                                window.UDMBridge.onPopupAttempt(absUrl, activeGesture && !hijack);
                                 return createDummyWindow();
                             }
                             if (!hijack && orig) {
@@ -2193,26 +2261,33 @@ class AdBlockEngine(
                     function isTransparentOverlayEl(el, vw, vh) {
                         if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return false;
                         try {
-                            if (el.closest && el.closest('button, [role="button"], nav, header, footer, form')) return false;
+                            if (el.closest && el.closest('nav, header, footer, form')) return false;
                             var st = getComputedStyle(el);
                             if (st.display === 'none' || st.pointerEvents === 'none') return false;
                             if (st.position !== 'fixed' && st.position !== 'absolute') return false;
-                            var isTransparent = parseFloat(st.opacity || '1') <= 0.06 ||
-                                st.backgroundColor === 'rgba(0, 0, 0, 0)' ||
+                            var bgMatch = String(st.backgroundColor || '').match(/rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)/i);
+                            var bgAlpha = bgMatch ? parseFloat(bgMatch[1]) : (st.backgroundColor === 'transparent' ? 0 : 1);
+                            var isTransparent = parseFloat(st.opacity || '1') <= 0.14 ||
+                                bgAlpha <= 0.12 ||
                                 st.backgroundColor === 'transparent';
                             if (!isTransparent) return false;
                             if ((el.textContent || '').trim().length > 0) return false;
-                            if (el.querySelector('img, video, svg, input, button, select')) return false;
+                            if (el.querySelector('img, video, svg, input, select')) return false;
                             var href0 = el.tagName === 'A' ? (el.href || el.getAttribute('href') || '') : '';
                             if (href0) {
                                 if (adHostRe.test(href0) || adUrlPatternRe.test(href0)) return true;
-                                if (isSameBaseDomain(getHost(href0), getHost(location.href))) return false;
+                                var hrefHost = getHost(href0);
+                                if (hrefHost && isSameBaseDomain(hrefHost, getHost(location.href))) return false;
                             }
                             var rect = el.getBoundingClientRect();
-                            var bigCover = rect.width >= vw * 0.50 && rect.height >= vh * 0.40;
-                            var overVideo = el.parentElement && el.parentElement.querySelector('video, iframe') &&
-                                rect.width >= 160 && rect.height >= 120 && el.tagName !== 'A';
-                            return bigCover || !!overVideo;
+                            var bigCover = rect.width >= vw * 0.45 && rect.height >= vh * 0.35;
+                            var wrap = el.parentElement;
+                            var parentWrap = wrap && wrap.parentElement;
+                            var nearPlayer = (wrap && wrap.querySelector('video, iframe')) ||
+                                (parentWrap && parentWrap.querySelector('video, iframe'));
+                            var overVideo = !!nearPlayer && rect.width >= 140 && rect.height >= 90 &&
+                                (el.tagName !== 'BUTTON' || !!href0);
+                            return bigCover || overVideo || !!(href0 && rect.width >= 180 && rect.height >= 120);
                         } catch (e) {
                             return false;
                         }
@@ -2262,8 +2337,9 @@ class AdBlockEngine(
                             var vw = window.innerWidth || 360;
                             var vh = window.innerHeight || 640;
                             var el = e.target;
-                            var x = typeof e.clientX === 'number' ? e.clientX : -1;
-                            var y = typeof e.clientY === 'number' ? e.clientY : -1;
+                            var clientPt = (e.touches && e.touches[0]) ? e.touches[0] : e;
+                            var x = typeof clientPt.clientX === 'number' ? clientPt.clientX : -1;
+                            var y = typeof clientPt.clientY === 'number' ? clientPt.clientY : -1;
 
                             if (x >= 0 && y >= 0 && document.elementsFromPoint) {
                                 var stack = document.elementsFromPoint(x, y) || [];
@@ -2272,6 +2348,7 @@ class AdBlockEngine(
                                     if (isTransparentOverlayEl(layer, vw, vh)) {
                                         layer.style.setProperty('display', 'none', 'important');
                                         layer.style.setProperty('pointer-events', 'none', 'important');
+                                        try { if (layer.tagName === 'A') layer.removeAttribute('href'); } catch (ae) {}
                                     } else {
                                         el = layer;
                                         break;
@@ -2287,6 +2364,21 @@ class AdBlockEngine(
                             var btn = found.btn;
                             var rawHref = anchor ? (anchor.getAttribute('href') || '') : '';
                             var absHref = anchor ? (anchor.href || '') : '';
+                            if (anchor && /^https?:\/\//i.test(absHref)) {
+                                if (e.type === 'pointerdown' || e.type === 'mousedown' || e.type === 'touchstart') {
+                                    anchor.__udmOrigHref = absHref;
+                                } else if (e.type === 'click' && anchor.__udmOrigHref) {
+                                    var origH = getHost(anchor.__udmOrigHref);
+                                    var nowH = getHost(absHref);
+                                    if (origH && nowH && !isSameBaseDomain(origH, nowH)) {
+                                        anchor.href = anchor.__udmOrigHref;
+                                        if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
+                                            window.UDMBridge.onPopupAttempt(absHref, false);
+                                        }
+                                        absHref = anchor.__udmOrigHref;
+                                    }
+                                }
+                            }
                             var isRealHttpLink = !!(anchor && /^https?:\/\//i.test(absHref) && rawHref !== '#' && !rawHref.startsWith('#') && !/^javascript:/i.test(rawHref));
                             if (isRealHttpLink && (adHostRe.test(absHref) || adUrlPatternRe.test(absHref))) {
                                 isRealHttpLink = false;
@@ -2347,7 +2439,14 @@ class AdBlockEngine(
                     function inRange(len, min, max) { return len >= min && len <= max; }
 
                     origAddListener.call(document, 'pointerdown', recordAndCleanTap, true);
+                    origAddListener.call(document, 'mousedown', recordAndCleanTap, true);
+                    origAddListener.call(document, 'touchstart', recordAndCleanTap, { capture: true, passive: true });
                     origAddListener.call(document, 'click', recordAndCleanTap, true);
+                    origAddListener.call(document, 'pointerup', function() {
+                        try {
+                            setTimeout(function() { if (window.__udmSweepAdSpaces) window.__udmSweepAdSpaces(); }, 180);
+                        } catch (e) {}
+                    }, true);
 
                     // 3b. Report JS location.assign / location.replace initiation to native RedirectProtectionEngine
                     function reportJsNav(urlStr, method, activeGesture) {
@@ -2391,17 +2490,24 @@ class AdBlockEngine(
                     HTMLAnchorElement.prototype.click = function() {
                         try {
                             var href = this.href || this.getAttribute('href') || '';
+                            var absHref = href ? resolveAbsUrl(href) : '';
                             var activeGesture = !!(navigator.userActivation && navigator.userActivation.isActive);
-                            var isAdTarget = adHostRe.test(href) || adUrlPatternRe.test(href);
+                            var isAdTarget = adHostRe.test(absHref) || adUrlPatternRe.test(absHref);
                             var isUnsolicitedCrossSite = !activeGesture && href && (!this.isConnected || !isSameBaseDomain(getHost(href), getHost(location.href)));
                             var tgtHost = href ? getHost(href) : '';
                             var isCrossOrigin = !!(tgtHost && !isSameBaseDomain(tgtHost, getHost(location.href)));
                             var isDisconnectedHijack = !this.isConnected && isCrossOrigin && !matchesCurrentLinkTap(href);
-                            if (isAdTarget || isUnsolicitedCrossSite || isDisconnectedHijack) {
-                                if (window.UDMBridge && window.UDMBridge.onPopupAttempt && href) {
-                                    window.UDMBridge.onPopupAttempt(resolveAbsUrl(href), false);
+                            var isAuthTarget = /(accounts\.google\.|login\.microsoftonline|appleid\.apple|stripe\.com|paypal\.com|paypalobjects\.com|razorpay\.com|adyen\.com|auth|login|oauth|sso|checkout|payment)/i.test(absHref);
+                            var isTargetBlankHijack = (this.target === '_blank' || !this.isConnected) && !matchesCurrentLinkTap(absHref) && !isAuthTarget;
+                            var isCrossSiteSyntheticHijack = isCrossOrigin && !matchesCurrentLinkTap(absHref) && !isAuthTarget && !this.hasAttribute('download');
+                            if (isAdTarget || isUnsolicitedCrossSite || isDisconnectedHijack || isTargetBlankHijack || isCrossSiteSyntheticHijack) {
+                                if (window.UDMBridge && window.UDMBridge.onPopupAttempt && absHref && !this.hasAttribute('download')) {
+                                    window.UDMBridge.onPopupAttempt(absHref, false);
+                                    return;
                                 }
-                                return;
+                                if (isAdTarget || isDisconnectedHijack || isTargetBlankHijack || isCrossSiteSyntheticHijack) {
+                                    return;
+                                }
                             }
                         } catch (e) {}
                         return origAnchorClick.apply(this, arguments);
@@ -2412,13 +2518,17 @@ class AdBlockEngine(
                         try {
                             if (evt && (evt.type === 'click' || evt.type === 'mousedown') && this && this.tagName === 'A') {
                                 var href = this.href || this.getAttribute('href') || '';
+                                var absHref = href ? resolveAbsUrl(href) : '';
                                 var activeGesture = !!(navigator.userActivation && navigator.userActivation.isActive);
                                 var tgtHost = href ? getHost(href) : '';
                                 var isCrossOrigin = !!(tgtHost && !isSameBaseDomain(tgtHost, getHost(location.href)));
+                                var isAuthTarget = /(accounts\.google\.|login\.microsoftonline|appleid\.apple|stripe\.com|paypal\.com|razorpay\.com|auth|login|oauth|sso|checkout|payment)/i.test(absHref);
                                 var isDisconnectedHijack = !this.isConnected && isCrossOrigin && !matchesCurrentLinkTap(href);
-                                if (href && (adHostRe.test(href) || adUrlPatternRe.test(href) || isDisconnectedHijack || (!activeGesture && !this.isConnected && isCrossOrigin))) {
+                                var isTargetBlankHijack = (this.target === '_blank' || !this.isConnected) && !matchesCurrentLinkTap(absHref) && !isAuthTarget;
+                                var isCrossSiteSyntheticHijack = isCrossOrigin && !matchesCurrentLinkTap(absHref) && !isAuthTarget && !this.hasAttribute('download');
+                                if (href && (adHostRe.test(absHref) || adUrlPatternRe.test(absHref) || isDisconnectedHijack || isTargetBlankHijack || isCrossSiteSyntheticHijack || (!activeGesture && !this.isConnected && isCrossOrigin))) {
                                     if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
-                                        window.UDMBridge.onPopupAttempt(resolveAbsUrl(href), false);
+                                        window.UDMBridge.onPopupAttempt(absHref, false);
                                     }
                                     return false;
                                 }
@@ -2426,6 +2536,9 @@ class AdBlockEngine(
                         } catch (e) {}
                         return origDispatch.apply(this, arguments);
                     };
+                    try {
+                        Object.defineProperty(window, 'puShown', { configurable: true, get: function(){ return true; }, set: function(){} });
+                    } catch (gErr) {}
 
                     // 5. Block push-ad service workers (ntfc.php, monetag, push scripts)
                     if (navigator.serviceWorker && navigator.serviceWorker.register) {
@@ -2450,16 +2563,37 @@ class AdBlockEngine(
                                 var absAct = act ? resolveAbsUrl(act) : '';
                                 var actHost = absAct ? getHost(absAct) : '';
                                 var activeG = !!(navigator.userActivation && navigator.userActivation.isActive);
+                                var isAuthForm = /(accounts\.google\.|stripe\.com|paypal\.com|razorpay\.com|adyen\.com|auth|login|oauth|sso|checkout|payment)/i.test(absAct);
                                 if (absAct) reportJsNav(absAct, 'form_submit', activeG);
                                 if (absAct && (adHostRe.test(absAct) || adUrlPatternRe.test(absAct) ||
-                                    (!activeG && actHost && !isSameBaseDomain(actHost, getHost(location.href)) &&
-                                    !/(accounts\.google\.|stripe\.com|paypal\.com|razorpay\.com|adyen\.com|auth|login|oauth|sso|checkout|payment)/i.test(absAct)))) {
+                                    ((this.target === '_blank' || !activeG) && actHost && !isSameBaseDomain(actHost, getHost(location.href)) && !isAuthForm))) {
+                                    if (this.target === '_blank' && window.UDMBridge && window.UDMBridge.onPopupAttempt) {
+                                        window.UDMBridge.onPopupAttempt(absAct, false);
+                                    }
                                     return;
                                 }
                             } catch (e) {}
                             return origFormSubmit.apply(this, arguments);
                         };
                     }
+
+                    try {
+                        if (window.Element && Element.prototype.attachShadow && !window.__udmShadowHooked) {
+                            window.__udmShadowHooked = true;
+                            window.__udmShadowHosts = window.__udmShadowHosts || [];
+                            var origAttachShadow = Element.prototype.attachShadow;
+                            Element.prototype.attachShadow = function(init) {
+                                var sr = origAttachShadow.call(this, init);
+                                try {
+                                    window.__udmShadowHosts.push({ host: this, shadow: sr });
+                                    setTimeout(function() {
+                                        try { if (window.__udmSweepAdSpaces) window.__udmSweepAdSpaces(); } catch (se) {}
+                                    }, 120);
+                                } catch (trackErr) {}
+                                return sr;
+                            };
+                        }
+                    } catch (shErr) {}
 
                     var domGuard = new MutationObserver(function(muts) {
                         try {
@@ -2623,7 +2757,7 @@ class AdBlockEngine(
                             var vw = window.innerWidth || 360;
                             var vh = window.innerHeight || 640;
                             var candidates = document.querySelectorAll('a[target="_blank"], a[href*="zoneid"], a[href*="afu.php"], a[href*="apu.php"], div[style*="fixed"], div[style*="z-index"], ins[style*="fixed"], [class*="popup-overlay"], [class*="popunder"]');
-                            var limit = Math.min(candidates.length, 80);
+                            var limit = Math.min(candidates.length, 100);
                             for (var k = 0; k < limit; k++) {
                                 var el = candidates[k];
                                 if (el.classList.contains('udm-collapsed-ad')) continue;
@@ -2635,20 +2769,139 @@ class AdBlockEngine(
                                 var st = getComputedStyle(el);
                                 if (st.position !== 'fixed' && st.position !== 'absolute') continue;
                                 var z = parseInt(st.zIndex, 10);
-                                if (isNaN(z) || z < 5) continue;
-                                var isTransparent = parseFloat(st.opacity || '1') <= 0.06 ||
-                                    st.backgroundColor === 'rgba(0, 0, 0, 0)' ||
+                                if (isNaN(z) || z < 2) continue;
+                                var bgMatch = String(st.backgroundColor || '').match(/rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*([0-9.]+)\s*\)/i);
+                                var bgAlpha = bgMatch ? parseFloat(bgMatch[1]) : (st.backgroundColor === 'transparent' ? 0 : 1);
+                                var isTransparent = parseFloat(st.opacity || '1') <= 0.14 ||
+                                    bgAlpha <= 0.12 ||
                                     st.backgroundColor === 'transparent';
                                 if (!isTransparent || hasRealMediaOrText(el)) continue;
 
                                 var rect = el.getBoundingClientRect();
-                                var coversViewport = st.position === 'fixed' && z >= 100 && rect.width >= vw * 0.7 && rect.height >= vh * 0.6;
-                                var coversMediaSibling = st.position === 'absolute' && rect.width > 120 && rect.height > 120 &&
-                                    el.parentElement && el.parentElement.querySelector('img, picture, video, a[href]') &&
-                                    el.children.length === 0 && !el.querySelector('img, video');
+                                var coversViewport = st.position === 'fixed' && z >= 50 && rect.width >= vw * 0.65 && rect.height >= vh * 0.55;
+                                var wrap = el.parentElement;
+                                var nearPlayer = (wrap && wrap.querySelector('img, picture, video, iframe')) ||
+                                    (wrap && wrap.parentElement && wrap.parentElement.querySelector('video, iframe'));
+                                var coversMediaSibling = st.position === 'absolute' && rect.width >= 120 && rect.height >= 90 &&
+                                    !!nearPlayer && el.children.length === 0 && !el.querySelector('img, video');
 
                                 if (coversViewport || coversMediaSibling) {
                                     collapseNode(el);
+                                }
+                            }
+                        } catch (e) {}
+                    }
+
+                    function sweepFloatingOfferCards() {
+                        try {
+                            var vw = window.innerWidth || 360;
+                            var vh = window.innerHeight || 640;
+                            var pushSelectors = '[class*="in-page-push"], [id*="in-page-push"], [class*="inpagepush"], [class*="notix"], [id*="notix"], [class*="propush"], [id*="propush"], [class*="monetag"], [id*="monetag"], [class*="rollerads"], [id*="rollerads"], [class*="evadav"], [id*="evadav"], [id*="ipp-"], [class*="ipp-"], [class*="vpn-banner"], [class*="offer-banner"], [class*="promo-popup"]';
+                            var explicitPush = document.querySelectorAll(pushSelectors);
+                            for (var pIdx = 0; pIdx < explicitPush.length; pIdx++) {
+                                var pe = explicitPush[pIdx];
+                                if (!pe.querySelector('video, audio, input, form')) {
+                                    collapseNode(pe);
+                                    collapseEmptyParents(pe);
+                                }
+                            }
+
+                            var offerRe = /(a special offer for you|today.?s best deal|tap to see today|tap to claim|claim your reward|enable push notifications|allow notifications to continue|special offer.{0,30}get started|use vpn|vpn to watch|watch anything|streaming\s*&\s*video|install vpn|free vpn|fast vpn|recommended vpn|download vpn|turbo download|you have \d+ (new )?message|unread message|system warning|browser update required|clean your phone|tap to watch|unlock hd|exclusive deal|install our app|download faster)/i;
+                            var consentRe = /(cookie|consent|gdpr|privacy preference|manage cookies|accept all)/i;
+
+                            function hasCloseTrigger(root) {
+                                try {
+                                    if (!root || !root.querySelectorAll) return false;
+                                    var btns = root.querySelectorAll('button, span, div, a, i, svg');
+                                    var cap = Math.min(btns.length, 32);
+                                    for (var b = 0; b < cap; b++) {
+                                        var bn = btns[b];
+                                        var ar = ((bn.getAttribute && (bn.getAttribute('aria-label') || bn.getAttribute('class'))) || '');
+                                        if (/close|dismiss/i.test(ar)) return true;
+                                        var bTxt = (bn.textContent || '').trim();
+                                        if (/^[×✕✖x]$/i.test(bTxt)) return true;
+                                    }
+                                } catch (e) {}
+                                return false;
+                            }
+
+                            function checkOfferContainer(el, textSource) {
+                                if (!el || (el.classList && el.classList.contains('udm-collapsed-ad'))) return false;
+                                if (el.tagName === 'HEADER' || el.tagName === 'NAV' || el.tagName === 'FOOTER' || el.tagName === 'MAIN' || el.tagName === 'FORM') return false;
+                                if (el.querySelector && el.querySelector('video, audio, input, textarea, select, form')) return false;
+                                var txt = (textSource || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                                if (txt.length < 6 || txt.length > 320 || consentRe.test(txt)) return false;
+                                if (offerRe.test(txt)) return true;
+                                var st = getComputedStyle(el);
+                                var isFixedCard = st.position === 'fixed';
+                                if (!isFixedCard) return false;
+                                var rect = el.getBoundingClientRect();
+                                var nearEdge = rect.bottom >= vh * 0.50 || rect.top <= vh * 0.35;
+                                if (!nearEdge || rect.height < 40 || rect.height > vh * 0.45 || rect.width < vw * 0.42) return false;
+                                if (hasCloseTrigger(el)) {
+                                    var hasBlankLink = !!(el.querySelector && el.querySelector('a[target="_blank"]'));
+                                    var hasAdMarkup = adHostRe.test(el.innerHTML || '');
+                                    var hasPromoWord = /(vpn|streaming|offer|deal|get started|install|download now|claim|bonus|prize|notification|reward|gift|promo)/i.test(txt);
+                                    if (hasBlankLink || hasAdMarkup || hasPromoWord) return true;
+                                }
+                                return false;
+                            }
+
+                            // 1. Regular DOM fixed/sticky nodes (including lower z-index or auto z-index fixed cards)
+                            var promoNodes = document.querySelectorAll('div, aside, section, ins');
+                            var maxCheck = Math.min(promoNodes.length, 360);
+                            for (var m = 0; m < maxCheck; m++) {
+                                var el = promoNodes[m];
+                                if (el.classList.contains('udm-collapsed-ad')) continue;
+                                var st = getComputedStyle(el);
+                                if (st.position !== 'fixed' && st.position !== 'sticky') continue;
+                                var z = parseInt(st.zIndex, 10);
+                                if (st.position === 'sticky' && (isNaN(z) || z < 10)) continue;
+                                var rect = el.getBoundingClientRect();
+                                if (rect.height <= 0 || rect.height > vh * 0.72 || rect.width < vw * 0.42) continue;
+                                if (checkOfferContainer(el, null)) {
+                                    collapseNode(el);
+                                    collapseEmptyParents(el);
+                                }
+                            }
+
+                            // 2. Open and tracked Shadow DOM hosts (catches monetag / in-page push widgets hidden inside shadowRoot)
+                            var checkedShadows = [];
+                            if (window.__udmShadowHosts && window.__udmShadowHosts.length) {
+                                for (var sIdx = 0; sIdx < window.__udmShadowHosts.length; sIdx++) {
+                                    checkedShadows.push(window.__udmShadowHosts[sIdx]);
+                                }
+                            }
+                            if (document.body && document.body.children) {
+                                for (var bIdx = 0; bIdx < document.body.children.length; bIdx++) {
+                                    var child = document.body.children[bIdx];
+                                    if (child && child.shadowRoot) {
+                                        checkedShadows.push({ host: child, shadow: child.shadowRoot });
+                                    }
+                                }
+                            }
+                            for (var sh = 0; sh < checkedShadows.length; sh++) {
+                                var pair = checkedShadows[sh];
+                                if (!pair || !pair.host || !pair.shadow) continue;
+                                var hostEl = pair.host;
+                                if (hostEl.classList && hostEl.classList.contains('udm-collapsed-ad')) continue;
+                                var shTxt = (pair.shadow.textContent || '').replace(/\s+/g, ' ').trim();
+                                if (!shTxt || shTxt.length > 340 || consentRe.test(shTxt)) continue;
+                                if (pair.shadow.querySelector && pair.shadow.querySelector('video, audio, input, form')) continue;
+                                var shMatches = offerRe.test(shTxt);
+                                if (!shMatches && hasCloseTrigger(pair.shadow)) {
+                                    var hostRect = hostEl.getBoundingClientRect();
+                                    var shadowBox = pair.shadow.querySelector ? pair.shadow.querySelector('div, aside, section') : null;
+                                    var boxFixed = shadowBox ? getComputedStyle(shadowBox).position === 'fixed' : false;
+                                    var shHtml = pair.shadow.innerHTML || '';
+                                    if ((boxFixed || (hostRect.height > 40 && hostRect.height < vh * 0.45)) &&
+                                        (/(vpn|streaming|offer|deal|get started|install|claim|reward|notification|watch|gift|promo)/i.test(shTxt) || adHostRe.test(shHtml))) {
+                                        shMatches = true;
+                                    }
+                                }
+                                if (shMatches) {
+                                    collapseNode(hostEl);
+                                    try { hostEl.remove(); } catch (remErr) {}
                                 }
                             }
                         } catch (e) {}
@@ -2680,20 +2933,26 @@ class AdBlockEngine(
                                 collapseEmptyParents(slots[j]);
                             }
                             sweepClickHijackOverlays();
+                            sweepFloatingOfferCards();
                         } catch (e) {}
                     }
 
+                    window.__udmSweepAdSpaces = sweepAdSpaces;
                     sweepAdSpaces();
 
                     if (!window.__udmCosmeticApplied) {
                         window.__udmCosmeticApplied = true;
+                        setTimeout(sweepAdSpaces, 250);
+                        setTimeout(sweepAdSpaces, 650);
+                        setTimeout(sweepAdSpaces, 1400);
+                        setTimeout(sweepAdSpaces, 2800);
                         var sweepTimer = null;
                         var obs = new MutationObserver(function(muts) {
                             if (sweepTimer || !muts || muts.length === 0) return;
                             sweepTimer = setTimeout(function() {
                                 sweepTimer = null;
                                 sweepAdSpaces();
-                            }, 480);
+                            }, 280);
                         });
                         if (document.documentElement) {
                             obs.observe(document.documentElement, { childList: true, subtree: true });

@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,9 +33,11 @@ import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Palette
@@ -87,7 +90,6 @@ import com.example.ui.components.BentoCard
 import com.example.ui.components.HairlineDivider
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
-import com.example.ui.transfers.UdmDialogShell
 import com.example.ui.transfers.formatBytes
 import kotlinx.coroutines.launch
 
@@ -118,6 +120,7 @@ fun SettingsScreen(
         SettingsPage.BROWSER_GENERAL -> BrowserGeneralPage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER) }
         SettingsPage.BROWSER_POPUPS -> BrowserPopupsPage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER) }
         SettingsPage.BROWSER_FILTER_LISTS -> FilterListsPage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER_POPUPS) }
+        SettingsPage.BROWSER_REDIRECT_RULES -> RedirectRulesPage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER_POPUPS) }
         SettingsPage.BROWSER_MORE -> BrowserMorePage(settings, viewModel) { viewModel.setSettingsPage(SettingsPage.BROWSER) }
         SettingsPage.MAIN -> MainSettingsList(viewModel, settings, transfers, modifier)
     }
@@ -134,7 +137,7 @@ private fun MainSettingsList(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var searchQuery by remember { mutableStateOf("") }
-    var activeModalId by remember { mutableStateOf<String?>(null) }
+    var expandedSettingId by remember { mutableStateOf<String?>(null) }
 
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         viewModel.updateSettings { it.copy(notificationsEnabled = granted) }
@@ -148,7 +151,6 @@ private fun MainSettingsList(
                     context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
                 }
                 viewModel.updateSettings { it.copy(lastBackupLabel = "Just now") }
-                viewModel.showToast("Backup exported")
             }
         }
     }
@@ -210,6 +212,7 @@ private fun MainSettingsList(
             SettingGroupMeta(
                 "Network and power",
                 listOf(
+                    SettingRowMeta("cloudflare_dns", "Cloudflare DNS (1.1.1.1)", Icons.Rounded.Language, if (settings.cloudflareDns) "Enabled" else "Off"),
                     SettingRowMeta("network", "Network", Icons.Rounded.Wifi, settings.networkMode),
                     SettingRowMeta("power", "Power", Icons.Rounded.BatteryChargingFull, "Pause below ${settings.pauseBelowBatteryPct}%")
                 )
@@ -286,45 +289,100 @@ private fun MainSettingsList(
                                 Column {
                                     group.items.forEachIndexed { idx, item ->
                                         if (idx > 0) HairlineDivider()
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable {
-                                                    when (item.id) {
-                                                        "appearance" -> viewModel.setSettingsPage(SettingsPage.APPEARANCE)
-                                                        "browser" -> viewModel.setSettingsPage(SettingsPage.BROWSER)
-                                                        else -> activeModalId = item.id
-                                                    }
-                                                }
-                                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                                                .testTag("setting_row_${item.id}"),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.weight(1f),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(32.dp)
-                                                        .clip(RoundedCornerShape(10.dp))
-                                                        .background(p.surface2)
-                                                        .border(1.dp, p.borderSubtle, RoundedCornerShape(10.dp)),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(item.icon, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(16.dp))
-                                                }
-                                                Text(item.label, color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (item.id == "cloudflare_dns") {
+                                            Box(modifier = Modifier.testTag("setting_switch_cloudflare_dns")) {
+                                                SwitchSettingRow(
+                                                    title = "Cloudflare DNS (1.1.1.1)",
+                                                    subtitle = "Resolves download hosts & page queries over encrypted 1.1.1.1 DoH",
+                                                    checked = settings.cloudflareDns,
+                                                    onToggle = { next -> viewModel.updateSettings { it.copy(cloudflareDns = next) } }
+                                                )
                                             }
+                                        } else {
+                                            val isNavPage = item.id == "appearance" || item.id == "browser"
+                                            val isExpanded = expandedSettingId == item.id
                                             Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        when (item.id) {
+                                                            "appearance" -> viewModel.setSettingsPage(SettingsPage.APPEARANCE)
+                                                            "browser" -> viewModel.setSettingsPage(SettingsPage.BROWSER)
+                                                            else -> expandedSettingId = if (isExpanded) null else item.id
+                                                        }
+                                                    }
+                                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                                                    .testTag("setting_row_${item.id}"),
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                modifier = Modifier.padding(start = 8.dp)
+                                                horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
-                                                Text(item.value, color = p.textSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(16.dp))
+                                                Row(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(32.dp)
+                                                            .clip(RoundedCornerShape(10.dp))
+                                                            .background(if (isExpanded) p.accentSoft else p.surface2)
+                                                            .border(1.dp, if (isExpanded) p.accent else p.borderSubtle, RoundedCornerShape(10.dp)),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Icon(
+                                                            item.icon,
+                                                            contentDescription = null,
+                                                            tint = if (isExpanded) p.accent else p.textPrimary,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                    Text(item.label, color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    modifier = Modifier.padding(start = 8.dp)
+                                                ) {
+                                                    Text(item.value, color = p.textSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Icon(
+                                                        imageVector = when {
+                                                            isNavPage -> Icons.Rounded.ChevronRight
+                                                            isExpanded -> Icons.Rounded.KeyboardArrowUp
+                                                            else -> Icons.Rounded.KeyboardArrowDown
+                                                        },
+                                                        contentDescription = null,
+                                                        tint = if (isExpanded) p.accent else p.textSecondary,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            AnimatedVisibility(visible = isExpanded) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(p.input)
+                                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    InlineSettingDetailPanel(
+                                                        id = item.id,
+                                                        settings = settings,
+                                                        transfers = transfers,
+                                                        viewModel = viewModel,
+                                                        onRequestNotifPermission = {
+                                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                                                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                                            ) {
+                                                                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                                            } else {
+                                                                viewModel.updateSettings { it.copy(notificationsEnabled = !it.notificationsEnabled) }
+                                                            }
+                                                        },
+                                                        onExportBackup = { exportBackupLauncher.launch("udm-backup.json") },
+                                                        onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -336,114 +394,84 @@ private fun MainSettingsList(
             }
         }
     }
-
-    activeModalId?.let { id ->
-        SettingDetailModal(
-            id = id,
-            settings = settings,
-            transfers = transfers,
-            viewModel = viewModel,
-            onDismiss = { activeModalId = null },
-            onRequestNotifPermission = {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    viewModel.updateSettings { it.copy(notificationsEnabled = !it.notificationsEnabled) }
-                }
-            },
-            onExportBackup = { exportBackupLauncher.launch("udm-backup.json") },
-            onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) }
-        )
-    }
 }
 
 @Composable
-private fun SettingDetailModal(
+private fun InlineSettingDetailPanel(
     id: String,
     settings: UdmSettings,
     transfers: List<DownloadEntity>,
     viewModel: UdmViewModel,
-    onDismiss: () -> Unit,
     onRequestNotifPermission: () -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit
 ) {
     val p = LocalUdmPalette.current
     when (id) {
-        "about" -> UdmDialogShell("About UDM", "Version ${settings.appVersion} (Build ${settings.buildNumber})", Icons.Rounded.Info, onDismiss) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("App", color = p.textSecondary, fontSize = 12.sp)
-                        Text("UDM Universal Download Manager", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Version", color = p.textSecondary, fontSize = 12.sp)
-                        Text(settings.appVersion, style = UdmMonoTextStyle, color = p.accent, fontSize = 12.sp)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Engine", color = p.textSecondary, fontSize = 12.sp)
-                        Text("32-Part HTTP/S + HLS Muxer", style = UdmMonoTextStyle, color = p.textPrimary, fontSize = 12.sp)
-                    }
+        "about" -> {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("App", color = p.textSecondary, fontSize = 12.sp)
+                    Text("UDM Universal Download Manager", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Version", color = p.textSecondary, fontSize = 12.sp)
+                    Text("${settings.appVersion} (Build ${settings.buildNumber})", style = UdmMonoTextStyle, color = p.accent, fontSize = 12.sp)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Engine", color = p.textSecondary, fontSize = 12.sp)
+                    Text("32-Part HTTP/S + HLS Muxer", style = UdmMonoTextStyle, color = p.textPrimary, fontSize = 12.sp)
                 }
             }
         }
         "updates" -> {
             val opts = listOf("Checks daily", "Checks weekly", "Manual only")
-            UdmDialogShell("Updates", "Last checked: ${settings.lastCheckedUpdates}", Icons.Rounded.Download, onDismiss) {
-                opts.forEach { o ->
-                    val active = settings.updateFrequency == o
-                    BentoCard(
-                        shape = RoundedCornerShape(14.dp),
-                        backgroundColor = if (active) p.accentSoft else p.input,
-                        borderColor = if (active) p.accent else p.borderSubtle,
-                        onClick = { viewModel.updateSettings { it.copy(updateFrequency = o) }; onDismiss() },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(o, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
-                        }
+            Text("Last checked: ${settings.lastCheckedUpdates}", color = p.textSecondary, fontSize = 11.sp)
+            opts.forEach { o ->
+                val active = settings.updateFrequency == o
+                BentoCard(
+                    shape = RoundedCornerShape(14.dp),
+                    backgroundColor = if (active) p.accentSoft else p.surface,
+                    borderColor = if (active) p.accent else p.borderSubtle,
+                    onClick = { viewModel.updateSettings { it.copy(updateFrequency = o) } },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(o, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
                     }
                 }
-            Button(
-                    onClick = {
-                        viewModel.refreshFilterListsNow()
-                        onDismiss()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Check for updates now", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
             }
+            Button(
+                onClick = { viewModel.refreshFilterListsNow() },
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Check for updates now", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
         }
         "stats" -> {
             val finishedNow = transfers.count { it.status == DownloadStatus.FINISHED }
             val activeSpeed = transfers.filter { it.status == DownloadStatus.DOWNLOADING }.sumOf { it.speedBytesPerSec }
-            UdmDialogShell("Stats", "Your downloads, by volume & speed", Icons.Rounded.GridView, onDismiss) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StatBox("TOTAL", formatBytes(settings.totalDownloadedBytes), p.accent, Modifier.weight(1f))
-                    StatBox("COMPLETED", maxOf(settings.completedCount, finishedNow).toString(), p.textPrimary, Modifier.weight(1f))
-                    StatBox("LIVE SPEED", if (activeSpeed > 0) "${activeSpeed / (1024 * 1024)} MB/s" else "0 MB/s", p.textPrimary, Modifier.weight(1f))
-                }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatBox("TOTAL", formatBytes(settings.totalDownloadedBytes), p.accent, Modifier.weight(1f))
+                StatBox("COMPLETED", maxOf(settings.completedCount, finishedNow).toString(), p.textPrimary, Modifier.weight(1f))
+                StatBox("LIVE SPEED", if (activeSpeed > 0) "${activeSpeed / (1024 * 1024)} MB/s" else "0 MB/s", p.textPrimary, Modifier.weight(1f))
             }
         }
-        "tips" -> UdmDialogShell("Tips", "Guides to what UDM can do", Icons.Rounded.Lightbulb, onDismiss) {
+        "tips" -> {
             TipBox("32-Part Acceleration", "Supports up to 32 simultaneous byte-range connections and concurrent HLS segment muxing.")
             TipBox("Refresh Expired Links", "If a download fails with HTTP 403/410, use Refresh link in the card menu to resume from saved bytes.")
-            TipBox("Ad & Redirect Shield", "Built-in AdBlock removes ads/trackers and prompts above the footer before external redirects.")
+            TipBox("Ad & Redirect Shield", "Built-in AdBlock removes ads/trackers and blocks or learns redirects automatically.")
         }
-        "assistant" -> UdmDialogShell("Assistant", "${settings.assistantMode} · ${if (settings.assistantEnabled) "On" else "Off"}", Icons.Rounded.AutoAwesome, onDismiss) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+        "assistant" -> {
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 SwitchSettingRow("Enable smart filename helper", "Clean up extracted media titles and extensions locally.", settings.assistantEnabled) { v ->
                     viewModel.updateSettings { it.copy(assistantEnabled = v) }
                 }
             }
         }
-        "notifications" -> UdmDialogShell("Notifications", if (settings.notificationsEnabled) "On" else "Off", Icons.Rounded.Notifications, onDismiss) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+        "notifications" -> {
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 Column {
                     SwitchSettingRow("Allow notifications", null, settings.notificationsEnabled) { onRequestNotifPermission() }
                     HairlineDivider()
@@ -457,8 +485,9 @@ private fun SettingDetailModal(
                 }
             }
         }
-        "backup" -> UdmDialogShell("Backup and restore", "Last backup: ${settings.lastBackupLabel}", Icons.Rounded.Upload, onDismiss) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+        "backup" -> {
+            Text("Last backup: ${settings.lastBackupLabel}", color = p.textSecondary, fontSize = 11.sp)
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 SwitchSettingRow("Include downloads list", null, settings.backupIncludeDownloads) { v ->
                     viewModel.updateSettings { it.copy(backupIncludeDownloads = v) }
                 }
@@ -478,8 +507,8 @@ private fun SettingDetailModal(
                 ) { Text("Restore", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
         }
-        "search_sources" -> UdmDialogShell("Search sources", "${settings.searchSources.count { it.enabled }} of ${settings.searchSources.size} enabled", Icons.Rounded.Search, onDismiss) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+        "search_sources" -> {
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 Column {
                     settings.searchSources.forEachIndexed { idx, src ->
                         if (idx > 0) HairlineDivider()
@@ -492,8 +521,8 @@ private fun SettingDetailModal(
                 }
             }
         }
-        "auto_download" -> UdmDialogShell("Auto-download", if (settings.autoDownloadEnabled) "On" else "Off", Icons.Rounded.RssFeed, onDismiss) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+        "auto_download" -> {
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 Column {
                     SwitchSettingRow("Enable auto-download", null, settings.autoDownloadEnabled) { v ->
                         viewModel.updateSettings { it.copy(autoDownloadEnabled = v) }
@@ -507,32 +536,30 @@ private fun SettingDetailModal(
         }
         "subtitles" -> {
             val langs = listOf("English (EN)", "Urdu (UR)", "Spanish (ES)", "Arabic (AR)")
-            UdmDialogShell("Subtitles", "${if (settings.subtitlesEnabled) "On" else "Off"} · ${settings.subtitlesLanguage}", Icons.Rounded.ClosedCaption, onDismiss) {
-                BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
-                    SwitchSettingRow("Fetch subtitles automatically", null, settings.subtitlesEnabled) { v ->
-                        viewModel.updateSettings { it.copy(subtitlesEnabled = v) }
-                    }
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
+                SwitchSettingRow("Fetch subtitles automatically", null, settings.subtitlesEnabled) { v ->
+                    viewModel.updateSettings { it.copy(subtitlesEnabled = v) }
                 }
-                langs.chunked(2).forEach { pair ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        pair.forEach { l ->
-                            val active = settings.subtitlesLanguage == l
-                            BentoCard(
-                                shape = RoundedCornerShape(12.dp),
-                                backgroundColor = if (active) p.accentSoft else p.input,
-                                borderColor = if (active) p.accent else p.borderSubtle,
-                                onClick = { viewModel.updateSettings { it.copy(subtitlesLanguage = l) } },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text(l, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(12.dp))
-                            }
+            }
+            langs.chunked(2).forEach { pair ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    pair.forEach { l ->
+                        val active = settings.subtitlesLanguage == l
+                        BentoCard(
+                            shape = RoundedCornerShape(12.dp),
+                            backgroundColor = if (active) p.accentSoft else p.surface,
+                            borderColor = if (active) p.accent else p.borderSubtle,
+                            onClick = { viewModel.updateSettings { it.copy(subtitlesLanguage = l) } },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(l, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(12.dp))
                         }
                     }
                 }
             }
         }
-        "adding_finishing" -> UdmDialogShell("Adding and finishing", "${settings.partsCount} parts · ${settings.chunksPerPart} chunks", Icons.Rounded.CreateNewFolder, onDismiss) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+        "adding_finishing" -> {
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 Column(Modifier.padding(14.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Download parts (max 32)", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -556,7 +583,7 @@ private fun SettingDetailModal(
                     )
                 }
             }
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 SwitchSettingRow("Auto-retry failed parts", null, settings.autoRetry) { v ->
                     viewModel.updateSettings { it.copy(autoRetry = v) }
                 }
@@ -564,37 +591,35 @@ private fun SettingDetailModal(
         }
         "video_sites" -> {
             val quals = listOf("2160p", "1080p", "720p", "480p")
-            UdmDialogShell("Video sites", "${settings.videoSiteMode} · ${settings.videoSiteQuality}", Icons.Rounded.Videocam, onDismiss) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("Video", "Audio").forEach { m ->
-                        val active = settings.videoSiteMode == m
-                        BentoCard(
-                            shape = RoundedCornerShape(12.dp),
-                            backgroundColor = if (active) p.accentSoft else p.input,
-                            borderColor = if (active) p.accent else p.borderSubtle,
-                            onClick = { viewModel.updateSettings { it.copy(videoSiteMode = m) } },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
-                                Text(m, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Video", "Audio").forEach { m ->
+                    val active = settings.videoSiteMode == m
+                    BentoCard(
+                        shape = RoundedCornerShape(12.dp),
+                        backgroundColor = if (active) p.accentSoft else p.surface,
+                        borderColor = if (active) p.accent else p.borderSubtle,
+                        onClick = { viewModel.updateSettings { it.copy(videoSiteMode = m) } },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
+                            Text(m, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
-                quals.chunked(2).forEach { rowQ ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        rowQ.forEach { q ->
-                            val active = settings.videoSiteQuality == q
-                            BentoCard(
-                                shape = RoundedCornerShape(12.dp),
-                                backgroundColor = if (active) p.accentSoft else p.input,
-                                borderColor = if (active) p.accent else p.borderSubtle,
-                                onClick = { viewModel.updateSettings { it.copy(videoSiteQuality = q) } },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
-                                    Text(q, style = UdmMonoTextStyle, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                }
+            }
+            quals.chunked(2).forEach { rowQ ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rowQ.forEach { q ->
+                        val active = settings.videoSiteQuality == q
+                        BentoCard(
+                            shape = RoundedCornerShape(12.dp),
+                            backgroundColor = if (active) p.accentSoft else p.surface,
+                            borderColor = if (active) p.accent else p.borderSubtle,
+                            onClick = { viewModel.updateSettings { it.copy(videoSiteQuality = q) } },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
+                                Text(q, style = UdmMonoTextStyle, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -603,168 +628,158 @@ private fun SettingDetailModal(
         }
         "speed_slots" -> {
             val limits = listOf("Unlimited", "10 MB/s", "5 MB/s", "2 MB/s")
-            UdmDialogShell("Speed and slots", "${settings.speedLimitLabel} · ${settings.maxConcurrentDownloads} at a time", Icons.Rounded.Speed, onDismiss) {
-                limits.chunked(2).forEach { rowL ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        rowL.forEach { l ->
-                            val active = settings.speedLimitLabel == l
-                            BentoCard(
-                                shape = RoundedCornerShape(12.dp),
-                                backgroundColor = if (active) p.accentSoft else p.input,
-                                borderColor = if (active) p.accent else p.borderSubtle,
-                                onClick = {
-                                    val bps = SettingsRepository.parseSpeedLimitBytes(l)
-                                    viewModel.updateSettings { it.copy(speedLimitLabel = l, speedLimitBytesPerSec = bps) }
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
-                                    Text(l, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                }
+            limits.chunked(2).forEach { rowL ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rowL.forEach { l ->
+                        val active = settings.speedLimitLabel == l
+                        BentoCard(
+                            shape = RoundedCornerShape(12.dp),
+                            backgroundColor = if (active) p.accentSoft else p.surface,
+                            borderColor = if (active) p.accent else p.borderSubtle,
+                            onClick = {
+                                val bps = SettingsRepository.parseSpeedLimitBytes(l)
+                                viewModel.updateSettings { it.copy(speedLimitLabel = l, speedLimitBytesPerSec = bps) }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
+                                Text(l, color = if (active) p.textPrimary else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
                 }
-                BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
-                    Column(Modifier.padding(14.dp)) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Concurrent transfers", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            Text("${settings.maxConcurrentDownloads}", style = UdmMonoTextStyle, color = p.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-                        Slider(
-                            value = settings.maxConcurrentDownloads.toFloat(),
-                            onValueChange = { v -> viewModel.updateSettings { it.copy(maxConcurrentDownloads = v.toInt().coerceIn(1, 8)) } },
-                            valueRange = 1f..8f,
-                            colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent)
-                        )
+            }
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Concurrent transfers", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text("${settings.maxConcurrentDownloads}", style = UdmMonoTextStyle, color = p.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
+                    Slider(
+                        value = settings.maxConcurrentDownloads.toFloat(),
+                        onValueChange = { v -> viewModel.updateSettings { it.copy(maxConcurrentDownloads = v.toInt().coerceIn(1, 8)) } },
+                        valueRange = 1f..8f,
+                        colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent)
+                    )
                 }
             }
         }
         "storage" -> {
             val paths = listOf("Download/UDM", "Download/Media", "Download/Videos")
-            UdmDialogShell("Storage", settings.storagePath, Icons.Rounded.Folder, onDismiss) {
-                paths.forEach { path ->
-                    val active = settings.storagePath == path
-                    BentoCard(
-                        shape = RoundedCornerShape(14.dp),
-                        backgroundColor = if (active) p.accentSoft else p.input,
-                        borderColor = if (active) p.accent else p.borderSubtle,
-                        onClick = { viewModel.updateSettings { it.copy(storagePath = path) } },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(path, style = UdmMonoTextStyle, color = p.textPrimary, fontSize = 12.sp)
-                            if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
-                        }
+            paths.forEach { path ->
+                val active = settings.storagePath == path
+                BentoCard(
+                    shape = RoundedCornerShape(14.dp),
+                    backgroundColor = if (active) p.accentSoft else p.surface,
+                    borderColor = if (active) p.accent else p.borderSubtle,
+                    onClick = { viewModel.updateSettings { it.copy(storagePath = path) } },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(path, style = UdmMonoTextStyle, color = p.textPrimary, fontSize = 12.sp)
+                        if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
                     }
                 }
             }
         }
         "scheduling" -> {
-            var start by remember { mutableStateOf(settings.scheduleStartTime) }
-            var end by remember { mutableStateOf(settings.scheduleEndTime) }
-            UdmDialogShell("Scheduling", if (settings.schedulingEnabled) "$start – $end" else "Off", Icons.Rounded.Schedule, onDismiss) {
-                BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
-                    SwitchSettingRow("Enable download schedule", null, settings.schedulingEnabled) { v ->
-                        viewModel.updateSettings { it.copy(schedulingEnabled = v) }
-                    }
+            var start by remember(settings.scheduleStartTime) { mutableStateOf(settings.scheduleStartTime) }
+            var end by remember(settings.scheduleEndTime) { mutableStateOf(settings.scheduleEndTime) }
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
+                SwitchSettingRow("Enable download schedule", null, settings.schedulingEnabled) { v ->
+                    viewModel.updateSettings { it.copy(schedulingEnabled = v) }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = start, onValueChange = { start = it; viewModel.updateSettings { s -> s.copy(scheduleStartTime = it) } },
-                        label = { Text("Start (HH:MM)", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f),
-                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
-                    )
-                    OutlinedTextField(
-                        value = end, onValueChange = { end = it; viewModel.updateSettings { s -> s.copy(scheduleEndTime = it) } },
-                        label = { Text("End (HH:MM)", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f),
-                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
-                    )
-                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = start, onValueChange = { start = it; viewModel.updateSettings { s -> s.copy(scheduleStartTime = it) } },
+                    label = { Text("Start (HH:MM)", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f),
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
+                )
+                OutlinedTextField(
+                    value = end, onValueChange = { end = it; viewModel.updateSettings { s -> s.copy(scheduleEndTime = it) } },
+                    label = { Text("End (HH:MM)", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f),
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
+                )
             }
         }
         "watches" -> {
             var watchUrl by remember { mutableStateOf("") }
-            UdmDialogShell("Watches", if (settings.watchedUrls.isEmpty()) "None" else "${settings.watchedUrls.size} active", Icons.Rounded.CalendarToday, onDismiss) {
-                BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
-                    SwitchSettingRow("Clipboard link monitor", null, settings.clipboardWatch) { v ->
-                        viewModel.updateSettings { it.copy(clipboardWatch = v) }
-                    }
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
+                SwitchSettingRow("Clipboard link monitor", null, settings.clipboardWatch) { v ->
+                    viewModel.updateSettings { it.copy(clipboardWatch = v) }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = watchUrl, onValueChange = { watchUrl = it }, placeholder = { Text("Add URL watch...", fontSize = 12.sp) },
-                        singleLine = true, modifier = Modifier.weight(1f),
-                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
-                    )
-                    Button(
-                        onClick = {
-                            if (watchUrl.isNotBlank()) {
-                                viewModel.updateSettings { it.copy(watchedUrls = it.watchedUrls + watchUrl.trim()) }
-                                watchUrl = ""
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = watchUrl, onValueChange = { watchUrl = it }, placeholder = { Text("Add URL watch...", fontSize = 12.sp) },
+                    singleLine = true, modifier = Modifier.weight(1f),
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.borderSubtle, focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary)
+                )
+                Button(
+                    onClick = {
+                        if (watchUrl.isNotBlank()) {
+                            viewModel.updateSettings { it.copy(watchedUrls = it.watchedUrls + watchUrl.trim()) }
+                            watchUrl = ""
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("Add", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            }
+            settings.watchedUrls.forEach { w ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface2).padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(w, color = p.textPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Remove",
+                        tint = p.textSecondary,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(16.dp)
+                            .clickable {
+                                viewModel.updateSettings { it.copy(watchedUrls = it.watchedUrls - w) }
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text("Add", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                    )
                 }
-                settings.watchedUrls.forEach { w ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface2).padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(w, color = p.textPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        Icon(
-                            Icons.Rounded.Close,
-                            contentDescription = "Remove",
-                            tint = p.textSecondary,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(16.dp)
-                                .clickable {
-                                    viewModel.updateSettings { it.copy(watchedUrls = it.watchedUrls - w) }
-                                }
-                        )
-                    }
-                }
-                if (settings.watchedUrls.isNotEmpty()) {
-                    Button(
-                        onClick = { viewModel.checkWatchedUrlsNow() },
-                        colors = ButtonDefaults.buttonColors(containerColor = p.surface2, contentColor = p.accent),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("Check watched URLs now", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-                }
+            }
+            if (settings.watchedUrls.isNotEmpty()) {
+                Button(
+                    onClick = { viewModel.checkWatchedUrlsNow() },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.surface2, contentColor = p.accent),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Check watched URLs now", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
             }
         }
         "network" -> {
             val modes = listOf("Any network", "Wi-Fi only", "Unmetered only")
-            UdmDialogShell("Network", settings.networkMode, Icons.Rounded.Wifi, onDismiss) {
-                modes.forEach { m ->
-                    val active = settings.networkMode == m
-                    BentoCard(
-                        shape = RoundedCornerShape(14.dp),
-                        backgroundColor = if (active) p.accentSoft else p.input,
-                        borderColor = if (active) p.accent else p.borderSubtle,
-                        onClick = { viewModel.updateSettings { it.copy(networkMode = m) } },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(m, color = if (active) p.textPrimary else p.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                            if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                }
-                BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
-                    SwitchSettingRow("Warn on metered mobile data", null, settings.meteredWarning) { v ->
-                        viewModel.updateSettings { it.copy(meteredWarning = v) }
+            modes.forEach { m ->
+                val active = settings.networkMode == m
+                BentoCard(
+                    shape = RoundedCornerShape(14.dp),
+                    backgroundColor = if (active) p.accentSoft else p.surface,
+                    borderColor = if (active) p.accent else p.borderSubtle,
+                    onClick = { viewModel.updateSettings { it.copy(networkMode = m) } },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(m, color = if (active) p.textPrimary else p.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        if (active) Icon(Icons.Rounded.Check, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
                     }
                 }
             }
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
+                SwitchSettingRow("Warn on metered mobile data", null, settings.meteredWarning) { v ->
+                    viewModel.updateSettings { it.copy(meteredWarning = v) }
+                }
+            }
         }
-        "power" -> UdmDialogShell("Power", "Pause below ${settings.pauseBelowBatteryPct}%", Icons.Rounded.BatteryChargingFull, onDismiss) {
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+        "power" -> {
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 Column(Modifier.padding(14.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Pause transfers below battery", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
@@ -778,7 +793,7 @@ private fun SettingDetailModal(
                     )
                 }
             }
-            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input) {
+            BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 SwitchSettingRow("Download only while charging", null, settings.onlyWhenCharging) { v ->
                     viewModel.updateSettings { it.copy(onlyWhenCharging = v) }
                 }
@@ -790,7 +805,7 @@ private fun SettingDetailModal(
 @Composable
 private fun StatBox(label: String, value: String, valueColor: Color, modifier: Modifier = Modifier) {
     val p = LocalUdmPalette.current
-    BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input, modifier = modifier) {
+    BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface, modifier = modifier) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(label, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(4.dp))
@@ -802,7 +817,7 @@ private fun StatBox(label: String, value: String, valueColor: Color, modifier: M
 @Composable
 private fun TipBox(title: String, body: String) {
     val p = LocalUdmPalette.current
-    BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.input, modifier = Modifier.fillMaxWidth()) {
+    BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface, modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(title, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Text(body, color = p.textSecondary, fontSize = 12.sp)

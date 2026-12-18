@@ -77,6 +77,9 @@ class UdmApplication : Application() {
             }
         }
         appScope.launch {
+            if (android.os.Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+                return@launch
+            }
             val s = settingsRepository.getCurrent()
             if (!s.updateFrequency.equals("Manual only", ignoreCase = true)) {
                 val intervalMs = if (s.updateFrequency.equals("Checks weekly", ignoreCase = true)) {

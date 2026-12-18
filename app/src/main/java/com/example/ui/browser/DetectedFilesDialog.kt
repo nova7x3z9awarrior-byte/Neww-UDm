@@ -22,7 +22,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -57,9 +56,9 @@ fun DetectedFilesDialog(
     detectedItems: List<DetectedMediaItem>,
     settings: UdmSettings,
     isRefreshLinkMode: Boolean,
+    currentPageUrl: String = "",
     initialCategoryOverride: String? = null,
     onDismiss: () -> Unit,
-    onPreview: (DetectedMediaItem) -> Unit,
     onDownload: (DetectedMediaItem) -> Unit
 ) {
     val p = LocalUdmPalette.current
@@ -75,19 +74,27 @@ fun DetectedFilesDialog(
 
     fun passesSizeFilter(item: DetectedMediaItem): Boolean {
         if (!hideSmallFiles) return true
-        // Never hide HLS/DASH manifests with unknown size since playlists are stream indexes
+        // Never hide HLS/DASH manifests or direct Video/Audio streams with unknown size
         if ((item.isHls || item.isDash) && item.sizeBytes <= 0L) return true
-        if (item.sizeBytes <= 0L) return true
         return when (item.category) {
-            MediaCategory.VIDEO, MediaCategory.AUDIO -> item.sizeBytes >= minVideoAudioBytes
+            MediaCategory.VIDEO, MediaCategory.AUDIO -> item.sizeBytes <= 0L || item.sizeBytes >= minVideoAudioBytes
             MediaCategory.IMAGE -> item.sizeBytes >= minImageBytes
-            MediaCategory.OTHER -> item.sizeBytes >= minImageBytes
+            MediaCategory.OTHER -> item.sizeBytes <= 0L || item.sizeBytes >= minImageBytes
         }
     }
 
-    val sizeFiltered = remember(detectedItems, hideSmallFiles, minVideoAudioBytes) {
+    val currentPageKey = remember(currentPageUrl) {
+        com.example.browser.MediaExtractorEngine.normalizePageKey(currentPageUrl)
+    }
+
+    val sizeFiltered = remember(detectedItems, currentPageKey, hideSmallFiles, minVideoAudioBytes) {
         com.example.browser.MediaExtractorEngine.sortDetectedMedia(
-            detectedItems.filter(::passesSizeFilter)
+            detectedItems.filter { item ->
+                val matchesPage = currentPageKey.isBlank() ||
+                    item.pageUrl.isBlank() ||
+                    com.example.browser.MediaExtractorEngine.normalizePageKey(item.pageUrl) == currentPageKey
+                matchesPage && passesSizeFilter(item)
+            }
         )
     }
 
@@ -247,34 +254,15 @@ fun DetectedFilesDialog(
                                 )
                                 val sizeStr = if (item.sizeBytes > 0L) formatBytes(item.sizeBytes) else if (item.isHls) "Stream" else "Unknown size"
                                 val resPart = if (item.resolution.isNotBlank()) " • ${item.resolution}" else ""
+                                val activePart = if (item.isActiveStream) "Playing • " else ""
                                 Text(
-                                    text = "${item.format}$resPart • $sizeStr",
+                                    text = "$activePart${item.format}$resPart • $sizeStr",
                                     style = UdmMonoTextStyle,
-                                    color = p.textSecondary,
+                                    color = if (item.isActiveStream) p.accent else p.textSecondary,
                                     fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                            }
-
-                            if (item.category == MediaCategory.VIDEO || item.category == MediaCategory.AUDIO) {
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .size(34.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(p.surface2)
-                                        .border(1.dp, p.borderStrong, RoundedCornerShape(10.dp))
-                                        .clickable { onPreview(item) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PlayArrow,
-                                        contentDescription = "Preview stream",
-                                        tint = p.textPrimary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
                             }
 
                             Button(
