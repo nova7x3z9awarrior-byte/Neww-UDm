@@ -59,6 +59,49 @@ object DownloadPartStore {
     }
 
     /**
+     * Adaptively chooses an optimal connection count based on file size and user-configured max,
+     * avoiding wasted sockets on small files while scaling up to 32 for large transfers.
+     */
+    fun computeAdaptivePartCount(
+        totalBytes: Long,
+        configuredMax: Int,
+        minPartSizeBytes: Long = 256L * 1024L
+    ): Int {
+        val maxAllowed = configuredMax.coerceIn(1, MAX_TOTAL_PARTS)
+        if (totalBytes <= 0L || maxAllowed == 1) return 1
+        val sizeTierMax = when {
+            totalBytes <= 256L * 1024L -> 1
+            totalBytes <= 2L * 1024L * 1024L -> 2
+            totalBytes <= 8L * 1024L * 1024L -> 4
+            totalBytes <= 24L * 1024L * 1024L -> 8
+            totalBytes <= 64L * 1024L * 1024L -> 16
+            else -> MAX_TOTAL_PARTS
+        }
+        val byMinSlice = (totalBytes / minPartSizeBytes.coerceAtLeast(1L)).toInt().coerceAtLeast(1)
+        return minOf(maxAllowed, sizeTierMax, byMinSlice).coerceAtLeast(1)
+    }
+
+    /**
+     * Checks that every segment file exists, matches its expected length, and covers [0, totalBytes - 1]
+     * with zero gaps or overlaps.
+     */
+    fun validatePartsForAssembly(
+        partsDir: File,
+        chunks: List<DownloadChunkEntity>,
+        totalBytes: Long
+    ): Boolean {
+        val sorted = chunks.sortedBy { it.startByte }
+        if (!isValidPartition(sorted, totalBytes)) return false
+        for (chunk in sorted) {
+            val f = partFileInDir(partsDir, chunk.chunkIndex)
+            if (!f.exists() || f.length() != expectedLength(chunk)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
      * Verifies whether a saved list of chunks forms a gap-free, non-overlapping partition
      * of [0, totalBytes - 1].
      */
@@ -179,15 +222,7 @@ object DownloadPartStore {
         destinationFile: File
     ): Boolean {
         val sorted = chunks.sortedBy { it.startByte }
-        if (!isValidPartition(sorted, totalBytes)) return false
-
-        // Pre-verify every part file exists and has its exact expected length
-        for (chunk in sorted) {
-            val f = partFileInDir(partsDir, chunk.chunkIndex)
-            if (!f.exists() || f.length() != expectedLength(chunk)) {
-                return false
-            }
-        }
+        if (!validatePartsForAssembly(partsDir, sorted, totalBytes)) return false
 
         val tmpOutput = File(destinationFile.parentFile, "${destinationFile.name}.assembling")
         if (tmpOutput.exists()) tmpOutput.delete()

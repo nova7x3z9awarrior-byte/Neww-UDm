@@ -111,7 +111,13 @@ class CloudflareDohDns(
             val ttlMs = resolved.minTtlSeconds.coerceIn(MIN_TTL_SEC, MAX_TTL_SEC) * 1000L
             if (cache.size >= MAX_CACHE_ENTRIES) {
                 cache.entries.removeIf { it.value.expiresAtMs <= now }
-                if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+                if (cache.size >= MAX_CACHE_ENTRIES) {
+                    val toEvict = (MAX_CACHE_ENTRIES / 4).coerceAtLeast(1)
+                    cache.entries
+                        .sortedBy { it.value.expiresAtMs }
+                        .take(toEvict)
+                        .forEach { cache.remove(it.key) }
+                }
             }
             cache[normalized] = CacheEntry(resolved.addresses, now + ttlMs)
             return resolved.addresses

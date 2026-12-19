@@ -118,10 +118,19 @@ object MediaSnifferScript {
                     } catch (e) {}
                 }
                 var lastActiveIframesKey = '';
-                function reportActiveIframes() {
+                var lastIframeSrcSig = '';
+                function reportActiveIframes(force) {
                     if (!isTopFrame || !window.UDMBridge || !window.UDMBridge.onActiveIframesChanged) return;
                     try {
                         var frames = document.querySelectorAll('iframe');
+                        var sigParts = [];
+                        for (var s = 0; s < frames.length; s++) {
+                            var sf = frames[s];
+                            sigParts.push(((sf.getAttribute && sf.getAttribute('src')) || sf.src || '') + '|' + (sf.hasAttribute && sf.hasAttribute('hidden') ? '1' : '0'));
+                        }
+                        var sig = sigParts.join('\n');
+                        if (!force && sig === lastIframeSrcSig) return;
+                        lastIframeSrcSig = sig;
                         var visibleUrls = [];
                         for (var i = 0; i < frames.length; i++) {
                             var f = frames[i];
@@ -225,7 +234,7 @@ object MediaSnifferScript {
                         scanTimer = setTimeout(function() {
                             scanTimer = null;
                             scanDom('');
-                        }, 120);
+                        }, 250);
                     });
                     var root = document.documentElement || document;
                     if (root) {

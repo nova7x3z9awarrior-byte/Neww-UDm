@@ -30,9 +30,11 @@ import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -99,9 +101,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -116,6 +121,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
@@ -201,22 +209,34 @@ fun BrowserScreen(
 
     var addressValue by remember(activeTab.id) { mutableStateOf(TextFieldValue(activeTab.url)) }
     var isAddressFocused by remember { mutableStateOf(false) }
+    var addressFieldEverFocused by remember { mutableStateOf(false) }
     var hasTypedAddress by remember(activeTab.id) { mutableStateOf(false) }
+    val addressFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(activeTab.id, activeTab.url, isAddressFocused) {
         if (!isAddressFocused) {
-            addressValue = TextFieldValue(activeTab.url)
+            addressValue = TextFieldValue(activeTab.url, TextRange.Zero)
         }
     }
 
-    // Re-apply full selection shortly after focus gain so pointer-up cursor placement never collapses it
+    // Request focus and select the entire URL when entering edit mode (cursor stays hidden while all-selected)
     LaunchedEffect(isAddressFocused) {
-        if (isAddressFocused && !hasTypedAddress && addressValue.text.isNotEmpty()) {
-            delay(40L)
-            if (isAddressFocused && !hasTypedAddress) {
-                val txt = addressValue.text
-                addressValue = addressValue.copy(selection = TextRange(0, txt.length))
+        if (isAddressFocused) {
+            addressFieldEverFocused = false
+            if (!hasTypedAddress) {
+                val txt = activeTab.url
+                addressValue = TextFieldValue(txt, selection = TextRange(0, txt.length))
             }
+            runCatching { addressFocusRequester.requestFocus() }
+            if (!hasTypedAddress && activeTab.url.isNotEmpty()) {
+                delay(40L)
+                if (isAddressFocused && !hasTypedAddress) {
+                    val txt = addressValue.text
+                    addressValue = addressValue.copy(selection = TextRange(0, txt.length))
+                }
+            }
+        } else {
+            addressFieldEverFocused = false
         }
     }
 
@@ -233,6 +253,7 @@ fun BrowserScreen(
     var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var isPullRefreshing by remember { mutableStateOf(false) }
     var longPressTarget by remember { mutableStateOf<BrowserLongPressTarget?>(null) }
+    var selectedHistoryMenuEntry by remember { mutableStateOf<HistoryEntity?>(null) }
 
     LaunchedEffect(isPullRefreshing) {
         if (isPullRefreshing) {
@@ -306,30 +327,44 @@ fun BrowserScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Browser Bar
+            // Top Browser Bar (compact screenshot-matched proportions)
+            val isHttpsPage = hasPage && activeTab.url.startsWith("https://", ignoreCase = true)
+            val isAllSelected = isAddressFocused &&
+                addressValue.text.isNotEmpty() &&
+                addressValue.selection.min == 0 &&
+                addressValue.selection.max == addressValue.text.length &&
+                addressValue.selection.length == addressValue.text.length
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(p.canvas)
                     .animateContentSize()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 AnimatedVisibility(visible = !isAddressFocused) {
-                    BentoCard(
-                        shape = RoundedCornerShape(12.dp),
-                        onClick = { showTabsDrawer = true },
+                    Box(
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(38.dp)
-                            .testTag("browser_tabs_btn")
+                            .size(width = 36.dp, height = 40.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showTabsDrawer = true }
+                            .testTag("browser_tabs_btn"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .border(1.5.dp, if (activeTab.incognito) p.accent else p.textSecondary, RoundedCornerShape(6.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Text(
                                 text = tabs.size.toString(),
                                 color = if (activeTab.incognito) p.accent else p.textPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                         }
                     }
@@ -338,84 +373,138 @@ fun BrowserScreen(
                 // Address / Search Pill
                 BentoCard(
                     shape = CircleShape,
+                    backgroundColor = p.surface,
                     borderColor = if (isAddressFocused) p.accent else p.borderSubtle,
                     modifier = Modifier
                         .weight(1f)
-                        .height(if (isAddressFocused) 42.dp else 38.dp)
+                        .height(40.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 14.dp),
+                            .padding(start = 10.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Search,
-                            contentDescription = null,
-                            tint = if (isAddressFocused) p.accent else p.textSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            if (addressValue.text.isEmpty()) {
-                                Text(
-                                    text = "Search with ${settings.searchEngine} or type address",
-                                    color = p.textSecondary,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            BasicTextField(
-                                value = addressValue,
-                                onValueChange = { newVal ->
-                                    if (newVal.text != addressValue.text) {
-                                        hasTypedAddress = true
-                                        viewModel.refreshAddressSuggestions(newVal.text)
-                                    }
-                                    addressValue = newVal
+                        if (hasPage || isAddressFocused) {
+                            Icon(
+                                imageVector = when {
+                                    isHttpsPage -> Icons.Rounded.Lock
+                                    hasPage -> Icons.Rounded.Language
+                                    else -> Icons.Rounded.Search
                                 },
-                                singleLine = true,
-                                textStyle = TextStyle(color = p.textPrimary, fontSize = 13.sp),
-                                cursorBrush = SolidColor(p.accent),
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                                keyboardActions = KeyboardActions(
-                                    onGo = {
-                                        val q = addressValue.text.trim()
-                                        dismissAddressEdit()
-                                        if (q.isNotBlank()) {
-                                            viewModel.openUrlInActiveOrNewTab(q)
+                                contentDescription = if (isHttpsPage) "Secure connection" else null,
+                                tint = when {
+                                    isHttpsPage -> Color(0xFF4ADE80)
+                                    isAddressFocused -> p.accent
+                                    else -> p.textSecondary
+                                },
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .then(
+                                    if (!isAddressFocused) {
+                                        Modifier.clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            hasTypedAddress = false
+                                            addressValue = TextFieldValue(
+                                                text = activeTab.url,
+                                                selection = TextRange(0, activeTab.url.length)
+                                            )
+                                            isAddressFocused = true
                                         }
+                                    } else {
+                                        Modifier
                                     }
                                 ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .onFocusChanged { fs ->
-                                        if (fs.isFocused && !isAddressFocused) {
-                                            isAddressFocused = true
-                                            hasTypedAddress = false
-                                            val txt = addressValue.text
-                                            addressValue = TextFieldValue(
-                                                text = txt,
-                                                selection = TextRange(0, txt.length)
-                                            )
-                                        } else if (!fs.isFocused && isAddressFocused) {
-                                            isAddressFocused = false
-                                            hasTypedAddress = false
-                                            viewModel.clearAddressSuggestions()
-                                            addressValue = TextFieldValue(activeTab.url)
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (!isAddressFocused) {
+                                if (hasPage) {
+                                    Text(
+                                        text = activeTab.url,
+                                        color = p.textPrimary,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("browser_address_input")
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Search",
+                                        color = p.textSecondary,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("browser_address_input")
+                                    )
+                                }
+                            } else {
+                                if (addressValue.text.isEmpty()) {
+                                    Text(
+                                        text = "Search with ${settings.searchEngine} or type address",
+                                        color = p.textSecondary,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                BasicTextField(
+                                    value = addressValue,
+                                    onValueChange = { newVal ->
+                                        if (newVal.text != addressValue.text) {
+                                            hasTypedAddress = true
+                                            viewModel.refreshAddressSuggestions(newVal.text)
                                         }
-                                    }
-                                    .testTag("browser_address_input")
-                            )
+                                        addressValue = newVal
+                                    },
+                                    singleLine = true,
+                                    textStyle = TextStyle(color = p.textPrimary, fontSize = 14.sp),
+                                    cursorBrush = if (isAllSelected) SolidColor(Color.Transparent) else SolidColor(p.accent),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                    keyboardActions = KeyboardActions(
+                                        onGo = {
+                                            val q = addressValue.text.trim()
+                                            dismissAddressEdit()
+                                            if (q.isNotBlank()) {
+                                                viewModel.openUrlInActiveOrNewTab(q)
+                                            }
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(addressFocusRequester)
+                                        .onFocusChanged { fs ->
+                                            if (fs.isFocused) {
+                                                addressFieldEverFocused = true
+                                            } else if (addressFieldEverFocused && isAddressFocused) {
+                                                addressFieldEverFocused = false
+                                                isAddressFocused = false
+                                                hasTypedAddress = false
+                                                viewModel.clearAddressSuggestions()
+                                                addressValue = TextFieldValue(activeTab.url, TextRange.Zero)
+                                            }
+                                        }
+                                        .testTag("browser_address_input")
+                                )
+                            }
                         }
 
                         if (isAddressFocused) {
                             if (addressValue.text.isNotEmpty()) {
                                 Box(
                                     modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .size(26.dp)
+                                        .size(32.dp)
                                         .clip(CircleShape)
                                         .clickable {
                                             hasTypedAddress = true
@@ -428,94 +517,95 @@ fun BrowserScreen(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Clear address",
                                         tint = p.textSecondary,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
-                        } else if (hasPage) {
-                            if (activeTab.isLoading) {
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .size(26.dp)
-                                        .clip(CircleShape)
-                                        .clickable {
-                                            viewModel.getWebView(activeTab.id)?.stopLoading()
-                                            viewModel.updateTab(activeTab.id) { it.copy(isLoading = false) }
-                                        }
-                                        .testTag("browser_stop_btn"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Stop loading",
-                                        tint = p.accent,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .size(26.dp)
-                                        .clip(CircleShape)
-                                        .clickable {
+                        } else if (hasPage && (activeTab.isLoading || isPullRefreshing)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        viewModel.getWebView(activeTab.id)?.stopLoading()
+                                        isPullRefreshing = false
+                                        viewModel.updateTab(activeTab.id) { it.copy(isLoading = false) }
+                                    }
+                                    .testTag("browser_stop_btn"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Stop loading",
+                                    tint = p.accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        if (hasPage) {
                                             viewModel.markUserInitiatedHistoryNav(activeTab.id)
                                             viewModel.getWebView(activeTab.id)?.reload()
+                                        } else {
+                                            viewModel.showToast("Open a page to refresh")
                                         }
-                                        .testTag("browser_refresh_btn"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = "Refresh page",
-                                        tint = p.textSecondary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
+                                    }
+                                    .testTag("browser_refresh_btn"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh page",
+                                    tint = p.textSecondary,
+                                    modifier = Modifier.size(19.dp)
+                                )
                             }
                         }
                     }
                 }
 
-                // Extracted Files / Download button with live badge
+                // Extracted Files / Download button with live badge + 3-dot Menu
                 AnimatedVisibility(visible = !isAddressFocused) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box {
-                            BentoCard(
-                                shape = RoundedCornerShape(12.dp),
-                                borderColor = if (visibleDetectedCount > 0) p.accent else p.borderSubtle,
-                                onClick = {
-                                    filesDialogCategoryOverride = null
-                                    showFilesDialog = true
-                                },
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(0.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Box(
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .size(38.dp)
-                                    .testTag("browser_files_btn")
+                                    .size(width = 34.dp, height = 40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        filesDialogCategoryOverride = null
+                                        showFilesDialog = true
+                                    }
+                                    .testTag("browser_files_btn"),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Download,
-                                        contentDescription = "Detected Files",
-                                        tint = if (visibleDetectedCount > 0) p.accent else p.textSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = "Detected Files",
+                                    tint = if (visibleDetectedCount > 0) p.accent else p.textSecondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
                             }
                             if (visibleDetectedCount > 0) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .offset(x = 4.dp, y = (-4).dp)
+                                        .offset(x = 1.dp, y = 2.dp)
                                         .clip(CircleShape)
                                         .background(p.accent)
-                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
                                 ) {
                                     Text(
                                         text = visibleDetectedCount.toString(),
                                         color = p.accentFg,
-                                        fontSize = 9.sp,
+                                        fontSize = 8.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
@@ -523,22 +613,20 @@ fun BrowserScreen(
                         }
 
                         // 3-Dot Browser Menu
-                        BentoCard(
-                            shape = RoundedCornerShape(12.dp),
-                            onClick = { showMenuDrawer = true },
+                        Box(
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(38.dp)
-                                .testTag("browser_menu_btn")
+                                .size(width = 30.dp, height = 40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showMenuDrawer = true }
+                                .testTag("browser_menu_btn"),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.MoreVert,
-                                    contentDescription = "Page menu",
-                                    tint = p.textSecondary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "Page menu",
+                                tint = p.textSecondary,
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
                     }
                 }
@@ -681,10 +769,21 @@ fun BrowserScreen(
                                     findMatchSummary = if (total > 0) "${activeIdx + 1}/$total" else "0/0"
                                 },
                                 onFullscreenShow = { view, cb ->
+                                    val prevView = fullscreenCustomView
+                                    val prevCb = fullscreenCallback
+                                    if (prevView != null && prevView !== view) {
+                                        runCatching { (prevView.parent as? ViewGroup)?.removeView(prevView) }
+                                    }
+                                    if (prevCb != null && prevCb !== cb) {
+                                        runCatching { prevCb.onCustomViewHidden() }
+                                    }
                                     fullscreenCustomView = view
                                     fullscreenCallback = cb
                                 },
                                 onFullscreenHide = {
+                                    fullscreenCustomView?.let { v ->
+                                        runCatching { (v.parent as? ViewGroup)?.removeView(v) }
+                                    }
                                     fullscreenCustomView = null
                                     fullscreenCallback = null
                                 },
@@ -702,6 +801,7 @@ fun BrowserScreen(
                             onRefresh = {
                                 isPullRefreshing = true
                                 viewModel.markUserInitiatedHistoryNav(activeTab.id)
+                                viewModel.updateTab(activeTab.id) { it.copy(isLoading = true) }
                                 viewModel.getWebView(activeTab.id)?.reload()
                             },
                             modifier = Modifier.fillMaxSize()
@@ -734,17 +834,19 @@ fun BrowserScreen(
                     )
                 }
 
-                // Address Bar Tap-Outside Scrim & Suggestions Dropdown (ONLY shown once user starts typing)
-                if (isAddressFocused && hasTypedAddress) {
+                // Address Bar Tap-Outside Click Shield (keeps webpage fully visible below while consuming taps)
+                if (isAddressFocused) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.55f))
+                            .background(if (hasTypedAddress) Color.Black.copy(alpha = 0.45f) else Color.Transparent)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) { dismissAddressEdit() }
+                            .testTag("browser_address_dismiss_overlay")
                     ) {
+                        if (hasTypedAddress) {
                         BentoCard(
                             shape = RoundedCornerShape(20.dp),
                             borderColor = p.borderStrong,
@@ -863,6 +965,7 @@ fun BrowserScreen(
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -988,6 +1091,16 @@ fun BrowserScreen(
             }
         )
 
+        // Exit fullscreen cleanly if the active tab changes
+        LaunchedEffect(activeTab.id) {
+            if (fullscreenCustomView != null || fullscreenCallback != null) {
+                fullscreenCallback?.let { cb -> runCatching { cb.onCustomViewHidden() } }
+                fullscreenCustomView?.let { v -> runCatching { (v.parent as? ViewGroup)?.removeView(v) } }
+                fullscreenCustomView = null
+                fullscreenCallback = null
+            }
+        }
+
         // Fullscreen HTML5 Video Container
         fullscreenCustomView?.let { customView ->
             val activity = context as? Activity
@@ -1005,7 +1118,34 @@ fun BrowserScreen(
                     .background(Color.Black)
             ) {
                 AndroidView(
-                    factory = { customView },
+                    factory = { hostCtx ->
+                        FrameLayout(hostCtx).apply {
+                            (customView.parent as? ViewGroup)?.removeView(customView)
+                            addView(
+                                customView,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                        }
+                    },
+                    update = { container ->
+                        if (customView.parent !== container) {
+                            (customView.parent as? ViewGroup)?.removeView(customView)
+                            container.removeAllViews()
+                            container.addView(
+                                customView,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                        }
+                    },
+                    onRelease = { container ->
+                        container.removeAllViews()
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -1129,16 +1269,27 @@ fun BrowserScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(history, key = { it.id }) { h ->
-                        BentoCard(
-                            shape = RoundedCornerShape(14.dp),
-                            backgroundColor = p.input,
-                            onClick = {
-                                showHistoryDialog = false
-                                viewModel.openUrlInActiveOrNewTab(h.url)
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                        val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+                        @OptIn(ExperimentalFoundationApi::class)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(p.input)
+                                .border(1.dp, p.borderSubtle, RoundedCornerShape(14.dp))
+                                .combinedClickable(
+                                    onClick = {
+                                        showHistoryDialog = false
+                                        viewModel.openUrlInActiveOrNewTab(h.url)
+                                    },
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        selectedHistoryMenuEntry = h
+                                    }
+                                )
+                                .padding(12.dp)
                         ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
+                            Column {
                                 Text(h.title, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(h.url, style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
@@ -1155,6 +1306,77 @@ fun BrowserScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Clear history", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    // History Long-Press Options Modal
+    selectedHistoryMenuEntry?.let { entry ->
+        UdmDialogShell(
+            title = entry.title.ifBlank { "History item" },
+            subtitle = entry.url,
+            icon = Icons.Rounded.History,
+            onDismiss = { selectedHistoryMenuEntry = null }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BentoCard(
+                    shape = RoundedCornerShape(12.dp),
+                    backgroundColor = p.input,
+                    onClick = {
+                        selectedHistoryMenuEntry = null
+                        showHistoryDialog = false
+                        viewModel.openUrlInActiveOrNewTab(entry.url)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Open in current tab", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
+                }
+                BentoCard(
+                    shape = RoundedCornerShape(12.dp),
+                    backgroundColor = p.input,
+                    onClick = {
+                        selectedHistoryMenuEntry = null
+                        showHistoryDialog = false
+                        viewModel.addBrowserTab(entry.url, incognito = activeTab.incognito, switchToTab = true)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Open in new tab", color = p.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
+                }
+                BentoCard(
+                    shape = RoundedCornerShape(12.dp),
+                    backgroundColor = p.input,
+                    onClick = {
+                        selectedHistoryMenuEntry = null
+                        viewModel.addBrowserTab(entry.url, incognito = activeTab.incognito, switchToTab = false)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Open in background tab", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
+                }
+                BentoCard(
+                    shape = RoundedCornerShape(12.dp),
+                    backgroundColor = p.input,
+                    onClick = {
+                        selectedHistoryMenuEntry = null
+                        copyToClipboard(context, entry.url)
+                        viewModel.showToast("Link copied")
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Copy link", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
+                }
+                BentoCard(
+                    shape = RoundedCornerShape(12.dp),
+                    backgroundColor = p.dangerBg,
+                    onClick = {
+                        selectedHistoryMenuEntry = null
+                        viewModel.deleteHistoryEntry(entry.id)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Delete from history", color = p.danger, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
                 }
             }
         }
@@ -1467,6 +1689,76 @@ private fun StartPageContent(
     }
 }
 
+private val EMPTY_BYTES = ByteArray(0)
+private val EMPTY_JS_BYTES = "/* */".toByteArray(Charsets.UTF_8)
+private val EMPTY_HTML_BYTES = "<!doctype html><html><body></body></html>".toByteArray(Charsets.UTF_8)
+private val EMPTY_JSON_BYTES = "{}".toByteArray(Charsets.UTF_8)
+private val EMPTY_VAST_BYTES = "<VAST version=\"3.0\"></VAST>".toByteArray(Charsets.UTF_8)
+private val IMA_STUB_BYTES = """
+(function(){
+  window.google=window.google||{};
+  var noop=function(){};
+  var AdEvType={ALL_ADS_COMPLETED:'allAdsCompleted',CONTENT_RESUME_REQUESTED:'contentResumeRequested',CONTENT_PAUSE_REQUESTED:'contentPauseRequested',COMPLETE:'complete',LOADED:'loaded',STARTED:'started',SKIPPED:'skipped'};
+  var ErrEvType={AD_ERROR:'adError'};
+  var MgrEvType={ADS_MANAGER_LOADED:'adsManagerLoaded'};
+  function FakeAdsManager(){
+    this._ls={};
+    this.addEventListener=function(t,fn){(this._ls[t]=this._ls[t]||[]).push(fn);};
+    this.removeEventListener=noop;
+    this._emit=function(t,d){var a=this._ls[t]||[];for(var i=0;i<a.length;i++){try{a[i](d||{});}catch(e){}}};
+    this.init=noop;
+    this.resize=noop;
+    this.setVolume=noop;
+    this.getVolume=function(){return 1;};
+    this.getRemainingTime=function(){return 0;};
+    this.destroy=noop;
+    this.stop=noop;
+    this.pause=noop;
+    this.resume=noop;
+    this.start=function(){
+      var self=this;
+      setTimeout(function(){
+        self._emit(AdEvType.CONTENT_RESUME_REQUESTED,{});
+        self._emit(AdEvType.ALL_ADS_COMPLETED,{});
+        self._emit(AdEvType.COMPLETE,{});
+      },0);
+    };
+  }
+  window.google.ima={
+    settings:{setVpaidMode:noop,setLocale:noop,setDisableCustomPlaybackForIOS10Plus:noop,setNumRedirects:noop,setPlayerType:noop,setPlayerVersion:noop},
+    ViewMode:{NORMAL:'normal',FULLSCREEN:'fullscreen'},
+    ImaSdkSettings:{VpaidMode:{DISABLED:0,ENABLED:1,INSECURE:2}},
+    AdDisplayContainer:function(){this.initialize=noop;this.destroy=noop;},
+    AdsRenderingSettings:function(){},
+    AdsRequest:function(){},
+    AdEvent:{Type:AdEvType},
+    AdErrorEvent:{Type:ErrEvType},
+    AdsManagerLoadedEvent:{Type:MgrEvType},
+    AdsLoader:function(){
+      this._ls={};
+      this.getSettings=function(){return window.google.ima.settings;};
+      this.addEventListener=function(t,fn){(this._ls[t]=this._ls[t]||[]).push(fn);};
+      this.removeEventListener=noop;
+      this.contentComplete=noop;
+      this.destroy=noop;
+      this.requestAds=function(){
+        var ls=this._ls;
+        setTimeout(function(){
+          var mgr=new FakeAdsManager();
+          var loaded=(ls[MgrEvType.ADS_MANAGER_LOADED]||[]);
+          if(loaded.length){
+            for(var i=0;i<loaded.length;i++){try{loaded[i]({getAdsManager:function(){return mgr;}});}catch(e){}}
+          }else{
+            var errs=ls[ErrEvType.AD_ERROR]||[];
+            for(var j=0;j<errs.length;j++){try{errs[j]({getError:function(){return {getMessage:function(){return 'Ad blocked';}};}});}catch(e){}}
+          }
+        },0);
+      };
+    }
+  };
+})();
+""".trimIndent().toByteArray(Charsets.UTF_8)
+
 private class WebViewUiCallbacks(
     var onFindMatches: (Int, Int) -> Unit,
     var onFullscreenShow: (View, WebChromeClient.CustomViewCallback) -> Unit,
@@ -1474,7 +1766,8 @@ private class WebViewUiCallbacks(
     var onLoadFinished: () -> Unit,
     var onLongPressTarget: (BrowserLongPressTarget) -> Unit,
     var isDarkTheme: Boolean,
-    @Volatile var currentMainUrl: String = ""
+    @Volatile var currentMainUrl: String = "",
+    @Volatile var lastLegacyInjectedUrl: String = ""
 )
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -1993,7 +2286,9 @@ private fun UdmWebViewContainer(
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
                         val safeUrl = url ?: return
-                        (view?.tag as? WebViewUiCallbacks)?.currentMainUrl = safeUrl
+                        val cb = view?.tag as? WebViewUiCallbacks
+                        cb?.currentMainUrl = safeUrl
+                        cb?.lastLegacyInjectedUrl = ""
                         viewModel.mediaExtractor.onPageNavigated(tabId, safeUrl)
                         if (System.currentTimeMillis() - tapTargetState.ts > 1600L) {
                             clearTapTarget()
@@ -2114,15 +2409,25 @@ private fun UdmWebViewContainer(
                             if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
                                 enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
                             ) {
-                                if (!hasDocStartScript) {
-                                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
-                                }
                                 view?.evaluateJavascript(
                                     viewModel.adBlockEngine.buildCosmeticScript(pageHost, enabledLists, s.protectionMode),
                                     null
                                 )
                             }
-                            if (!hasDocStartScript) {
+                        }
+                        if (s.darkPages && (cb?.isDarkTheme == true) &&
+                            !WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
+                        ) {
+                            view.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
+                        }
+                        if (!hasDocStartScript && cb?.lastLegacyInjectedUrl != safeUrl) {
+                            cb?.lastLegacyInjectedUrl = safeUrl
+                            if (!skipRuntimeShield) {
+                                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                                    enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+                                ) {
+                                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                                }
                                 if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
                                     enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
                                 ) {
@@ -2132,13 +2437,6 @@ private fun UdmWebViewContainer(
                                     view?.evaluateJavascript(AdBlockEngine.QUICK_FIXES_JS, null)
                                 }
                             }
-                        }
-                        if (s.darkPages && (cb?.isDarkTheme == true) &&
-                            !WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
-                        ) {
-                            view.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
-                        }
-                        if (!hasDocStartScript) {
                             view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
                             view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
                         }
@@ -2179,93 +2477,28 @@ private fun UdmWebViewContainer(
                                 viewModel.recordShieldBlock(verdict)
                                 val lowerReq = reqUrl.lowercase()
                                 if (lowerReq.contains("imasdk.googleapis.com") || lowerReq.contains("ima3.js")) {
-                                    val imaStub = """
-                                        (function(){
-                                          window.google=window.google||{};
-                                          var noop=function(){};
-                                          var AdEvType={ALL_ADS_COMPLETED:'allAdsCompleted',CONTENT_RESUME_REQUESTED:'contentResumeRequested',CONTENT_PAUSE_REQUESTED:'contentPauseRequested',COMPLETE:'complete',LOADED:'loaded',STARTED:'started',SKIPPED:'skipped'};
-                                          var ErrEvType={AD_ERROR:'adError'};
-                                          var MgrEvType={ADS_MANAGER_LOADED:'adsManagerLoaded'};
-                                          function FakeAdsManager(){
-                                            this._ls={};
-                                            this.addEventListener=function(t,fn){(this._ls[t]=this._ls[t]||[]).push(fn);};
-                                            this.removeEventListener=noop;
-                                            this._emit=function(t,d){var a=this._ls[t]||[];for(var i=0;i<a.length;i++){try{a[i](d||{});}catch(e){}}};
-                                            this.init=noop;
-                                            this.resize=noop;
-                                            this.setVolume=noop;
-                                            this.getVolume=function(){return 1;};
-                                            this.getRemainingTime=function(){return 0;};
-                                            this.destroy=noop;
-                                            this.stop=noop;
-                                            this.pause=noop;
-                                            this.resume=noop;
-                                            this.start=function(){
-                                              var self=this;
-                                              setTimeout(function(){
-                                                self._emit(AdEvType.CONTENT_RESUME_REQUESTED,{});
-                                                self._emit(AdEvType.ALL_ADS_COMPLETED,{});
-                                                self._emit(AdEvType.COMPLETE,{});
-                                              },0);
-                                            };
-                                          }
-                                          window.google.ima={
-                                            settings:{setVpaidMode:noop,setLocale:noop,setDisableCustomPlaybackForIOS10Plus:noop,setNumRedirects:noop,setPlayerType:noop,setPlayerVersion:noop},
-                                            ViewMode:{NORMAL:'normal',FULLSCREEN:'fullscreen'},
-                                            ImaSdkSettings:{VpaidMode:{DISABLED:0,ENABLED:1,INSECURE:2}},
-                                            AdDisplayContainer:function(){this.initialize=noop;this.destroy=noop;},
-                                            AdsRenderingSettings:function(){},
-                                            AdsRequest:function(){},
-                                            AdEvent:{Type:AdEvType},
-                                            AdErrorEvent:{Type:ErrEvType},
-                                            AdsManagerLoadedEvent:{Type:MgrEvType},
-                                            AdsLoader:function(){
-                                              this._ls={};
-                                              this.getSettings=function(){return window.google.ima.settings;};
-                                              this.addEventListener=function(t,fn){(this._ls[t]=this._ls[t]||[]).push(fn);};
-                                              this.removeEventListener=noop;
-                                              this.contentComplete=noop;
-                                              this.destroy=noop;
-                                              this.requestAds=function(){
-                                                var ls=this._ls;
-                                                setTimeout(function(){
-                                                  var mgr=new FakeAdsManager();
-                                                  var loaded=(ls[MgrEvType.ADS_MANAGER_LOADED]||[]);
-                                                  if(loaded.length){
-                                                    for(var i=0;i<loaded.length;i++){try{loaded[i]({getAdsManager:function(){return mgr;}});}catch(e){}}
-                                                  }else{
-                                                    var errs=ls[ErrEvType.AD_ERROR]||[];
-                                                    for(var j=0;j<errs.length;j++){try{errs[j]({getError:function(){return {getMessage:function(){return 'Ad blocked';}};}});}catch(e){}}
-                                                  }
-                                                },0);
-                                              };
-                                            }
-                                          };
-                                        })();
-                                    """.trimIndent()
-                                    return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(imaStub.toByteArray()))
+                                    return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(IMA_STUB_BYTES))
                                 }
                                 if (lowerReq.contains("/vast") || lowerReq.contains("/vmap") || lowerReq.contains("vast.xml") || lowerReq.contains("vmap.xml")) {
-                                    val emptyVast = "<VAST version=\"3.0\"></VAST>"
-                                    return WebResourceResponse("application/xml", "utf-8", ByteArrayInputStream(emptyVast.toByteArray()))
+                                    return WebResourceResponse("application/xml", "utf-8", ByteArrayInputStream(EMPTY_VAST_BYTES))
                                 }
                                 val cleanPath = reqUrl.substringBefore('?').lowercase()
                                 val acceptHeader = request.requestHeaders?.entries
                                     ?.firstOrNull { it.key.equals("Accept", true) }?.value?.lowercase().orEmpty()
                                 return when {
                                     resType == ResourceType.SCRIPT || cleanPath.endsWith(".js") || cleanPath.endsWith(".mjs") ->
-                                        WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream("/* */".toByteArray()))
+                                        WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(EMPTY_JS_BYTES))
                                     resType == ResourceType.IMAGE || cleanPath.endsWith(".gif") || cleanPath.endsWith(".png") ||
                                         cleanPath.endsWith(".jpg") || cleanPath.endsWith(".jpeg") || cleanPath.endsWith(".webp") ->
                                         WebResourceResponse("image/gif", "utf-8", ByteArrayInputStream(BrowserMediaHelpers.TRANSPARENT_GIF_BYTES))
                                     resType == ResourceType.STYLESHEET || cleanPath.endsWith(".css") ->
-                                        WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                        WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
                                     resType == ResourceType.SUBDOCUMENT ->
-                                        WebResourceResponse("text/html", "utf-8", ByteArrayInputStream("<!doctype html><html><body></body></html>".toByteArray()))
+                                        WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(EMPTY_HTML_BYTES))
                                     resType == ResourceType.XHR || cleanPath.endsWith(".json") || acceptHeader.contains("application/json") ->
-                                        WebResourceResponse("application/json", "utf-8", ByteArrayInputStream("{}".toByteArray()))
+                                        WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(EMPTY_JSON_BYTES))
                                     else ->
-                                        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
                                 }
                             }
                         }
@@ -2337,6 +2570,10 @@ private fun UdmWebViewContainer(
                         val t = latestTab()
                         val s = latestSettings()
                         val prevUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+                        if (newUrl != prevUrl) {
+                            val title = view?.title?.takeIf { it.isNotBlank() } ?: newUrl
+                            viewModel.recordHistoryIfEnabled(t, title, newUrl)
+                        }
                         val srcHost = viewModel.adBlockEngine.extractHost(prevUrl)
                         val dstHost = viewModel.adBlockEngine.extractHost(newUrl)
                         val dstBase = dstHost?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
@@ -2750,11 +2987,13 @@ private fun UdmWebViewContainer(
 
                     override fun onReceivedTitle(view: WebView?, title: String?) {
                         if (!title.isNullOrBlank()) {
+                            val t = latestTab()
                             viewModel.updateTab(tabId) { it.copy(title = title) }
                             val mainUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() }
-                                ?: latestTab().url
+                                ?: t.url
                             if (mainUrl.isNotBlank()) {
                                 viewModel.mediaExtractor.onPageTitleUpdated(tabId, mainUrl, title)
+                                viewModel.updateHistoryTitleIfEnabled(t, mainUrl, title)
                             }
                         }
                     }
@@ -2887,13 +3126,16 @@ private fun UdmWebViewContainer(
                                 this.settings.loadsImagesAutomatically = false
                             }
                             var handled = false
+                            val probeHandler = Handler(Looper.getMainLooper())
                             fun disposeProbe(pv: WebView?) {
-                                pv?.post {
+                                if (pv == null) return
+                                probeHandler.post {
                                     runCatching {
+                                        pv.onPause()
                                         pv.stopLoading()
                                         pv.loadUrl("about:blank")
                                     }
-                                    pv.postDelayed({
+                                    probeHandler.postDelayed({
                                         runCatching {
                                             (pv.parent as? ViewGroup)?.removeView(pv)
                                             pv.destroy()
@@ -2963,7 +3205,7 @@ private fun UdmWebViewContainer(
                                     return true
                                 }
                             }
-                            probeWebView.postDelayed({
+                            probeHandler.postDelayed({
                                 if (!handled) {
                                     handled = true
                                     disposeProbe(probeWebView)
@@ -3014,13 +3256,35 @@ private fun UdmWebViewContainer(
         }
     }
 
-    DisposableEffect(tabId, webView) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(tabId, webView, lifecycleOwner) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             runCatching {
                 webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
             }
         }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    if (viewModel.activeBrowserTabId.value == tabId &&
+                        viewModel.activeMainTab.value == MainNavTab.BROWSER
+                    ) {
+                        runCatching {
+                            webView.onResume()
+                            webView.resumeTimers()
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    runCatching { webView.onPause() }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            runCatching { webView.onPause() }
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 runCatching {
                     webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
@@ -3055,6 +3319,18 @@ private fun UdmWebViewContainer(
         }
     }
 
+    fun resumeIfVisibleAndActive() {
+        val isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        val isActiveTab = viewModel.activeBrowserTabId.value == tabId &&
+            viewModel.activeMainTab.value == MainNavTab.BROWSER
+        if (isResumed && isActiveTab) {
+            runCatching {
+                webView.onResume()
+                webView.resumeTimers()
+            }
+        }
+    }
+
     AndroidView(
         factory = { hostCtx ->
             FrameLayout(hostCtx).apply {
@@ -3071,13 +3347,11 @@ private fun UdmWebViewContainer(
                     )
                 )
                 webView.visibility = View.VISIBLE
-                webView.onResume()
-                webView.resumeTimers()
+                resumeIfVisibleAndActive()
                 if (tab.url.isNotBlank() && !viewModel.hasLoadedInitialUrl(tabId)) {
                     viewModel.markInitialUrlLoaded(tabId)
                     post {
-                        webView.onResume()
-                        webView.resumeTimers()
+                        resumeIfVisibleAndActive()
                         webView.loadUrl(tab.url)
                     }
                 }
@@ -3096,19 +3370,18 @@ private fun UdmWebViewContainer(
                     )
                 )
                 webView.visibility = View.VISIBLE
-                webView.onResume()
-                webView.resumeTimers()
+                resumeIfVisibleAndActive()
             }
             if (tab.url.isNotBlank() && !viewModel.hasLoadedInitialUrl(tabId)) {
                 viewModel.markInitialUrlLoaded(tabId)
                 container.post {
-                    webView.onResume()
-                    webView.resumeTimers()
+                    resumeIfVisibleAndActive()
                     webView.loadUrl(tab.url)
                 }
             }
         },
         onRelease = { container ->
+            runCatching { webView.onPause() }
             container.removeAllViews()
         },
         modifier = Modifier.fillMaxSize()

@@ -48,6 +48,12 @@ interface DownloadDao {
     @Query("UPDATE downloads SET downloadedBytes = :downloadedBytes, speedBytesPerSec = 0 WHERE id = :id")
     suspend fun updateDownloadedBytesOnly(id: String, downloadedBytes: Long)
 
+    @Query("UPDATE downloads SET etag = :etag, lastModified = :lastModified WHERE id = :id")
+    suspend fun updateValidators(id: String, etag: String, lastModified: String)
+
+    @Query("UPDATE downloads SET retryCount = :retryCount WHERE id = :id")
+    suspend fun updateRetryCount(id: String, retryCount: Int)
+
     @Query("UPDATE downloads SET url = :newUrl, headersJson = :headersJson, isHls = :isHls, mimeType = :mimeType, status = :status, errorMessage = '' WHERE id = :id")
     suspend fun refreshUrl(id: String, newUrl: String, headersJson: String, isHls: Boolean, mimeType: String, status: DownloadStatus)
 
@@ -98,6 +104,12 @@ interface BrowserDao {
 
     @Query("DELETE FROM history WHERE url = :url")
     suspend fun deleteHistoryByUrl(url: String)
+
+    @Query("DELETE FROM history WHERE id = :id")
+    suspend fun deleteHistoryById(id: Long)
+
+    @Query("UPDATE history SET title = :title WHERE url = :url")
+    suspend fun updateHistoryTitleByUrl(url: String, title: String)
 
     @Query("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY visitedAt DESC LIMIT 500)")
     suspend fun pruneHistory()

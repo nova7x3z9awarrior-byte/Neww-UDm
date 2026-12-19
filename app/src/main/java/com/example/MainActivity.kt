@@ -5,6 +5,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -37,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +70,7 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: UdmViewModel by viewModels()
     private var lastClipboardUrl: String = ""
+    private var enteredBackground: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,10 +90,28 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onHostResumed()
+    }
+
+    override fun onPause() {
+        viewModel.onHostPaused()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        enteredBackground = true
+        super.onStop()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && viewModel.settings.value.clipboardWatch) {
-            checkClipboardForDownloadLink()
+        if (hasFocus && enteredBackground) {
+            enteredBackground = false
+            if (viewModel.settings.value.clipboardWatch) {
+                checkClipboardForDownloadLink()
+            }
         }
     }
 
@@ -283,8 +306,23 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
 
             // OneDM Pre-Download Confirmation Modal ("Download file!")
             pendingDownloadPrompt?.let { prompt ->
-                val isMetered = remember(prompt.url) {
-                    viewModel.downloadEngine.isCurrentlyOnMeteredNetwork()
+                var isMetered by remember(prompt.url) {
+                    mutableStateOf(viewModel.downloadEngine.isCurrentlyOnMeteredNetwork())
+                }
+                DisposableEffect(context, prompt.url) {
+                    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    val cb = object : ConnectivityManager.NetworkCallback() {
+                        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                            isMetered = !networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                        }
+                        override fun onLost(network: Network) {
+                            isMetered = viewModel.downloadEngine.isCurrentlyOnMeteredNetwork()
+                        }
+                    }
+                    runCatching { cm?.registerDefaultNetworkCallback(cb) }
+                    onDispose {
+                        runCatching { cm?.unregisterNetworkCallback(cb) }
+                    }
                 }
                 DownloadFileDialog(
                     prompt = prompt,

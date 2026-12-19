@@ -31,6 +31,9 @@ data class DownloadEntity(
     val contentUri: String = "",
     val saveFolder: String = "Download/UDM",
     val etag: String = "",
+    val lastModified: String = "",
+    val expectedChecksum: String = "",
+    val retryCount: Int = 0,
     val partsCount: Int = 32,
     val supportsRange: Boolean = false,
     val wifiOnly: Boolean = false,
@@ -62,7 +65,8 @@ data class DownloadChunkEntity(
     val startByte: Long,
     val endByte: Long,
     val currentByte: Long,
-    val completed: Boolean = false
+    val completed: Boolean = false,
+    val retryCount: Int = 0
 )
 
 @Entity(tableName = "bookmarks")

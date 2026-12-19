@@ -177,15 +177,65 @@ object DownloadHelpers {
         }
     }.getOrDefault(emptyMap())
 
+    data class ContentRangeHeader(
+        val start: Long?,
+        val end: Long?,
+        val total: Long?
+    )
+
     // Parses Content-Range response headers:
-    // - "bytes 1024-2047/4096" -> Pair(start=1024, total=4096)
-    // - "bytes */4096" -> Pair(start=null, total=4096)
-    fun parseContentRange(header: String?): Pair<Long?, Long?> {
-        if (header.isNullOrBlank()) return null to null
-        val match = Regex("bytes\\s+(?:(\\d+)-\\d+|\\*)/(\\d+|\\*)", RegexOption.IGNORE_CASE).find(header.trim())
-            ?: return null to null
+    // - "bytes 1024-2047/4096" -> ContentRangeHeader(start=1024, end=2047, total=4096)
+    // - "bytes */4096" -> ContentRangeHeader(start=null, end=null, total=4096)
+    fun parseContentRangeDetails(header: String?): ContentRangeHeader {
+        if (header.isNullOrBlank()) return ContentRangeHeader(null, null, null)
+        val match = Regex("^bytes\\s+(?:(\\d+)-(\\d+)|\\*)/(\\d+|\\*)$", RegexOption.IGNORE_CASE).find(header.trim())
+            ?: return ContentRangeHeader(null, null, null)
         val start = match.groupValues[1].takeIf { it.isNotBlank() }?.toLongOrNull()
-        val total = match.groupValues[2].takeIf { it.isNotBlank() && it != "*" }?.toLongOrNull()
-        return start to total
+        val end = match.groupValues[2].takeIf { it.isNotBlank() }?.toLongOrNull()
+        val total = match.groupValues[3].takeIf { it.isNotBlank() && it != "*" }?.toLongOrNull()
+        return ContentRangeHeader(start = start, end = end, total = total)
+    }
+
+    // Backward-compatible wrapper returning (start, total).
+    fun parseContentRange(header: String?): Pair<Long?, Long?> {
+        val details = parseContentRangeDetails(header)
+        return details.start to details.total
+    }
+
+    fun isStrongEtag(etag: String?): Boolean {
+        val trimmed = etag?.trim().orEmpty()
+        return trimmed.isNotEmpty() && !trimmed.startsWith("W/", ignoreCase = true)
+    }
+
+    /**
+     * Parses RFC 7231 Retry-After headers (either delta-seconds or HTTP-date).
+     */
+    fun parseRetryAfterMillis(
+        header: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        maxMs: Long = 30_000L
+    ): Long? {
+        val raw = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        raw.toLongOrNull()?.let { seconds ->
+            return (seconds * 1000L).coerceIn(0L, maxMs)
+        }
+        return runCatching {
+            val sdf = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)
+            val targetMs = sdf.parse(raw)?.time ?: return@runCatching null
+            (targetMs - nowMs).coerceIn(0L, maxMs)
+        }.getOrNull()
+    }
+
+    fun computeSha256(file: java.io.File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(65536)
+        java.io.FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 }

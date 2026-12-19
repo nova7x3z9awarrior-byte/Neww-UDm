@@ -14,6 +14,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -35,6 +36,17 @@ class DownloadForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var appLogoBitmap: Bitmap? = null
     private val activeNotificationIds = mutableSetOf<Int>()
+    private val lastItemSignature = mutableMapOf<Int, String>()
+    private var lastSummarySignature = ""
+    private var lastNotifyAtMs = 0L
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeLockAcquiredAtMs = 0L
+    private var cachedOpenMainIntent: PendingIntent? = null
+    private var cachedPauseAllIntent: PendingIntent? = null
+    private val cachedItemIntents = mutableMapOf<Int, Triple<PendingIntent, PendingIntent, PendingIntent>>()
+    private var lastActiveCount = 1
+    private var lastTotalSpeed = 0L
+    private var lastSummaryPct = -1
 
     override fun onCreate() {
         super.onCreate()
@@ -49,10 +61,12 @@ class DownloadForegroundService : Service() {
                     it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.MUXING
                 }
                 if (active.isEmpty()) {
+                    releaseWakeLock()
                     clearItemNotifications()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 } else {
+                    ensureWakeLock()
                     updateGroupedNotifications(active)
                 }
             }
@@ -89,7 +103,7 @@ class DownloadForegroundService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
-                startForegroundWithSummary(1, 0L, -1)
+                startForegroundWithSummary(lastActiveCount, lastTotalSpeed, lastSummaryPct)
                 return START_NOT_STICKY
             }
         }
@@ -100,10 +114,36 @@ class DownloadForegroundService : Service() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun ensureWakeLock() {
+        val now = System.currentTimeMillis()
+        val existing = wakeLock
+        if (existing != null && existing.isHeld && (now - wakeLockAcquiredAtMs) < 20L * 60_000L) {
+            return
+        }
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = existing ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "udm:download_wakelock").apply {
+                setReferenceCounted(false)
+            }.also { wakeLock = it }
+            wl.acquire(30L * 60_000L)
+            wakeLockAcquiredAtMs = now
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLockAcquiredAtMs = 0L
+    }
+
     private fun clearItemNotifications() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         activeNotificationIds.forEach { nm.cancel(it) }
         activeNotificationIds.clear()
+        lastItemSignature.clear()
+        cachedItemIntents.clear()
+        lastSummarySignature = ""
     }
 
     private fun startForegroundWithSummary(count: Int, speedBytes: Long, progressPct: Int) {
@@ -122,33 +162,58 @@ class DownloadForegroundService : Service() {
         val totalBytes = active.sumOf { it.totalBytes.coerceAtLeast(0L) }
         val doneBytes = active.sumOf { it.downloadedBytes }
         val summaryPct = if (totalBytes > 0L) ((doneBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else -1
+        lastActiveCount = active.size
+        lastTotalSpeed = totalSpeed
+        lastSummaryPct = summaryPct
 
-        val currentIds = mutableSetOf<Int>()
+        val currentIds = active.mapTo(mutableSetOf()) { notificationIdFor(it.id) }
+        val setChanged = currentIds != activeNotificationIds
+        val now = System.currentTimeMillis()
+        if (!setChanged && (now - lastNotifyAtMs) < 1000L) {
+            return
+        }
+        lastNotifyAtMs = now
+
         active.forEachIndexed { index, item ->
             val nid = notificationIdFor(item.id)
-            currentIds.add(nid)
-            nm.notify(nid, buildItemNotification(item, nid, index))
+            val pct = if (item.totalBytes > 0L) {
+                ((item.downloadedBytes * 100L) / item.totalBytes).toInt().coerceIn(0, 100)
+            } else -1
+            val detailLine = formatProgressLine(item, pct)
+            val sig = "${item.status}|${item.fileName}|$pct|$detailLine"
+            if (setChanged || lastItemSignature[nid] != sig) {
+                lastItemSignature[nid] = sig
+                nm.notify(nid, buildItemNotification(item, nid, index, pct, detailLine))
+            }
         }
 
         val stale = activeNotificationIds.filterNot { it in currentIds }
-        stale.forEach { nm.cancel(it) }
+        stale.forEach {
+            nm.cancel(it)
+            lastItemSignature.remove(it)
+            cachedItemIntents.remove(it)
+        }
         activeNotificationIds.clear()
         activeNotificationIds.addAll(currentIds)
 
-        nm.notify(NOTIFICATION_ID, buildSummaryNotification(active.size, totalSpeed, summaryPct))
+        val summarySig = "${active.size}|$summaryPct|${if (totalSpeed > 0L) formatSpeed(totalSpeed) else "Starting..."}"
+        if (setChanged || lastSummarySignature != summarySig) {
+            lastSummarySignature = summarySig
+            nm.notify(NOTIFICATION_ID, buildSummaryNotification(active.size, totalSpeed, summaryPct))
+        }
     }
 
     private fun buildSummaryNotification(count: Int, speedBytes: Long, progressPct: Int): Notification {
-        val openIntent = PendingIntent.getActivity(
+        val openIntent = cachedOpenMainIntent ?: PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val pauseAllIntent = PendingIntent.getService(
+        ).also { cachedOpenMainIntent = it }
+        val pauseAllIntent = cachedPauseAllIntent ?: PendingIntent.getService(
             this, 1,
             Intent(this, DownloadForegroundService::class.java).apply { action = ACTION_PAUSE_ALL },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+        ).also { cachedPauseAllIntent = it }
         val speedText = if (speedBytes > 0L) formatSpeed(speedBytes) else "Starting..."
         val title = if (count == 1) "1 active download" else "$count active downloads"
         return NotificationCompat.Builder(this, CHANNEL_ACTIVE)
@@ -166,36 +231,39 @@ class DownloadForegroundService : Service() {
             .build()
     }
 
-    private fun buildItemNotification(item: DownloadEntity, nid: Int, orderIndex: Int): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this, nid,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val pauseIntent = PendingIntent.getService(
-            this, nid * 2,
-            Intent(this, DownloadForegroundService::class.java).apply {
-                action = ACTION_PAUSE_ONE
-                putExtra(EXTRA_DOWNLOAD_ID, item.id)
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val cancelIntent = PendingIntent.getService(
-            this, nid * 2 + 1,
-            Intent(this, DownloadForegroundService::class.java).apply {
-                action = ACTION_CANCEL_ONE
-                putExtra(EXTRA_DOWNLOAD_ID, item.id)
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
-        val pct = if (item.totalBytes > 0L) {
-            ((item.downloadedBytes * 100L) / item.totalBytes).toInt().coerceIn(0, 100)
-        } else {
-            -1
+    private fun buildItemNotification(
+        item: DownloadEntity,
+        nid: Int,
+        orderIndex: Int,
+        pct: Int,
+        detailLine: String
+    ): Notification {
+        val (openIntent, pauseIntent, cancelIntent) = cachedItemIntents.getOrPut(nid) {
+            Triple(
+                PendingIntent.getActivity(
+                    this, nid,
+                    Intent(this, MainActivity::class.java),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                ),
+                PendingIntent.getService(
+                    this, nid * 2,
+                    Intent(this, DownloadForegroundService::class.java).apply {
+                        action = ACTION_PAUSE_ONE
+                        putExtra(EXTRA_DOWNLOAD_ID, item.id)
+                    },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                ),
+                PendingIntent.getService(
+                    this, nid * 2 + 1,
+                    Intent(this, DownloadForegroundService::class.java).apply {
+                        action = ACTION_CANCEL_ONE
+                        putExtra(EXTRA_DOWNLOAD_ID, item.id)
+                    },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+            )
         }
         val indeterminate = pct < 0 || item.status == DownloadStatus.MUXING
-        val detailLine = formatProgressLine(item, pct)
 
         return NotificationCompat.Builder(this, CHANNEL_ACTIVE)
             .setSmallIcon(R.drawable.ic_stat_download)
@@ -214,6 +282,7 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         clearItemNotifications()
         scope.cancel()
         super.onDestroy()

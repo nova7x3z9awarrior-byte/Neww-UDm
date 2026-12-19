@@ -218,6 +218,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     // WebView registry per tab (survives tab switches and main nav switches)
     private val webViews = ConcurrentHashMap<String, WebView>()
+    private val webViewAccessOrder = LinkedHashMap<String, Long>(8, 0.75f, true)
     private val webViewLoadedInitialUrl = ConcurrentHashMap<String, Boolean>()
     private val _rendererGeneration = MutableStateFlow<Map<String, Int>>(emptyMap())
     val rendererGeneration: StateFlow<Map<String, Int>> = _rendererGeneration.asStateFlow()
@@ -229,15 +230,23 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     private val tabSearchGraceUntilMs = ConcurrentHashMap<String, Long>()
     private val tabUserHistoryNavUntilMs = ConcurrentHashMap<String, Long>()
 
-    // Auto-download deduplication within app session
-    private val autoDownloadedUrls = ConcurrentHashMap<String, Boolean>()
+    // Auto-download deduplication within app session (bounded LRU)
+    private val autoDownloadedUrls = object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > 500
+    }
 
     // Toast
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
     private var toastJob: Job? = null
+    @Volatile
+    private var tabsRestored = false
+    private var persistTabsJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            restoreSavedBrowserTabs()
+        }
         viewModelScope.launch {
             mediaExtractor.mediaByTab.collect { mediaMap ->
                 val s = settings.value
@@ -247,7 +256,13 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                     if (item.category != MediaCategory.VIDEO && item.category != MediaCategory.AUDIO) return@forEach
                     if (item.sizeBytes > 0L && item.sizeBytes < s.minVideoFileSizeBytes) return@forEach
                     val key = "${item.pageUrl}|${item.url}"
-                    if (autoDownloadedUrls.putIfAbsent(key, true) == null) {
+                    val isNewAuto = synchronized(autoDownloadedUrls) {
+                        if (autoDownloadedUrls.containsKey(key)) false else {
+                            autoDownloadedUrls[key] = true
+                            true
+                        }
+                    }
+                    if (isNewAuto) {
                         val finalName = if (s.assistantEnabled) DownloadEngine.cleanSmartFileName(item.name) else item.name
                         downloadEngine.startNewDownload(
                             DownloadRequestOptions(
@@ -287,7 +302,20 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         if (tab == MainNavTab.SETTINGS && _activeMainTab.value == MainNavTab.SETTINGS) {
             _settingsPage.value = SettingsPage.MAIN
         }
+        val previous = _activeMainTab.value
         _activeMainTab.value = tab
+        if (previous == MainNavTab.BROWSER && tab != MainNavTab.BROWSER) {
+            pauseAllWebViewsExcept(null)
+        } else if (tab == MainNavTab.BROWSER && previous != MainNavTab.BROWSER) {
+            val activeId = _activeBrowserTabId.value
+            pauseAllWebViewsExcept(activeId)
+            webViews[activeId]?.let { wv ->
+                runCatching {
+                    wv.onResume()
+                    wv.resumeTimers()
+                }
+            }
+        }
     }
 
     fun setSettingsPage(page: SettingsPage) {
@@ -487,30 +515,173 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     ): WebView {
         val existing = webViews[tab.id]
         if (existing != null) {
+            synchronized(webViewAccessOrder) { webViewAccessOrder[tab.id] = System.currentTimeMillis() }
             (existing.context as? MutableContextWrapper)?.baseContext = activityContext
             (existing.parent as? ViewGroup)?.removeView(existing)
             return existing
         }
+        evictOverflowWebViews(keepTabId = tab.id)
         val wrapped = MutableContextWrapper(activityContext)
         val created = factory(wrapped)
         webViews[tab.id] = created
+        synchronized(webViewAccessOrder) { webViewAccessOrder[tab.id] = System.currentTimeMillis() }
         return created
+    }
+
+    private fun evictOverflowWebViews(keepTabId: String, maxLive: Int = 5) {
+        val activeId = _activeBrowserTabId.value
+        val toEvict = synchronized(webViewAccessOrder) {
+            if (webViews.size < maxLive) return
+            val candidates = webViewAccessOrder.keys.filter { it != keepTabId && it != activeId && webViews.containsKey(it) }
+            val excess = (webViews.size + 1) - maxLive
+            if (excess <= 0) return
+            candidates.take(excess).also { evicted ->
+                evicted.forEach { webViewAccessOrder.remove(it) }
+            }
+        }
+        toEvict.forEach { evictedId ->
+            webViewLoadedInitialUrl.remove(evictedId)
+            webViews.remove(evictedId)?.let { old ->
+                destroyWebViewSafely(old)
+            }
+        }
+    }
+
+    private fun pauseAllWebViewsExcept(activeTabId: String?) {
+        webViews.forEach { (id, wv) ->
+            if (id != activeTabId) {
+                runCatching { wv.onPause() }
+            }
+        }
+    }
+
+    private fun destroyWebViewSafely(wv: WebView, clearData: Boolean = false) {
+        runCatching { wv.onPause() }
+        runCatching { wv.stopLoading() }
+        if (clearData) {
+            runCatching {
+                wv.clearCache(true)
+                wv.clearHistory()
+                wv.clearFormData()
+            }
+        }
+        runCatching { wv.removeJavascriptInterface("UDMBridge") }
+        runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+        runCatching { wv.destroy() }
+    }
+
+    fun onHostPaused() {
+        persistBrowserTabs(immediate = true)
+        webViews.values.forEach { wv ->
+            runCatching { wv.onPause() }
+        }
+        webViews.values.firstOrNull()?.let { wv ->
+            runCatching { wv.pauseTimers() }
+        }
+    }
+
+    private suspend fun restoreSavedBrowserTabs() {
+        val raw = settingsRepo.loadBrowserTabsJson()
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                val root = org.json.JSONObject(raw)
+                val arr = root.optJSONArray("tabs")
+                val savedActiveId = root.optString("activeTabId", "")
+                val restored = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
+                            val url = o.optString("url", "")
+                            val title = o.optString("title").ifBlank { if (url.isBlank()) "New Tab" else url }
+                            val subtitle = o.optString("subtitle").ifBlank { if (url.isBlank()) "Start Page" else url }
+                            val desktopSite = o.optBoolean("desktopSite", false)
+                            add(
+                                BrowserTab(
+                                    id = id,
+                                    title = title,
+                                    subtitle = subtitle,
+                                    url = url,
+                                    incognito = false,
+                                    desktopSite = desktopSite
+                                )
+                            )
+                        }
+                    }
+                }
+                if (restored.isNotEmpty()) {
+                    // Only overwrite if user hasn't already added/navigated tabs before restore completed
+                    val current = _browserTabs.value
+                    val stillDefault = current.size == 1 && current.first().id == "tab_initial" && current.first().url.isBlank()
+                    if (stillDefault) {
+                        _browserTabs.value = restored
+                        val targetActive = restored.firstOrNull { it.id == savedActiveId }?.id ?: restored.first().id
+                        _activeBrowserTabId.value = targetActive
+                    }
+                }
+            }
+        }
+        tabsRestored = true
+    }
+
+    private fun persistBrowserTabs(immediate: Boolean = false) {
+        if (!tabsRestored) return
+        val snapshotTabs = _browserTabs.value.filter { !it.incognito }
+        val snapshotActiveId = _activeBrowserTabId.value
+        val json = runCatching {
+            val arr = org.json.JSONArray()
+            snapshotTabs.forEach { t ->
+                arr.put(
+                    org.json.JSONObject().apply {
+                        put("id", t.id)
+                        put("title", t.title)
+                        put("subtitle", t.subtitle)
+                        put("url", t.url)
+                        put("desktopSite", t.desktopSite)
+                    }
+                )
+            }
+            org.json.JSONObject().apply {
+                put("activeTabId", snapshotActiveId)
+                put("tabs", arr)
+            }.toString()
+        }.getOrNull() ?: return
+
+        persistTabsJob?.cancel()
+        persistTabsJob = viewModelScope.launch {
+            if (!immediate) delay(250L)
+            settingsRepo.saveBrowserTabsJson(json)
+        }
+    }
+
+    fun onHostResumed() {
+        webViews.values.firstOrNull()?.let { wv ->
+            runCatching { wv.resumeTimers() }
+        }
+        if (_activeMainTab.value == MainNavTab.BROWSER) {
+            val activeId = _activeBrowserTabId.value
+            pauseAllWebViewsExcept(activeId)
+            webViews[activeId]?.let { wv ->
+                runCatching { wv.onResume() }
+            }
+        } else {
+            pauseAllWebViewsExcept(null)
+        }
     }
 
     fun releaseWebViewContext(tabId: String) {
         webViews[tabId]?.let { wv ->
+            runCatching { wv.onPause() }
             (wv.context as? MutableContextWrapper)?.baseContext = app.applicationContext
         }
     }
 
     fun onWebViewRendererCrashed(tabId: String) {
         webViewLoadedInitialUrl.remove(tabId)
+        synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
         redirectProtectionEngine.clearTabState(tabId)
         webViews.remove(tabId)?.let { dead ->
-            runCatching {
-                (dead.parent as? ViewGroup)?.removeView(dead)
-                dead.destroy()
-            }
+            destroyWebViewSafely(dead)
         }
         _rendererGeneration.update { map ->
             map + (tabId to ((map[tabId] ?: 0) + 1))
@@ -553,29 +724,28 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         backExhaustedTabIds.clear()
         _browserTabs.update { it + tab }
         if (switchToTab) {
+            pauseAllWebViewsExcept(id)
             _activeBrowserTabId.value = id
         } else {
             showToast("Opened in background tab")
         }
+        persistBrowserTabs()
     }
 
     fun switchBrowserTab(tabId: String) {
         if (_browserTabs.value.any { it.id == tabId }) {
             backExhaustedTabIds.clear()
+            pauseAllWebViewsExcept(tabId)
             _activeBrowserTabId.value = tabId
+            persistBrowserTabs()
         }
     }
 
     fun closeBrowserTab(tabId: String) {
         val closingTab = _browserTabs.value.firstOrNull { it.id == tabId }
+        synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
         webViews.remove(tabId)?.let { wv ->
-            if (closingTab?.incognito == true) {
-                wv.clearCache(true)
-                wv.clearHistory()
-                wv.clearFormData()
-            }
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.destroy()
+            destroyWebViewSafely(wv, clearData = closingTab?.incognito == true)
         }
         webViewLoadedInitialUrl.remove(tabId)
         backExhaustedTabIds.remove(tabId)
@@ -605,6 +775,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             val byId = currentTabs.associateBy { it.id }
             _browserTabs.value = remainingIds.mapNotNull { byId[it] }
+            pauseAllWebViewsExcept(nextActiveId)
             _activeBrowserTabId.value = nextActiveId
         }
         if (closingTab?.incognito == true &&
@@ -613,6 +784,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             clearIncognitoSessionStorage()
         }
+        persistBrowserTabs()
     }
 
     private fun clearIncognitoSessionStorage() {
@@ -656,6 +828,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             exhaustedTabIds = backExhaustedTabIds
         )
         if (nextId != null) {
+            pauseAllWebViewsExcept(nextId)
             _activeBrowserTabId.value = nextId
             return true
         }
@@ -668,15 +841,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         val hadIncognitoClosed = _browserTabs.value.any { it.id != current.id && it.incognito }
         _browserTabs.value.filter { it.id != current.id }.forEach { t ->
             webViews.remove(t.id)?.let { wv ->
-                if (t.incognito) {
-                    wv.clearCache(true)
-                    wv.clearHistory()
-                    wv.clearFormData()
-                }
-                (wv.parent as? ViewGroup)?.removeView(wv)
-                wv.destroy()
+                destroyWebViewSafely(wv, clearData = t.incognito)
             }
             webViewLoadedInitialUrl.remove(t.id)
+            synchronized(webViewAccessOrder) { webViewAccessOrder.remove(t.id) }
             tabSearchGraceUntilMs.remove(t.id)
             mediaExtractor.clearForTab(t.id)
             redirectProtectionEngine.clearTabState(t.id)
@@ -687,21 +855,17 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
         backExhaustedTabIds.clear()
         _browserTabs.value = listOf(current)
+        persistBrowserTabs()
     }
 
     fun closeAllTabs() {
         val hadIncognito = _browserTabs.value.any { it.incognito }
         _browserTabs.value.forEach { t ->
             webViews.remove(t.id)?.let { wv ->
-                if (t.incognito) {
-                    wv.clearCache(true)
-                    wv.clearHistory()
-                    wv.clearFormData()
-                }
-                (wv.parent as? ViewGroup)?.removeView(wv)
-                wv.destroy()
+                destroyWebViewSafely(wv, clearData = t.incognito)
             }
             webViewLoadedInitialUrl.remove(t.id)
+            synchronized(webViewAccessOrder) { webViewAccessOrder.remove(t.id) }
             tabSearchGraceUntilMs.remove(t.id)
             mediaExtractor.clearForTab(t.id)
             redirectProtectionEngine.clearTabState(t.id)
@@ -722,6 +886,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         )
         _browserTabs.value = listOf(fresh)
         _activeBrowserTabId.value = fresh.id
+        persistBrowserTabs(immediate = true)
     }
 
     fun toggleIncognitoMode() {
@@ -812,10 +977,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun returnTabToStartPage(tabId: String) {
         webViews.remove(tabId)?.let { wv ->
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.destroy()
+            destroyWebViewSafely(wv)
         }
         webViewLoadedInitialUrl.remove(tabId)
+        synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
         tabSearchGraceUntilMs.remove(tabId)
         mediaExtractor.clearForTab(tabId)
         redirectProtectionEngine.clearTabState(tabId)
@@ -834,7 +999,26 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateTab(tabId: String, transform: (BrowserTab) -> BrowserTab) {
-        _browserTabs.update { list -> list.map { if (it.id == tabId) transform(it) else it } }
+        var shouldPersist = false
+        _browserTabs.update { list ->
+            list.map { cur ->
+                if (cur.id == tabId) {
+                    val next = transform(cur)
+                    if (!next.incognito && (
+                            next.url != cur.url ||
+                                next.title != cur.title ||
+                                next.desktopSite != cur.desktopSite
+                            )
+                    ) {
+                        shouldPersist = true
+                    }
+                    next
+                } else cur
+            }
+        }
+        if (shouldPersist) {
+            persistBrowserTabs()
+        }
     }
 
     fun recordShieldBlock(verdict: BlockVerdict) {
@@ -1334,6 +1518,20 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateHistoryTitleIfEnabled(tab: BrowserTab, url: String, title: String) {
+        if (tab.incognito || !settings.value.saveHistory || url.isBlank() || title.isBlank() || title == url) return
+        viewModelScope.launch {
+            browserDao.updateHistoryTitleByUrl(url, title)
+        }
+    }
+
+    fun deleteHistoryEntry(id: Long) {
+        viewModelScope.launch {
+            browserDao.deleteHistoryById(id)
+            showToast("Removed from history")
+        }
+    }
+
     fun clearHistory() {
         viewModelScope.launch {
             browserDao.clearHistory()
@@ -1529,9 +1727,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         webViews.values.forEach { wv ->
-            runCatching { wv.stopLoading() }
-            runCatching { wv.removeJavascriptInterface("UDMBridge") }
-            runCatching { wv.destroy() }
+            destroyWebViewSafely(wv)
         }
         webViews.clear()
         super.onCleared()

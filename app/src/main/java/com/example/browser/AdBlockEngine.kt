@@ -1037,8 +1037,20 @@ class AdBlockEngine(
     val totalRuleCount: Int
         get() = ALL_LIST_IDS.sumOf { ruleCountFor(it) }
 
-    fun enabledSet(filterLists: List<FilterListConfig>): Set<String> =
-        if (filterLists.isEmpty()) ALL_LIST_IDS else filterLists.filter { it.enabled }.mapTo(hashSetOf()) { it.id }
+    @Volatile
+    private var cachedEnabledListsKey: List<FilterListConfig>? = null
+
+    @Volatile
+    private var cachedEnabledListsSet: Set<String> = ALL_LIST_IDS
+
+    fun enabledSet(filterLists: List<FilterListConfig>): Set<String> {
+        if (filterLists.isEmpty()) return ALL_LIST_IDS
+        if (cachedEnabledListsKey == filterLists) return cachedEnabledListsSet
+        val computed = filterLists.filter { it.enabled }.mapTo(hashSetOf()) { it.id }
+        cachedEnabledListsSet = computed
+        cachedEnabledListsKey = filterLists
+        return computed
+    }
 
     fun isSearchEngineHost(url: String): Boolean {
         val host = extractHost(url) ?: return false

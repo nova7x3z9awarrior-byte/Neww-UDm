@@ -203,6 +203,7 @@ data class UdmSettings(
 
 class SettingsRepository(private val context: Context) {
     private val settingsJsonKey = stringPreferencesKey("udm_settings_json")
+    private val savedTabsJsonKey = stringPreferencesKey("saved_browser_tabs_json")
 
     @Volatile
     private var cachedSettings: UdmSettings? = null
@@ -248,6 +249,18 @@ class SettingsRepository(private val context: Context) {
             }
             true
         }.getOrDefault(false)
+    }
+
+    suspend fun saveBrowserTabsJson(json: String) {
+        context.udmDataStore.edit { prefs ->
+            prefs[savedTabsJsonKey] = json
+        }
+    }
+
+    suspend fun loadBrowserTabsJson(): String? {
+        return runCatching {
+            context.udmDataStore.data.first()[savedTabsJsonKey]
+        }.getOrNull()
     }
 
     companion object {
