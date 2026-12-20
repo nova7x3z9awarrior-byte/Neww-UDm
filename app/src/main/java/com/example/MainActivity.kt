@@ -5,11 +5,15 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -17,8 +21,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -45,17 +51,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.preferences.PostQueueAction
 import com.example.ui.UdmViewModel
+import kotlinx.coroutines.delay
 import com.example.ui.browser.BrowserScreen
 import com.example.ui.components.MainNavTab
 import com.example.ui.components.RedirectAlertBottomSheet
@@ -79,8 +92,35 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
+            var showSplash by rememberSaveable { mutableStateOf(true) }
+            LaunchedEffect(Unit) {
+                delay(850L)
+                showSplash = false
+            }
             UdmTheme(themeMode = settings.themeMode, accentPreset = settings.accentPreset) {
-                UdmRootApp(viewModel = viewModel)
+                Box(modifier = Modifier.fillMaxSize()) {
+                    UdmRootApp(viewModel = viewModel)
+                    AnimatedVisibility(
+                        visible = showSplash,
+                        enter = fadeIn(animationSpec = tween(0)),
+                        exit = fadeOut(animationSpec = tween(280))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(colorResource(id = R.color.udm_brand_orange))
+                                .testTag("udm_splash_screen"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.ic_launcher_logo),
+                                contentDescription = stringResource(id = R.string.app_name),
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.size(144.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -118,8 +158,9 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim() ?: return
-            val urlRegex = Regex("https?://\\S+")
-            val url = urlRegex.find(shared)?.value ?: return
+            val rawUrl = SHARE_URL_REGEX.find(shared)?.value ?: return
+            val url = rawUrl.trimEnd('.', ',', ';', ':', ')', ']', '}', '"', '\'', '>', '!')
+            if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
             viewModel.selectMainTab(MainNavTab.BROWSER)
             viewModel.openUrlInActiveOrNewTab(url, newTab = true)
         }
@@ -131,16 +172,23 @@ class MainActivity : ComponentActivity() {
         if (clip.itemCount <= 0) return
         val text = clip.getItemAt(0).text?.toString()?.trim() ?: return
         if ((text.startsWith("http://", true) || text.startsWith("https://", true)) && text != lastClipboardUrl) {
-            val lower = text.lowercase().substringBefore('?')
-            val downloadableExts = listOf(
-                ".mp4", ".m3u8", ".mpd", ".mkv", ".webm", ".mov", ".avi",
-                ".zip", ".rar", ".7z", ".apk", ".mp3", ".m4a", ".pdf"
-            )
-            if (downloadableExts.any { lower.endsWith(it) }) {
+            val lower = text.lowercase().substringBefore('?').substringBefore('#')
+            val dot = lower.lastIndexOf('.')
+            if (dot != -1 && lower.substring(dot) in DOWNLOADABLE_CLIPBOARD_EXTS) {
                 lastClipboardUrl = text
                 viewModel.openDownloadPrompt(text)
             }
         }
+    }
+
+    companion object {
+        private val SHARE_URL_REGEX = Regex("https?://\\S+")
+        private val DOWNLOADABLE_CLIPBOARD_EXTS = hashSetOf(
+            ".mp4", ".m4v", ".m3u8", ".mpd", ".mkv", ".webm", ".mov", ".avi",
+            ".flv", ".3gp", ".mpeg", ".mpg", ".ts",
+            ".zip", ".rar", ".7z", ".tar", ".gz",
+            ".apk", ".mp3", ".m4a", ".pdf", ".doc", ".docx", ".epub"
+        )
     }
 }
 
@@ -169,6 +217,7 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
     val pendingRedirect by viewModel.pendingRedirect.collectAsStateWithLifecycle()
     val refreshTargetDownloadId by viewModel.refreshTargetDownloadId.collectAsStateWithLifecycle()
     val pendingDownloadPrompt by viewModel.pendingDownloadPrompt.collectAsStateWithLifecycle()
+    val duplicateConflict by viewModel.duplicateFileConflict.collectAsStateWithLifecycle()
     val recentFolders by viewModel.recentFolders.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
@@ -182,8 +231,47 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
         }
     }
 
+    LaunchedEffect(viewModel) {
+        viewModel.postQueueEvents.collect { event ->
+            when (event.action) {
+                PostQueueAction.NONE -> Unit
+                PostQueueAction.NOTIFY_ONLY -> {
+                    viewModel.showToast("Queue finished (${event.completedInCycle} completed)")
+                }
+                PostQueueAction.VIBRATE_AND_SOUND -> {
+                    viewModel.showToast("Queue finished (${event.completedInCycle} completed)")
+                    runCatching {
+                        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                        RingtoneManager.getRingtone(context, uri)?.play()
+                    }
+                    runCatching {
+                        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+                        } else {
+                            @Suppress("DEPRECATION")
+                            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            vibrator?.vibrate(VibrationEffect.createOneShot(250L, VibrationEffect.DEFAULT_AMPLITUDE))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            vibrator?.vibrate(250L)
+                        }
+                    }
+                }
+                PostQueueAction.CLOSE_APP_WHEN_DONE -> {
+                    viewModel.showToast("Queue finished — closing UDM...")
+                    delay(1200L)
+                    (context as? ComponentActivity)?.finishAndRemoveTask()
+                }
+            }
+        }
+    }
+
     val activeTab = remember(browserTabs, activeBrowserTabId) {
-        browserTabs.firstOrNull { it.id == activeBrowserTabId } ?: browserTabs.first()
+        browserTabs.firstOrNull { it.id == activeBrowserTabId }
+            ?: browserTabs.firstOrNull()
+            ?: com.example.ui.BrowserTab(id = "tab_fallback")
     }
     val tabDetectedMedia = detectedMediaMap[activeTab.id].orEmpty()
 
@@ -195,7 +283,7 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
     ) {
         Box(
             modifier = Modifier
-                .widthIn(max = 520.dp)
+                .widthIn(max = 840.dp)
                 .fillMaxSize()
                 .background(p.canvas)
         ) {
@@ -335,6 +423,16 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
                     onCopyToast = { msg -> viewModel.showToast(msg) },
                     onDismiss = { viewModel.dismissDownloadPrompt() },
                     onConfirm = { opts -> viewModel.confirmDownloadPrompt(opts) }
+                )
+            }
+
+            duplicateConflict?.let { conflict ->
+                com.example.ui.transfers.DuplicateFileDialog(
+                    conflict = conflict,
+                    onKeepBoth = { viewModel.resolveDuplicateKeepBoth() },
+                    onRename = { newName -> viewModel.resolveDuplicateRename(newName) },
+                    onOverwrite = { viewModel.resolveDuplicateOverwrite() },
+                    onDismiss = { viewModel.dismissDuplicateConflict() }
                 )
             }
         }

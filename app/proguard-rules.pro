@@ -38,6 +38,10 @@
     <fields>;
 }
 
+# FFmpegKit (maintained fork keeps com.arthenica.ffmpegkit package API)
+-keep class com.arthenica.ffmpegkit.** { *; }
+-dontwarn com.arthenica.ffmpegkit.**
+
 # Strip verbose debug/verbose logs in release builds while preserving warnings and errors
 -assumenosideeffects class android.util.Log {
     public static int v(...);

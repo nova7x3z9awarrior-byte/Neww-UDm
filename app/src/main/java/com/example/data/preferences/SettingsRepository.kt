@@ -53,6 +53,13 @@ enum class PopupPolicy(val label: String) {
     ALWAYS_ALLOW("Always allow")
 }
 
+enum class PostQueueAction(val label: String) {
+    NONE("Nothing"),
+    NOTIFY_ONLY("Notify only"),
+    VIBRATE_AND_SOUND("Sound & vibrate"),
+    CLOSE_APP_WHEN_DONE("Close app")
+}
+
 enum class ProtectionMode(val label: String, val description: String) {
     STANDARD("Standard", "Balanced advertising, tracking, pop-up, and redirect protection."),
     STRICT("Strict", "Aggressive ad/tracker blocking with stricter suspicious navigation rules."),
@@ -190,6 +197,9 @@ data class UdmSettings(
     val scheduleEndTime: String = "06:00",
     val watchedUrls: List<String> = emptyList(),
     val clipboardWatch: Boolean = false,
+    val postQueueAction: PostQueueAction = PostQueueAction.NOTIFY_ONLY,
+    val ffmpegEngineEnabled: Boolean = true,
+    val defaultRemuxContainer: String = "auto",
 
     // Network & Power
     val networkMode: String = "Any network",
@@ -244,8 +254,14 @@ class SettingsRepository(private val context: Context) {
             val settingsObj = if (root.has("settings")) root.getJSONObject("settings") else root
             val parsed = decodeSettings(settingsObj.toString())
             context.udmDataStore.edit { prefs ->
-                prefs[settingsJsonKey] = encodeSettings(parsed)
-                cachedSettings = parsed
+                val existingPin = prefs[settingsJsonKey]?.let { decodeSettings(it).vaultPin }.orEmpty()
+                val merged = if (parsed.vaultPin.isBlank() && existingPin.isNotBlank()) {
+                    parsed.copy(vaultPin = existingPin)
+                } else {
+                    parsed
+                }
+                prefs[settingsJsonKey] = encodeSettings(merged)
+                cachedSettings = merged
             }
             true
         }.getOrDefault(false)
@@ -264,9 +280,11 @@ class SettingsRepository(private val context: Context) {
     }
 
     companion object {
+        private val NON_NUMERIC_REGEX = Regex("[^0-9.]")
+
         fun parseSizeBytes(label: String): Long {
             val clean = label.trim().uppercase()
-            val num = clean.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: return 1024L * 1024L
+            val num = clean.replace(NON_NUMERIC_REGEX, "").toDoubleOrNull() ?: return 1024L * 1024L
             return when {
                 clean.contains("GB") -> (num * 1024L * 1024L * 1024L).toLong()
                 clean.contains("MB") -> (num * 1024L * 1024L).toLong()
@@ -279,11 +297,11 @@ class SettingsRepository(private val context: Context) {
             return when {
                 label.equals("Unlimited", ignoreCase = true) -> 0L
                 label.contains("MB/s", ignoreCase = true) -> {
-                    val v = label.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+                    val v = label.replace(NON_NUMERIC_REGEX, "").toDoubleOrNull() ?: 0.0
                     (v * 1024L * 1024L).toLong()
                 }
                 label.contains("KB/s", ignoreCase = true) -> {
-                    val v = label.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
+                    val v = label.replace(NON_NUMERIC_REGEX, "").toDoubleOrNull() ?: 0.0
                     (v * 1024L).toLong()
                 }
                 else -> 0L
@@ -380,6 +398,9 @@ class SettingsRepository(private val context: Context) {
         obj.put("scheduleEndTime", s.scheduleEndTime)
         obj.put("watchedUrls", JSONArray(s.watchedUrls))
         obj.put("clipboardWatch", s.clipboardWatch)
+        obj.put("postQueueAction", s.postQueueAction.name)
+        obj.put("ffmpegEngineEnabled", s.ffmpegEngineEnabled)
+        obj.put("defaultRemuxContainer", s.defaultRemuxContainer)
         obj.put("networkMode", s.networkMode)
         obj.put("meteredWarning", s.meteredWarning)
         obj.put("pauseBelowBatteryPct", s.pauseBelowBatteryPct)
@@ -546,6 +567,10 @@ class SettingsRepository(private val context: Context) {
                 scheduleEndTime = o.optString("scheduleEndTime", d.scheduleEndTime),
                 watchedUrls = watches,
                 clipboardWatch = o.optBoolean("clipboardWatch", d.clipboardWatch),
+                postQueueAction = runCatching { PostQueueAction.valueOf(o.optString("postQueueAction")) }
+                    .getOrDefault(d.postQueueAction),
+                ffmpegEngineEnabled = o.optBoolean("ffmpegEngineEnabled", d.ffmpegEngineEnabled),
+                defaultRemuxContainer = o.optString("defaultRemuxContainer", d.defaultRemuxContainer).ifBlank { "auto" },
                 networkMode = o.optString("networkMode", d.networkMode),
                 meteredWarning = o.optBoolean("meteredWarning", d.meteredWarning),
                 pauseBelowBatteryPct = o.optInt("pauseBelowBatteryPct", d.pauseBelowBatteryPct).coerceIn(5, 50),

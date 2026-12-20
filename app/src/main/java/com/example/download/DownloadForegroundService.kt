@@ -96,9 +96,11 @@ class DownloadForegroundService : Service() {
                 if (id.isNotBlank()) {
                     engine.removeDownload(id, deleteLocalFile = true)
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    val nid = notificationIdFor(id)
+                    val nid = stableNotificationIdFor(id)
                     nm.cancel(nid)
                     activeNotificationIds.remove(nid)
+                    cachedItemIntents.remove(nid)
+                    downloadIdToNotificationId.remove(id)
                 }
                 return START_NOT_STICKY
             }
@@ -155,7 +157,10 @@ class DownloadForegroundService : Service() {
     }
 
     private fun updateGroupedNotifications(active: List<DownloadEntity>) {
-        if (!hasNotificationPermission()) return
+        if (!hasNotificationPermission()) {
+            stopSelf()
+            return
+        }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         val totalSpeed = active.sumOf { it.speedBytesPerSec }
@@ -166,7 +171,7 @@ class DownloadForegroundService : Service() {
         lastTotalSpeed = totalSpeed
         lastSummaryPct = summaryPct
 
-        val currentIds = active.mapTo(mutableSetOf()) { notificationIdFor(it.id) }
+        val currentIds = active.mapTo(mutableSetOf()) { stableNotificationIdFor(it.id) }
         val setChanged = currentIds != activeNotificationIds
         val now = System.currentTimeMillis()
         if (!setChanged && (now - lastNotifyAtMs) < 1000L) {
@@ -175,7 +180,7 @@ class DownloadForegroundService : Service() {
         lastNotifyAtMs = now
 
         active.forEachIndexed { index, item ->
-            val nid = notificationIdFor(item.id)
+            val nid = stableNotificationIdFor(item.id)
             val pct = if (item.totalBytes > 0L) {
                 ((item.downloadedBytes * 100L) / item.totalBytes).toInt().coerceIn(0, 100)
             } else -1
@@ -192,6 +197,7 @@ class DownloadForegroundService : Service() {
             nm.cancel(it)
             lastItemSignature.remove(it)
             cachedItemIntents.remove(it)
+            downloadIdToNotificationId.entries.removeIf { e -> e.value == it }
         }
         activeNotificationIds.clear()
         activeNotificationIds.addAll(currentIds)
@@ -303,14 +309,24 @@ class DownloadForegroundService : Service() {
         private const val GROUP_KEY_ACTIVE = "com.example.udm.ACTIVE_DOWNLOADS"
         private const val NOTIFICATION_ID = 4101
 
-        private fun notificationIdFor(downloadId: String): Int =
-            4200 + ((downloadId.hashCode() and 0x7FFFFFFF) % 50000)
+        private val downloadIdToNotificationId = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        private val nextItemNotificationId = java.util.concurrent.atomic.AtomicInteger(4200)
+        private val nextEventNotificationId = java.util.concurrent.atomic.AtomicInteger(55000)
+
+        private fun stableNotificationIdFor(downloadId: String): Int =
+            downloadIdToNotificationId.getOrPut(downloadId) {
+                val next = nextItemNotificationId.getAndIncrement()
+                if (next >= 54999) {
+                    nextItemNotificationId.set(4200)
+                }
+                next
+            }
 
         private fun completionNotificationIdFor(key: String): Int =
-            55000 + ((key.hashCode() and 0x7FFFFFFF) % 30000)
+            55000 + (nextEventNotificationId.getAndIncrement() % 30000)
 
         private fun errorNotificationIdFor(key: String): Int =
-            85000 + ((key.hashCode() and 0x7FFFFFFF) % 30000)
+            85000 + (nextEventNotificationId.getAndIncrement() % 30000)
 
         @Volatile
         private var cachedLogoRef: java.lang.ref.WeakReference<Bitmap>? = null
@@ -374,6 +390,30 @@ class DownloadForegroundService : Service() {
                 .setAutoCancel(true)
                 .build()
             nm.notify(errorNotificationIdFor("$fileName|$errorMsg"), notif)
+        }
+
+        fun notifyQueueComplete(context: Context, completedCount: Int, settings: UdmSettings) {
+            if (!settings.notificationsEnabled) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) return
+
+            ensureChannels(context)
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val logo = getCachedLogo(context)
+            val body = if (completedCount == 1) {
+                "1 queued download finished."
+            } else {
+                "$completedCount queued downloads finished."
+            }
+            val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
+                .setSmallIcon(R.drawable.ic_stat_download)
+                .apply { logo?.let { setLargeIcon(it) } }
+                .setContentTitle("Queue complete")
+                .setContentText(body)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(54998, notif)
         }
 
         private fun formatProgressLine(item: DownloadEntity, pct: Int): String {

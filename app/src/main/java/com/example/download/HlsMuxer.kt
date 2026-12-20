@@ -1,14 +1,9 @@
 package com.example.download
 
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.os.StatFs
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
-import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 import java.io.InputStream
 import org.json.JSONArray
@@ -39,13 +34,19 @@ class HlsMuxer(
         val completedSegments: Int,
         val totalSegments: Int,
         val downloadedBytes: Long,
-        val estimatedTotalBytes: Long
+        val estimatedTotalBytes: Long,
+        val isLive: Boolean = false,
+        val recordedDurationSec: Double = 0.0
     )
 
     data class MuxResult(
         val file: File,
         val isMp4Container: Boolean,
-        val isAudioOnly: Boolean = false
+        val isAudioOnly: Boolean = false,
+        val extension: String = if (isMp4Container) (if (isAudioOnly) "m4a" else "mp4") else "ts",
+        val mimeType: String = if (isMp4Container) (if (isAudioOnly) "audio/mp4" else "video/mp4") else "video/mp2t",
+        val isLiveRecording: Boolean = false,
+        val recordedDurationSec: Double = 0.0
     )
 
     private data class ResolvedPlaylists(
@@ -59,7 +60,8 @@ class HlsMuxer(
         val url: String,
         val byteRangeHeader: String? = null,
         val keyUrl: String? = null,
-        val keyIv: ByteArray? = null
+        val keyIv: ByteArray? = null,
+        val durationSec: Double = 0.0
     )
 
     suspend fun downloadAndMuxToMp4(
@@ -71,6 +73,9 @@ class HlsMuxer(
         concurrency: Int,
         httpClient: OkHttpClient = clientProvider(),
         audioOnly: Boolean = false,
+        preferredLanguage: String = "",
+        onLiveDetected: suspend () -> Unit = {},
+        shouldStopLive: () -> Boolean = { false },
         onProgress: suspend (HlsProgress) -> Unit,
         onMuxing: suspend () -> Unit
     ): MuxResult = withContext(Dispatchers.IO) {
@@ -78,6 +83,7 @@ class HlsMuxer(
 
         val existingManifest = readManifest(workDir)
         val effectiveQuality = existingManifest?.preferredQuality?.takeIf { it.isNotBlank() } ?: preferredQuality
+        val effectiveLanguage = existingManifest?.preferredLanguage?.takeIf { it.isNotBlank() } ?: preferredLanguage
         val effectiveAudioOnly = existingManifest?.audioOnly ?: audioOnly
         val cleanHeaders = sanitizeHeaders(headers)
 
@@ -85,11 +91,32 @@ class HlsMuxer(
             playlistUrl = playlistUrl,
             headers = cleanHeaders,
             preferredQuality = effectiveQuality,
+            preferredLanguage = effectiveLanguage,
             preferLowestForAudio = effectiveAudioOnly,
             existingManifest = existingManifest,
             httpClient = httpClient
         )
         val audioPlaylistText = resolved.audioPlaylistUrl?.let { fetchText(it, cleanHeaders, httpClient) }
+        val isLiveStream = !resolved.videoPlaylistText.contains("#EXT-X-ENDLIST", ignoreCase = true)
+
+        if (isLiveStream) {
+            onLiveDetected()
+            return@withContext recordLiveHls(
+                headers = cleanHeaders,
+                workDir = workDir,
+                outputFile = outputFile,
+                videoPlaylistUrl = resolved.videoPlaylistUrl,
+                initialVideoText = resolved.videoPlaylistText,
+                audioPlaylistUrl = resolved.audioPlaylistUrl,
+                initialAudioText = audioPlaylistText,
+                effectiveAudioOnly = effectiveAudioOnly,
+                httpClient = httpClient,
+                shouldStopLive = shouldStopLive,
+                onProgress = onProgress,
+                onMuxing = onMuxing
+            )
+        }
+
         val audioSegments = if (resolved.audioPlaylistUrl != null && !audioPlaylistText.isNullOrBlank()) {
             parseSegments(resolved.audioPlaylistUrl, audioPlaylistText)
         } else {
@@ -128,6 +155,7 @@ class HlsMuxer(
                 videoPlaylistUrl = resolved.videoPlaylistUrl,
                 audioPlaylistUrl = resolved.audioPlaylistUrl,
                 preferredQuality = effectiveQuality,
+                preferredLanguage = effectiveLanguage,
                 audioOnly = downloadAudioOnlyStream,
                 videoKeys = videoKeys,
                 audioKeys = audioKeys
@@ -155,7 +183,15 @@ class HlsMuxer(
         } else null
 
         val keyCache = HashMap<String, ByteArray>()
-        (videoSegments + audioSegments).mapNotNull { it.keyUrl }.distinct().forEach { kUrl ->
+        val pendingSegments = (videoSegments + audioSegments).filter { seg ->
+            val prefix = if (videoSegments.contains(seg)) "vseg" else "aseg"
+            val f = File(workDir, "${prefix}_%05d.bin".format(seg.index))
+            !(f.exists() && f.length() > 0L)
+        }
+        pendingSegments.mapNotNull { it.keyUrl }.distinct().forEach { kUrl ->
+            if (DownloadHelpers.isDisallowedPlaylistSubUrl(kUrl, playlistUrl)) {
+                throw IllegalStateException("Blocked unsafe HLS key URL")
+            }
             val key = fetchBytes(kUrl, cleanHeaders, httpClient)
                 ?: throw IllegalStateException("Failed to fetch HLS encryption key")
             keyCache[kUrl] = key
@@ -206,6 +242,9 @@ class HlsMuxer(
                     }
                     semaphore.withPermit {
                         coroutineContext.ensureActive()
+                        if (DownloadHelpers.isDisallowedPlaylistSubUrl(seg.url, playlistUrl)) {
+                            throw IllegalStateException("Blocked unsafe HLS segment URL")
+                        }
                         val tmp = File(workDir, "${prefix}_%05d.tmp".format(seg.index))
                         val keyBytes = seg.keyUrl?.let { keyCache[it] ?: throw IllegalStateException("Missing AES-128 key") }
                         val iv = if (keyBytes != null) (seg.keyIv ?: defaultSequenceIv(seg.index)) else null
@@ -227,6 +266,9 @@ class HlsMuxer(
 
                         val done = completedCount.incrementAndGet().toInt()
                         val bytes = downloadedBytes.addAndGet(writtenBytes)
+                        if (done % 10 == 0) {
+                            ensureEnoughDiskSpace(workDir, maxOf(32L * 1024L * 1024L, writtenBytes * 8L))
+                        }
                         val now = System.currentTimeMillis()
                         val prev = lastEmitMs.get()
                         if (done == totalCount || (now - prev > 250L && lastEmitMs.compareAndSet(prev, now))) {
@@ -251,68 +293,329 @@ class HlsMuxer(
         ensureEnoughDiskSpace(workDir, downloadedBytes.get() * 2L + 16L * 1024L * 1024L)
         onMuxing()
 
-        var combinedVideo: File? = null
-        if (videoSegments.isNotEmpty()) {
-            val videoFile = File(workDir, "combined_video.ts")
-            FileOutputStream(videoFile).use { out ->
-                if (videoMapFile != null && videoMapFile.exists()) {
-                    videoMapFile.inputStream().use { it.copyTo(out, bufferSize = 65536) }
+        val videoFiles = videoSegments.sortedBy { it.index }.map { File(workDir, "vseg_%05d.bin".format(it.index)) }
+        val audioFiles = audioSegments.sortedBy { it.index }.map { File(workDir, "aseg_%05d.bin".format(it.index)) }
+        finalizeHlsTracks(
+            workDir = workDir,
+            outputFile = outputFile,
+            videoMapFile = videoMapFile,
+            videoFiles = videoFiles,
+            audioMapFile = audioMapFile,
+            audioFiles = audioFiles,
+            downloadAudioOnlyStream = downloadAudioOnlyStream,
+            effectiveAudioOnly = effectiveAudioOnly,
+            isLiveRecording = false,
+            recordedDurationSec = videoSegments.sumOf { it.durationSec }.takeIf { it > 0.0 }
+                ?: audioSegments.sumOf { it.durationSec }
+        )
+    }
+
+    private suspend fun recordLiveHls(
+        headers: Map<String, String>,
+        workDir: File,
+        outputFile: File,
+        videoPlaylistUrl: String,
+        initialVideoText: String,
+        audioPlaylistUrl: String?,
+        initialAudioText: String?,
+        effectiveAudioOnly: Boolean,
+        httpClient: OkHttpClient,
+        shouldStopLive: () -> Boolean,
+        onProgress: suspend (HlsProgress) -> Unit,
+        onMuxing: suspend () -> Unit
+    ): MuxResult {
+        var currentVideoText = initialVideoText
+        var currentAudioText = initialAudioText
+        val keyCache = HashMap<String, ByteArray>()
+        val seenVideoKeys = LinkedHashSet<String>()
+        val seenAudioKeys = LinkedHashSet<String>()
+        val savedVideoFiles = mutableListOf<File>()
+        val savedAudioFiles = mutableListOf<File>()
+        var nextVideoSeq = 0
+        var nextAudioSeq = 0
+        var totalBytes = 0L
+        var recordedDurationSec = 0.0
+        var consecutiveErrors = 0
+        var videoMapFile: File? = null
+        var audioMapFile: File? = null
+
+        val seenVideoFile = File(workDir, "seen_video.txt")
+        val seenAudioFile = File(workDir, "seen_audio.txt")
+        if (seenVideoFile.exists()) {
+            runCatching { seenVideoFile.readLines().filter { it.isNotBlank() }.forEach { seenVideoKeys.add(it) } }
+        }
+        if (seenAudioFile.exists()) {
+            runCatching { seenAudioFile.readLines().filter { it.isNotBlank() }.forEach { seenAudioKeys.add(it) } }
+        }
+
+        // Recover any previously recorded live segments in workDir
+        workDir.listFiles()?.sortedBy { it.name }?.forEach { f ->
+            when {
+                f.name == "init_video.mp4" && f.length() > 0L -> {
+                    videoMapFile = f
+                    totalBytes += f.length()
                 }
-                for (seg in videoSegments.sortedBy { it.index }) {
-                    val segFile = File(workDir, "vseg_%05d.bin".format(seg.index))
-                    if (!segFile.exists() || segFile.length() == 0L) {
-                        throw IllegalStateException("Missing video segment ${seg.index}")
-                    }
-                    segFile.inputStream().use { it.copyTo(out, bufferSize = 65536) }
+                f.name == "init_audio.mp4" && f.length() > 0L -> {
+                    audioMapFile = f
+                    totalBytes += f.length()
+                }
+                f.name.startsWith("vseg_") && f.name.endsWith(".bin") && f.length() > 0L -> {
+                    savedVideoFiles.add(f)
+                    totalBytes += f.length()
+                    nextVideoSeq++
+                }
+                f.name.startsWith("aseg_") && f.name.endsWith(".bin") && f.length() > 0L -> {
+                    savedAudioFiles.add(f)
+                    totalBytes += f.length()
+                    nextAudioSeq++
                 }
             }
+        }
+
+        while (!shouldStopLive()) {
+            coroutineContext.ensureActive()
+            val audioSegs = if (!audioPlaylistUrl.isNullOrBlank() && !currentAudioText.isNullOrBlank()) {
+                parseSegments(audioPlaylistUrl, currentAudioText)
+            } else emptyList()
+            val audioOnlyMode = effectiveAudioOnly && audioSegs.isNotEmpty()
+            val videoSegs = if (audioOnlyMode) emptyList() else parseSegments(videoPlaylistUrl, currentVideoText)
+
+            if (!audioOnlyMode && videoMapFile == null) {
+                videoMapFile = downloadInitMapIfPresent(videoPlaylistUrl, currentVideoText, headers, File(workDir, "init_video.mp4"), httpClient)
+                videoMapFile?.let { totalBytes += it.length() }
+            }
+            if (!audioPlaylistUrl.isNullOrBlank() && !currentAudioText.isNullOrBlank() && audioMapFile == null) {
+                audioMapFile = downloadInitMapIfPresent(audioPlaylistUrl, currentAudioText, headers, File(workDir, "init_audio.mp4"), httpClient)
+                audioMapFile?.let { totalBytes += it.length() }
+            }
+
+            (videoSegs + audioSegs).mapNotNull { it.keyUrl }.distinct().forEach { kUrl ->
+                if (!keyCache.containsKey(kUrl)) {
+                    val key = fetchBytes(kUrl, headers, httpClient)
+                        ?: throw IllegalStateException("Failed to fetch live HLS encryption key")
+                    keyCache[kUrl] = key
+                }
+            }
+
+            var fetchedAny = false
+            for (seg in videoSegs) {
+                if (shouldStopLive()) break
+                val key = canonicalSegmentKey(seg.url, seg.byteRangeHeader)
+                if (!seenVideoKeys.add(key)) continue
+                val dest = File(workDir, "vseg_%05d.bin".format(nextVideoSeq))
+                val tmp = File(workDir, "vseg_%05d.tmp".format(nextVideoSeq))
+                val kBytes = seg.keyUrl?.let { keyCache[it] }
+                val iv = if (kBytes != null) (seg.keyIv ?: defaultSequenceIv(nextVideoSeq)) else null
+                val written = streamSegmentWithRetry(seg.url, headers, seg.byteRangeHeader, tmp, kBytes, iv, 3, httpClient)
+                if (written != null && written > 0L) {
+                    if (!tmp.renameTo(dest)) {
+                        tmp.copyTo(dest, overwrite = true, bufferSize = 65536)
+                        tmp.delete()
+                    }
+                    savedVideoFiles.add(dest)
+                    nextVideoSeq++
+                    totalBytes += written
+                    recordedDurationSec += seg.durationSec.coerceAtLeast(0.0)
+                    fetchedAny = true
+                    consecutiveErrors = 0
+                    onProgress(
+                        HlsProgress(
+                            completedSegments = savedVideoFiles.size + savedAudioFiles.size,
+                            totalSegments = -1,
+                            downloadedBytes = totalBytes,
+                            estimatedTotalBytes = -1L,
+                            isLive = true,
+                            recordedDurationSec = recordedDurationSec
+                        )
+                    )
+                } else {
+                    seenVideoKeys.remove(key)
+                    runCatching { tmp.delete() }
+                }
+            }
+
+            for (seg in audioSegs) {
+                if (shouldStopLive()) break
+                val key = canonicalSegmentKey(seg.url, seg.byteRangeHeader)
+                if (!seenAudioKeys.add(key)) continue
+                val dest = File(workDir, "aseg_%05d.bin".format(nextAudioSeq))
+                val tmp = File(workDir, "aseg_%05d.tmp".format(nextAudioSeq))
+                val kBytes = seg.keyUrl?.let { keyCache[it] }
+                val iv = if (kBytes != null) (seg.keyIv ?: defaultSequenceIv(nextAudioSeq)) else null
+                val written = streamSegmentWithRetry(seg.url, headers, seg.byteRangeHeader, tmp, kBytes, iv, 3, httpClient)
+                if (written != null && written > 0L) {
+                    if (!tmp.renameTo(dest)) {
+                        tmp.copyTo(dest, overwrite = true, bufferSize = 65536)
+                        tmp.delete()
+                    }
+                    savedAudioFiles.add(dest)
+                    nextAudioSeq++
+                    totalBytes += written
+                    if (videoSegs.isEmpty()) recordedDurationSec += seg.durationSec.coerceAtLeast(0.0)
+                    fetchedAny = true
+                    consecutiveErrors = 0
+                    onProgress(
+                        HlsProgress(
+                            completedSegments = savedVideoFiles.size + savedAudioFiles.size,
+                            totalSegments = -1,
+                            downloadedBytes = totalBytes,
+                            estimatedTotalBytes = -1L,
+                            isLive = true,
+                            recordedDurationSec = recordedDurationSec
+                        )
+                    )
+                } else {
+                    seenAudioKeys.remove(key)
+                    runCatching { tmp.delete() }
+                }
+            }
+
+            trimSetIfNeeded(seenVideoKeys, 2000)
+            trimSetIfNeeded(seenAudioKeys, 2000)
+            if (fetchedAny) {
+                runCatching { seenVideoFile.writeText(seenVideoKeys.joinToString("\n")) }
+                runCatching { seenAudioFile.writeText(seenAudioKeys.joinToString("\n")) }
+            }
+
+            if (shouldStopLive()) break
+            if (currentVideoText.contains("#EXT-X-ENDLIST", ignoreCase = true)) break
+
+            val targetDur = Regex("#EXT-X-TARGETDURATION:([0-9.]+)").find(currentVideoText)
+                ?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 4.0
+            val delayMs = (targetDur * 500.0).toLong().coerceIn(1500L, 8_000L)
+            delayWithStopCheck(delayMs, shouldStopLive)
+            if (shouldStopLive()) break
+
+            val refreshedVideo = fetchText(videoPlaylistUrl, headers, httpClient)
+            val refreshedAudio = audioPlaylistUrl?.let { fetchText(it, headers, httpClient) }
+            if (refreshedVideo == null) {
+                consecutiveErrors++
+                if (!fetchedAny && consecutiveErrors >= 10) {
+                    if (savedVideoFiles.isNotEmpty() || savedAudioFiles.isNotEmpty()) break
+                    throw IllegalStateException("Live HLS stream disconnected before any segments were saved.")
+                }
+                delayWithStopCheck((1500L * consecutiveErrors).coerceAtMost(8_000L), shouldStopLive)
+                continue
+            }
+            consecutiveErrors = 0
+            currentVideoText = refreshedVideo
+            if (refreshedAudio != null) currentAudioText = refreshedAudio
+        }
+
+        if (savedVideoFiles.isEmpty() && savedAudioFiles.isEmpty()) {
+            throw IllegalStateException("No segments were recorded from live HLS stream.")
+        }
+
+        ensureEnoughDiskSpace(workDir, totalBytes * 2L + 16L * 1024L * 1024L)
+        onMuxing()
+
+        return finalizeHlsTracks(
+            workDir = workDir,
+            outputFile = outputFile,
+            videoMapFile = videoMapFile,
+            videoFiles = savedVideoFiles,
+            audioMapFile = audioMapFile,
+            audioFiles = savedAudioFiles,
+            downloadAudioOnlyStream = effectiveAudioOnly && savedAudioFiles.isNotEmpty(),
+            effectiveAudioOnly = effectiveAudioOnly,
+            isLiveRecording = true,
+            recordedDurationSec = recordedDurationSec
+        )
+    }
+
+    private fun finalizeHlsTracks(
+        workDir: File,
+        outputFile: File,
+        videoMapFile: File?,
+        videoFiles: List<File>,
+        audioMapFile: File?,
+        audioFiles: List<File>,
+        downloadAudioOnlyStream: Boolean,
+        effectiveAudioOnly: Boolean,
+        isLiveRecording: Boolean,
+        recordedDurationSec: Double
+    ): MuxResult {
+        var combinedVideo: File? = null
+        if (videoFiles.isNotEmpty()) {
+            val videoFile = File(workDir, "combined_video.ts")
+            StreamContainerMuxer.concatenateFilesStreaming(videoMapFile, videoFiles, videoFile)
             combinedVideo = videoFile
         }
 
         var combinedAudio: File? = null
-        if (audioSegments.isNotEmpty()) {
+        if (audioFiles.isNotEmpty()) {
             val audioFile = File(workDir, "combined_audio.ts")
-            FileOutputStream(audioFile).use { out ->
-                if (audioMapFile != null && audioMapFile.exists()) {
-                    audioMapFile.inputStream().use { it.copyTo(out, bufferSize = 65536) }
-                }
-                for (seg in audioSegments.sortedBy { it.index }) {
-                    val segFile = File(workDir, "aseg_%05d.bin".format(seg.index))
-                    if (!segFile.exists() || segFile.length() == 0L) {
-                        throw IllegalStateException("Missing audio segment ${seg.index}")
-                    }
-                    segFile.inputStream().use { it.copyTo(out, bufferSize = 65536) }
-                }
-            }
+            StreamContainerMuxer.concatenateFilesStreaming(audioMapFile, audioFiles, audioFile)
             combinedAudio = audioFile
         }
 
         val result = when {
             downloadAudioOnlyStream && combinedAudio != null && audioMapFile != null && audioMapFile.exists() -> {
-                combinedAudio.copyTo(outputFile, overwrite = true, bufferSize = 65536)
-                MuxResult(outputFile, isMp4Container = true, isAudioOnly = true)
+                if (!combinedAudio.renameTo(outputFile)) {
+                    combinedAudio.copyTo(outputFile, overwrite = true, bufferSize = 65536)
+                }
+                MuxResult(outputFile, isMp4Container = true, isAudioOnly = true, isLiveRecording = isLiveRecording, recordedDurationSec = recordedDurationSec)
             }
             combinedAudio == null && combinedVideo != null && videoMapFile != null && videoMapFile.exists() -> {
-                combinedVideo.copyTo(outputFile, overwrite = true, bufferSize = 65536)
-                MuxResult(outputFile, isMp4Container = true, isAudioOnly = false)
+                if (!combinedVideo.renameTo(outputFile)) {
+                    combinedVideo.copyTo(outputFile, overwrite = true, bufferSize = 65536)
+                }
+                MuxResult(outputFile, isMp4Container = true, isAudioOnly = false, isLiveRecording = isLiveRecording, recordedDurationSec = recordedDurationSec)
             }
             else -> {
                 val inputs = listOfNotNull(combinedVideo, combinedAudio)
-                val muxSuccess = runCatching { remuxStreamsToMp4(inputs, outputFile, audioOnly = effectiveAudioOnly) }.getOrDefault(false)
-                if (muxSuccess && outputFile.exists() && outputFile.length() > 0L) {
-                    MuxResult(outputFile, isMp4Container = true, isAudioOnly = effectiveAudioOnly)
+                val outcome = StreamContainerMuxer.remuxTracks(inputs, outputFile, audioOnly = effectiveAudioOnly)
+                if (outcome.success && outputFile.exists() && outputFile.length() > 0L) {
+                    MuxResult(
+                        file = outputFile,
+                        isMp4Container = outcome.container != StreamContainerMuxer.MuxContainer.WEBM,
+                        isAudioOnly = effectiveAudioOnly,
+                        extension = outcome.container.extension,
+                        mimeType = outcome.container.mimeType,
+                        isLiveRecording = isLiveRecording,
+                        recordedDurationSec = recordedDurationSec
+                    )
                 } else if (!downloadAudioOnlyStream && combinedVideo != null && combinedAudio != null) {
-                    throw IllegalStateException("Failed to merge video and audio tracks into MP4. Segments preserved — tap Resume to retry.")
+                    throw IllegalStateException(
+                        outcome.errorMessage
+                            ?: "Failed to merge video and audio tracks into MP4. Segments preserved — tap Resume to retry."
+                    )
                 } else {
                     val fallbackSource = if (downloadAudioOnlyStream) combinedAudio else (combinedVideo ?: combinedAudio)
                     fallbackSource?.copyTo(outputFile, overwrite = true, bufferSize = 65536)
-                    MuxResult(outputFile, isMp4Container = false, isAudioOnly = downloadAudioOnlyStream)
+                    MuxResult(
+                        file = outputFile,
+                        isMp4Container = false,
+                        isAudioOnly = downloadAudioOnlyStream,
+                        extension = "ts",
+                        mimeType = "video/mp2t",
+                        isLiveRecording = isLiveRecording,
+                        recordedDurationSec = recordedDurationSec
+                    )
                 }
             }
         }
         combinedVideo?.delete()
         combinedAudio?.delete()
-        result
+        return result
+    }
+
+    private suspend fun delayWithStopCheck(totalMs: Long, shouldStop: () -> Boolean) {
+        var remaining = totalMs
+        while (remaining > 0L && !shouldStop()) {
+            coroutineContext.ensureActive()
+            val slice = minOf(remaining, 250L)
+            delay(slice)
+            remaining -= slice
+        }
+    }
+
+    private fun trimSetIfNeeded(set: LinkedHashSet<String>, maxSize: Int) {
+        val it = set.iterator()
+        while (set.size > maxSize && it.hasNext()) {
+            it.next()
+            it.remove()
+        }
     }
 
     private fun ensureEnoughDiskSpace(dir: File, requiredBytes: Long) {
@@ -355,7 +658,8 @@ class HlsMuxer(
         headers: Map<String, String>,
         preferredQuality: String,
         httpClient: OkHttpClient,
-        preferLowestForAudio: Boolean = false
+        preferLowestForAudio: Boolean = false,
+        preferredLanguage: String = ""
     ): ResolvedPlaylists {
         val text = fetchText(playlistUrl, headers, httpClient)
             ?: throw IllegalStateException("Failed to fetch HLS playlist")
@@ -365,7 +669,7 @@ class HlsMuxer(
 
         val prefHeight = preferredQuality.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 1080
         data class Variant(val url: String, val height: Int, val bandwidth: Long, val audioGroupId: String?)
-        data class AudioRendition(val groupId: String, val url: String, val isDefault: Boolean)
+        data class AudioRendition(val groupId: String, val url: String, val isDefault: Boolean, val language: String, val name: String)
 
         val variants = mutableListOf<Variant>()
         val audioRenditions = mutableListOf<AudioRendition>()
@@ -378,10 +682,12 @@ class HlsMuxer(
                 if (type.equals("AUDIO", ignoreCase = true)) {
                     val groupId = Regex("GROUP-ID=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1) ?: ""
                     val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
+                    val lang = Regex("LANGUAGE=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1).orEmpty()
+                    val name = Regex("NAME=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1).orEmpty()
                     val isDef = line.contains("DEFAULT=YES", ignoreCase = true)
                     if (!uri.isNullOrBlank()) {
                         val resolvedAudio = resolveUrl(playlistUrl, uri) ?: uri
-                        audioRenditions.add(AudioRendition(groupId, resolvedAudio, isDef))
+                        audioRenditions.add(AudioRendition(groupId, resolvedAudio, isDef, lang, name))
                     }
                 }
             } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
@@ -407,10 +713,16 @@ class HlsMuxer(
             } ?: variants.maxByOrNull { it.bandwidth } ?: variants.first()
         }
 
-        val selectedAudio = selected.audioGroupId?.let { grp ->
-            audioRenditions.firstOrNull { it.groupId == grp && it.isDefault }?.url
-                ?: audioRenditions.firstOrNull { it.groupId == grp }?.url
-        } ?: if (preferLowestForAudio) audioRenditions.firstOrNull()?.url else null
+        val groupPool = selected.audioGroupId?.let { grp ->
+            audioRenditions.filter { it.groupId == grp }
+        }.orEmpty().ifEmpty {
+            if (preferLowestForAudio) audioRenditions else emptyList()
+        }
+        val selectedAudio = groupPool.firstOrNull {
+            StreamContainerMuxer.languageMatches(it.language, it.name, preferredLanguage)
+        }?.url
+            ?: groupPool.firstOrNull { it.isDefault }?.url
+            ?: groupPool.firstOrNull()?.url
 
         val mediaText = fetchText(selected.url, headers, httpClient)
             ?: throw IllegalStateException("Failed to fetch HLS variant playlist")
@@ -431,12 +743,17 @@ class HlsMuxer(
         var index = 0
         var mediaSeq = 0
 
+        var pendingDurationSec = 0.0
+
         for (rawLine in playlistText.lines()) {
             val line = rawLine.trim()
             if (line.isBlank()) continue
             when {
                 line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
                     mediaSeq = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                }
+                line.startsWith("#EXTINF:") -> {
+                    pendingDurationSec = line.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: 0.0
                 }
                 line.startsWith("#EXT-X-BYTERANGE:") -> {
                     val spec = line.substringAfter(':').trim()
@@ -448,14 +765,20 @@ class HlsMuxer(
                 }
                 line.startsWith("#EXT-X-KEY:") -> {
                     val method = Regex("METHOD=([^,]+)").find(line)?.groupValues?.getOrNull(1)?.trim() ?: "NONE"
-                    if (method.equals("AES-128", ignoreCase = true)) {
-                        val keyUri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
-                        currentKeyUrl = keyUri?.let { resolveUrl(baseUrl, it) ?: it }
-                        val ivHex = Regex("IV=0[xX]([0-9a-fA-F]+)").find(line)?.groupValues?.getOrNull(1)
-                        currentIv = ivHex?.let { hexToBytes(it) }
-                    } else {
-                        currentKeyUrl = null
-                        currentIv = null
+                    when {
+                        method.equals("AES-128", ignoreCase = true) -> {
+                            val keyUri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
+                            currentKeyUrl = keyUri?.let { resolveUrl(baseUrl, it) ?: it }
+                            val ivHex = Regex("IV=0[xX]([0-9a-fA-F]+)").find(line)?.groupValues?.getOrNull(1)
+                            currentIv = ivHex?.let { hexToBytes(it) }
+                        }
+                        method.equals("NONE", ignoreCase = true) -> {
+                            currentKeyUrl = null
+                            currentIv = null
+                        }
+                        else -> {
+                            throw IllegalStateException("Unsupported DRM encryption ($method). Only unencrypted or AES-128 key streams are supported.")
+                        }
                     }
                 }
                 !line.startsWith("#") -> {
@@ -467,10 +790,12 @@ class HlsMuxer(
                             url = segUrl,
                             byteRangeHeader = pendingByteRange,
                             keyUrl = currentKeyUrl,
-                            keyIv = if (currentKeyUrl != null) seqIv else null
+                            keyIv = if (currentKeyUrl != null) seqIv else null,
+                            durationSec = pendingDurationSec
                         )
                     )
                     pendingByteRange = null
+                    pendingDurationSec = 0.0
                     index++
                 }
             }
@@ -487,95 +812,6 @@ class HlsMuxer(
         return "bytes=$offset-$end" to (offset + len)
     }
 
-    private fun remuxStreamsToMp4(inputFiles: List<File>, outputMp4: File, audioOnly: Boolean = false): Boolean {
-        val extractors = mutableListOf<MediaExtractor>()
-        var muxer: MediaMuxer? = null
-        try {
-            muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val trackJobs = mutableListOf<Triple<MediaExtractor, Int, Int>>()
-            var maxBufferSize = 256 * 1024
-
-            for (file in inputFiles) {
-                val extractor = MediaExtractor()
-                extractor.setDataSource(file.absolutePath)
-                extractors.add(extractor)
-                val count = extractor.trackCount
-                for (i in 0 until count) {
-                    val format = extractor.getTrackFormat(i)
-                    val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
-                    val acceptTrack = if (audioOnly) mime.startsWith("audio/") else (mime.startsWith("video/") || mime.startsWith("audio/"))
-                    if (acceptTrack) {
-                        val dstTrack = muxer.addTrack(format)
-                        trackJobs.add(Triple(extractor, i, dstTrack))
-                        if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                            maxBufferSize = maxOf(maxBufferSize, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
-                        }
-                    }
-                }
-            }
-            if (trackJobs.isEmpty()) return false
-
-            muxer.start()
-            val buffer = ByteBuffer.allocate(maxBufferSize)
-            val bufferInfo = MediaCodec.BufferInfo()
-
-            data class ExtractorCursor(
-                val extractor: MediaExtractor,
-                val indexMap: Map<Int, Int>,
-                var hasSample: Boolean,
-                var sampleTimeUs: Long
-            )
-
-            val cursors = mutableListOf<ExtractorCursor>()
-            for (extractor in extractors) {
-                val mappedForThisExtractor = trackJobs.filter { it.first === extractor }
-                if (mappedForThisExtractor.isEmpty()) continue
-                val indexMap = mappedForThisExtractor.associate { it.second to it.third }
-                mappedForThisExtractor.forEach { extractor.selectTrack(it.second) }
-                val initialTrack = extractor.sampleTrackIndex
-                val initialPts = extractor.sampleTime.coerceAtLeast(0L)
-                cursors.add(ExtractorCursor(extractor, indexMap, initialTrack >= 0, initialPts))
-            }
-
-            // Interleave samples across extractors by lowest presentation timestamp (PTS)
-            val lastPtsByTrack = HashMap<Int, Long>()
-            while (true) {
-                val nextCursor = cursors
-                    .filter { it.hasSample }
-                    .minByOrNull { it.sampleTimeUs }
-                    ?: break
-                val extractor = nextCursor.extractor
-                bufferInfo.offset = 0
-                bufferInfo.size = extractor.readSampleData(buffer, 0)
-                if (bufferInfo.size < 0) {
-                    nextCursor.hasSample = false
-                    continue
-                }
-                val rawPts = extractor.sampleTime.coerceAtLeast(0L)
-                bufferInfo.flags = extractor.sampleFlags
-                val dstTrack = nextCursor.indexMap[extractor.sampleTrackIndex]
-                if (dstTrack != null) {
-                    val prevPts = lastPtsByTrack[dstTrack]
-                    val monotonicPts = if (prevPts != null && rawPts <= prevPts) prevPts + 1L else rawPts
-                    lastPtsByTrack[dstTrack] = monotonicPts
-                    bufferInfo.presentationTimeUs = monotonicPts
-                    muxer.writeSampleData(dstTrack, buffer, bufferInfo)
-                }
-                if (extractor.advance()) {
-                    nextCursor.hasSample = extractor.sampleTrackIndex >= 0
-                    nextCursor.sampleTimeUs = extractor.sampleTime.coerceAtLeast(0L)
-                } else {
-                    nextCursor.hasSample = false
-                }
-            }
-
-            muxer.stop()
-            return true
-        } finally {
-            runCatching { muxer?.release() }
-            extractors.forEach { runCatching { it.release() } }
-        }
-    }
 
     private suspend fun fetchText(url: String, headers: Map<String, String>, httpClient: OkHttpClient): String? {
         repeat(3) { attempt ->
@@ -754,6 +990,10 @@ class HlsMuxer(
                 }
             }
         }.toMutableMap()
+        if (cleaned.keys.none { it.equals("Origin", ignoreCase = true) }) {
+            val ref = cleaned.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+            DownloadHelpers.deriveOrigin(ref)?.let { cleaned["Origin"] = it }
+        }
         return cleaned
     }
 
@@ -782,6 +1022,7 @@ class HlsMuxer(
         val videoPlaylistUrl: String,
         val audioPlaylistUrl: String?,
         val preferredQuality: String,
+        val preferredLanguage: String = "",
         val audioOnly: Boolean,
         val videoKeys: List<String>,
         val audioKeys: List<String>
@@ -791,6 +1032,7 @@ class HlsMuxer(
         playlistUrl: String,
         headers: Map<String, String>,
         preferredQuality: String,
+        preferredLanguage: String,
         preferLowestForAudio: Boolean,
         existingManifest: PinnedManifest?,
         httpClient: OkHttpClient
@@ -821,7 +1063,8 @@ class HlsMuxer(
             headers = headers,
             preferredQuality = preferredQuality,
             httpClient = httpClient,
-            preferLowestForAudio = preferLowestForAudio
+            preferLowestForAudio = preferLowestForAudio,
+            preferredLanguage = preferredLanguage
         )
     }
 
@@ -836,6 +1079,7 @@ class HlsMuxer(
             videoPlaylistUrl = json.optString("videoPlaylistUrl"),
             audioPlaylistUrl = json.optString("audioPlaylistUrl").takeIf { it.isNotBlank() },
             preferredQuality = json.optString("preferredQuality"),
+            preferredLanguage = json.optString("preferredLanguage"),
             audioOnly = json.optBoolean("audioOnly", false),
             videoKeys = List(vArr.length()) { vArr.optString(it) },
             audioKeys = List(aArr.length()) { aArr.optString(it) }
@@ -849,6 +1093,7 @@ class HlsMuxer(
                 put("videoPlaylistUrl", manifest.videoPlaylistUrl)
                 put("audioPlaylistUrl", manifest.audioPlaylistUrl ?: "")
                 put("preferredQuality", manifest.preferredQuality)
+                put("preferredLanguage", manifest.preferredLanguage)
                 put("audioOnly", manifest.audioOnly)
                 put("videoKeys", JSONArray(manifest.videoKeys))
                 put("audioKeys", JSONArray(manifest.audioKeys))

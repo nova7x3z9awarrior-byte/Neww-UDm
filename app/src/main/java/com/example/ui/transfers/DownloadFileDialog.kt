@@ -70,7 +70,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.preferences.UdmSettings
 import com.example.download.DownloadEngine
+import com.example.download.DownloadHelpers
 import com.example.download.DownloadRequestOptions
+import com.example.download.FfmpegMediaEngine
 import com.example.ui.PendingDownloadPrompt
 import com.example.ui.components.HairlineDivider
 import com.example.ui.theme.LocalUdmPalette
@@ -124,6 +126,8 @@ fun DownloadFileDialog(
     var partsCount by remember { mutableFloatStateOf(settings.partsCount.toFloat()) }
     var customReferer by remember { mutableStateOf(prompt.headers["Referer"] ?: prompt.pageUrl) }
     var useSystemManager by remember { mutableStateOf(false) }
+    var selectedContainer by remember { mutableStateOf(settings.defaultRemuxContainer.ifBlank { "auto" }) }
+    var perItemSpeedCap by remember { mutableStateOf(0L) }
 
     var expandUrl by remember { mutableStateOf(false) }
     var showHeaders by remember { mutableStateOf(false) }
@@ -157,7 +161,9 @@ fun DownloadFileDialog(
             if (customReferer.isNotBlank()) put("Referer", customReferer.trim())
         }
         val combinedName = buildCombinedFileName()
-        val isHls = prompt.isHls || urlText.lowercase().substringBefore('?').endsWith(".m3u8")
+        val isHls = prompt.isHls ||
+            DownloadHelpers.isHlsOrDashUrl(urlText) ||
+            FfmpegMediaEngine.isFfmpegProtocolUrl(urlText)
         return DownloadRequestOptions(
             url = urlText.trim(),
             fileName = combinedName,
@@ -175,7 +181,9 @@ fun DownloadFileDialog(
             useAdvanceMethod = useAdvanceMethod,
             startImmediately = startImmediately,
             useSystemDownloadManager = useSystemManager,
-            knownSizeBytes = prompt.knownSizeBytes
+            knownSizeBytes = prompt.knownSizeBytes,
+            perItemSpeedLimitBytesPerSec = perItemSpeedCap,
+            outputContainer = FfmpegMediaEngine.normalizeOutputContainer(selectedContainer)
         )
     }
 
@@ -218,6 +226,7 @@ fun DownloadFileDialog(
                                 fontWeight = FontWeight.Bold
                             )
                             val resumeBadge = when {
+                                FfmpegMediaEngine.isFfmpegProtocolUrl(urlText) -> "FFmpeg stream"
                                 prompt.isProbing -> "Checking..."
                                 prompt.resumeSupported == true -> "Resume"
                                 prompt.resumeSupported == false -> "No resume"
@@ -347,9 +356,10 @@ fun DownloadFileDialog(
                                 value = urlText,
                                 onValueChange = { newUrl ->
                                     urlText = newUrl
-                                    if (newUrl.startsWith("http", ignoreCase = true) && !userEditedName) {
-                                        val isHlsUrl = newUrl.lowercase().substringBefore('?').endsWith(".m3u8")
-                                        val rawInferred = DownloadEngine.inferFileName(newUrl, isHlsUrl)
+                                    if (DownloadHelpers.isSupportedDownloadUrl(newUrl) && !userEditedName) {
+                                        val isStreamUrl = DownloadHelpers.isHlsOrDashUrl(newUrl) ||
+                                            FfmpegMediaEngine.isFfmpegProtocolUrl(newUrl)
+                                        val rawInferred = DownloadEngine.inferFileName(newUrl, isStreamUrl)
                                         val inferred = if (settings.assistantEnabled) {
                                             DownloadEngine.cleanSmartFileName(rawInferred)
                                         } else {
@@ -359,7 +369,7 @@ fun DownloadFileDialog(
                                         baseName = if (dot > 0) inferred.substring(0, dot) else inferred
                                         extName = if (dot > 0) inferred.substring(dot + 1) else ""
                                         if (!userEditedFolder) {
-                                            saveFolder = computeCategorizedPath(inferred, isHlsUrl)
+                                            saveFolder = computeCategorizedPath(inferred, isStreamUrl)
                                         }
                                     }
                                 },
@@ -735,6 +745,71 @@ fun DownloadFileDialog(
                                     .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
                                     .padding(horizontal = 8.dp, vertical = 5.dp)
                             )
+                            Text("Output format (FFmpeg remux)", color = p.textSecondary, fontSize = 10.sp)
+                            val containers = listOf("auto", "mp4", "mkv", "mov", "webm", "ts", "m4a", "mp3")
+                            containers.chunked(4).forEach { rowC ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    rowC.forEach { c ->
+                                        val active = selectedContainer == c
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .minimumInteractiveComponentSize()
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(if (active) p.accentSoft else p.surface)
+                                                .border(1.dp, if (active) p.accent else p.borderSubtle, RoundedCornerShape(7.dp))
+                                                .clickable { selectedContainer = c }
+                                                .padding(vertical = 5.dp)
+                                                .testTag("dl_container_$c"),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = if (c == "auto") "Auto" else c.uppercase(),
+                                                color = if (active) p.accent else p.textSecondary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Text("Item speed cap", color = p.textSecondary, fontSize = 10.sp)
+                            val capOptions = listOf(
+                                0L to "Global",
+                                512L * 1024L to "512 KB/s",
+                                1024L * 1024L to "1 MB/s",
+                                2L * 1024L * 1024L to "2 MB/s",
+                                5L * 1024L * 1024L to "5 MB/s",
+                                10L * 1024L * 1024L to "10 MB/s"
+                            )
+                            capOptions.chunked(3).forEach { rowCap ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    rowCap.forEach { (bps, label) ->
+                                        val active = perItemSpeedCap == bps
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .minimumInteractiveComponentSize()
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(if (active) p.accentSoft else p.surface)
+                                                .border(1.dp, if (active) p.accent else p.borderSubtle, RoundedCornerShape(7.dp))
+                                                .clickable { perItemSpeedCap = bps }
+                                                .padding(vertical = 5.dp)
+                                                .testTag("dl_speed_cap_$bps"),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                color = if (active) p.accent else p.textSecondary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             UdmCheckboxItem(
                                 label = "System Download Manager",
                                 checked = useSystemManager

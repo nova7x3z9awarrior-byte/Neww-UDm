@@ -50,7 +50,10 @@ class SearchSuggestionService(
 
             clientProvider().newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
-                val body = resp.body?.string().orEmpty()
+                val source = resp.body?.source() ?: return@use emptyList()
+                val maxBytes = 128L * 1024L
+                source.request(maxBytes)
+                val body = source.buffer.readByteString(minOf(source.buffer.size, maxBytes)).utf8()
                 if (body.isBlank()) return@use emptyList()
                 val root = JSONArray(body)
                 if (isDuck && (root.length() <= 1 || root.optJSONArray(1) == null)) {

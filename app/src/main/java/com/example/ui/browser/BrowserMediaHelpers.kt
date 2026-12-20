@@ -42,8 +42,14 @@ object BrowserMediaHelpers {
         "trailer"
     )
 
+    private val WV_TOKEN_REGEX = Regex(";\\s*wv(?=\\)|;)")
+    private val VERSION_TOKEN_REGEX = Regex("Version/\\d+(?:\\.\\d+)*\\s+")
+    private val MULTI_SPACE_REGEX = Regex("\\s{2,}")
+
     @Volatile
     private var cachedMobileUa: String? = null
+
+    fun getCachedOrFallbackMobileUa(): String = cachedMobileUa ?: FALLBACK_MOBILE_UA
 
     /**
      * Derives a real Chrome Mobile UA matching this device's actual WebView Chromium version
@@ -51,16 +57,19 @@ object BrowserMediaHelpers {
      */
     fun getMobileUserAgent(context: Context): String {
         cachedMobileUa?.let { return it }
-        val resolved = runCatching {
-            val raw = WebSettings.getDefaultUserAgent(context)
-            raw.replace(Regex(";\\s*wv(?=\\)|;)"), "")
-                .replace(Regex("Version/\\d+(?:\\.\\d+)*\\s+"), "")
-                .replace(Regex("\\s{2,}"), " ")
-                .trim()
-                .takeIf { it.isNotBlank() }
-        }.getOrNull() ?: FALLBACK_MOBILE_UA
-        cachedMobileUa = resolved
-        return resolved
+        synchronized(this) {
+            cachedMobileUa?.let { return it }
+            val resolved = runCatching {
+                val raw = WebSettings.getDefaultUserAgent(context)
+                raw.replace(WV_TOKEN_REGEX, "")
+                    .replace(VERSION_TOKEN_REGEX, "")
+                    .replace(MULTI_SPACE_REGEX, " ")
+                    .trim()
+                    .takeIf { it.isNotBlank() }
+            }.getOrNull() ?: FALLBACK_MOBILE_UA
+            cachedMobileUa = resolved
+            return resolved
+        }
     }
 
     /**

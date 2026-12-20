@@ -34,8 +34,14 @@ import com.example.data.preferences.ProtectionMode
 import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.UdmSettings
 import com.example.download.DownloadEngine
+import com.example.download.DownloadHelpers
 import com.example.download.DownloadMetadataProbe
 import com.example.download.DownloadRequestOptions
+import com.example.download.DuplicateAction
+import com.example.download.DuplicateFileConflict
+import com.example.download.FfmpegMediaEngine
+import com.example.download.PostQueueEvent
+import com.example.download.QueueMoveAction
 import com.example.security.VaultCrypto
 import com.example.ui.components.MainNavTab
 import java.util.UUID
@@ -51,6 +57,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -132,21 +139,23 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     val downloadEngine = app.downloadEngine
 
     val settings: StateFlow<UdmSettings> = settingsRepo.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UdmSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, UdmSettings())
 
     val filterUpdateState: StateFlow<FilterUpdateState> = adBlockEngine.filterUpdateState
 
     val transfers: StateFlow<List<DownloadEntity>> = downloadEngine.downloadsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val postQueueEvents = downloadEngine.postQueueEvents
 
     val bookmarks: StateFlow<List<BookmarkEntity>> = browserDao.observeBookmarks()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val history: StateFlow<List<HistoryEntity>> = browserDao.observeHistory()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val savedCredentials: StateFlow<List<SavedCredentialEntity>> = browserDao.observeCredentials()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val detectedMediaByTab: StateFlow<Map<String, List<DetectedMediaItem>>> = mediaExtractor.mediaByTab
 
@@ -197,6 +206,18 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     // Pre-download confirmation modal ("Download file!")
     private val _pendingDownloadPrompt = MutableStateFlow<PendingDownloadPrompt?>(null)
     val pendingDownloadPrompt: StateFlow<PendingDownloadPrompt?> = _pendingDownloadPrompt.asStateFlow()
+
+    // Duplicate file conflict popup ("Keep Both / Rename / Overwrite")
+    private val _duplicateFileConflict = MutableStateFlow<DuplicateFileConflict?>(null)
+    val duplicateFileConflict: StateFlow<DuplicateFileConflict?> = _duplicateFileConflict.asStateFlow()
+
+    // Hidden downloads vault state
+    private val _showHiddenTransfers = MutableStateFlow(false)
+    val showHiddenTransfers: StateFlow<Boolean> = _showHiddenTransfers.asStateFlow()
+
+    private val _vaultFailedAttempts = MutableStateFlow(0)
+    @Volatile
+    private var vaultLockedUntilMs: Long = 0L
 
     private val _recentFolders = MutableStateFlow(
         listOf(
@@ -250,9 +271,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             mediaExtractor.mediaByTab.collect { mediaMap ->
                 val s = settings.value
-                if (!s.autoDownloadEnabled) return@collect
+                if (!s.autoDownloadEnabled || mediaMap.isEmpty()) return@collect
                 if (s.autoDownloadWifiOnly && !isCurrentlyOnWifi()) return@collect
-                mediaMap.values.flatten().forEach { item ->
+                mediaMap.values.forEach { items ->
+                    items.forEach { item ->
                     if (item.category != MediaCategory.VIDEO && item.category != MediaCategory.AUDIO) return@forEach
                     if (item.sizeBytes > 0L && item.sizeBytes < s.minVideoFileSizeBytes) return@forEach
                     val key = "${item.pageUrl}|${item.url}"
@@ -276,6 +298,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         )
                         showToast("Auto-downloading $finalName")
+                    }
                     }
                 }
             }
@@ -375,7 +398,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         isHls: Boolean = false,
         knownSizeBytes: Long = -1L
     ) {
-        val hlsFlag = isHls || url.lowercase().substringBefore('?').endsWith(".m3u8")
+        val hlsFlag = isHls || DownloadHelpers.isHlsOrDashUrl(url) || FfmpegMediaEngine.isFfmpegProtocolUrl(url)
         val effectivePageUrl = pageUrl.ifBlank {
             _browserTabs.value.firstOrNull { it.id == _activeBrowserTabId.value }?.url.orEmpty()
         }
@@ -393,6 +416,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             DownloadEngine.sanitizeFileName(rawName)
         }
+        val isHttpProbeable = url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
         _pendingDownloadPrompt.value = PendingDownloadPrompt(
             url = url.trim(),
             fileName = initialName,
@@ -400,10 +424,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             headers = headers,
             isHls = hlsFlag,
             knownSizeBytes = knownSizeBytes,
-            resumeSupported = if (hlsFlag) true else null,
-            isProbing = url.startsWith("http", ignoreCase = true)
+            resumeSupported = if (hlsFlag) !FfmpegMediaEngine.isFfmpegProtocolUrl(url) else null,
+            isProbing = isHttpProbeable
         )
-        if (url.startsWith("http", ignoreCase = true)) {
+        if (isHttpProbeable) {
             probePromptUrl(url.trim(), headers)
         }
     }
@@ -461,11 +485,75 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         if (!folder.isNullOrBlank()) {
             _recentFolders.update { list -> (listOf(folder) + list).distinct().take(6) }
         }
+        viewModelScope.launch {
+            val conflict = downloadEngine.findDuplicateConflict(options)
+            if (conflict != null) {
+                _duplicateFileConflict.value = conflict
+                return@launch
+            }
+            launchDownloadWithToast(options)
+        }
+    }
+
+    fun dismissDuplicateConflict() {
+        _duplicateFileConflict.value = null
+        showToast("Download skipped (existing file kept)")
+    }
+
+    fun resolveDuplicateKeepBoth() {
+        val conflict = _duplicateFileConflict.value ?: return
+        _duplicateFileConflict.value = null
+        launchDownloadWithToast(
+            conflict.options.copy(
+                fileName = conflict.suggestedRename,
+                duplicateAction = DuplicateAction.KEEP_BOTH
+            )
+        )
+    }
+
+    fun resolveDuplicateRename(newFileName: String) {
+        val conflict = _duplicateFileConflict.value ?: return
+        val cleanName = DownloadHelpers.sanitizeFileName(newFileName)
+        if (cleanName.isBlank()) {
+            showToast("Please enter a valid filename")
+            return
+        }
+        viewModelScope.launch {
+            val renamedOpts = conflict.options.copy(
+                fileName = cleanName,
+                duplicateAction = DuplicateAction.ASK
+            )
+            val secondConflict = downloadEngine.findDuplicateConflict(renamedOpts)
+            if (secondConflict != null) {
+                _duplicateFileConflict.value = secondConflict
+                showToast("\"$cleanName\" also already exists")
+                return@launch
+            }
+            _duplicateFileConflict.value = null
+            launchDownloadWithToast(renamedOpts.copy(duplicateAction = DuplicateAction.RENAME))
+        }
+    }
+
+    fun resolveDuplicateOverwrite() {
+        val conflict = _duplicateFileConflict.value ?: return
+        _duplicateFileConflict.value = null
+        launchDownloadWithToast(
+            conflict.options.copy(
+                fileName = conflict.resolvedFileName,
+                duplicateAction = DuplicateAction.OVERWRITE,
+                overwriteExistingId = conflict.existingDownloadId
+            )
+        )
+    }
+
+    private fun launchDownloadWithToast(options: DownloadRequestOptions) {
         downloadEngine.startNewDownload(options)
         _transfersScrollTopTick.value += 1
         val msg = when {
             options.useSystemDownloadManager -> "Handed off to System Download Manager"
             !options.startImmediately -> "Added to Transfers queue"
+            options.duplicateAction == DuplicateAction.OVERWRITE -> "Overwriting existing file"
+            options.duplicateAction == DuplicateAction.KEEP_BOTH -> "Saving copy as ${options.fileName}"
             else -> "Download started"
         }
         showToast(msg)
@@ -477,6 +565,39 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             DownloadStatus.PAUSED, DownloadStatus.ERROR -> downloadEngine.resumeDownload(item.id)
             DownloadStatus.FINISHED -> Unit
         }
+    }
+
+    fun resumeAllPausedDownloads() {
+        downloadEngine.resumeAllPaused()
+        showToast("Resuming paused queue")
+    }
+
+    fun clearFinishedDownloads() {
+        downloadEngine.clearFinishedDownloads(deleteFiles = false)
+        showToast("Cleared finished downloads")
+    }
+
+    fun moveDownloadPriority(id: String, action: QueueMoveAction) {
+        downloadEngine.moveQueuePriority(id, action)
+        val label = when (action) {
+            QueueMoveAction.TOP -> "Moved to top of queue"
+            QueueMoveAction.UP -> "Priority increased"
+            QueueMoveAction.DOWN -> "Priority lowered"
+        }
+        showToast(label)
+    }
+
+    fun setDownloadSpeedLimit(id: String, bytesPerSec: Long) {
+        downloadEngine.setPerItemSpeedLimit(id, bytesPerSec)
+        val label = if (bytesPerSec <= 0L) "Using global speed limit" else "Speed cap: ${DownloadHelpers.formatSpeedCapLabel(bytesPerSec)}"
+        showToast(label)
+    }
+
+    fun setDownloadOutputContainer(id: String, container: String) {
+        val norm = FfmpegMediaEngine.normalizeOutputContainer(container)
+        downloadEngine.setOutputContainer(id, norm)
+        val label = if (norm.isBlank()) "Output format: Auto" else "Output format: ${norm.uppercase()}"
+        showToast(label)
     }
 
     fun pauseAllDownloads() {
@@ -582,43 +703,16 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun restoreSavedBrowserTabs() {
         val raw = settingsRepo.loadBrowserTabsJson()
-        if (!raw.isNullOrBlank()) {
-            runCatching {
-                val root = org.json.JSONObject(raw)
-                val arr = root.optJSONArray("tabs")
-                val savedActiveId = root.optString("activeTabId", "")
-                val restored = buildList {
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.optJSONObject(i) ?: continue
-                            val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
-                            val url = o.optString("url", "")
-                            val title = o.optString("title").ifBlank { if (url.isBlank()) "New Tab" else url }
-                            val subtitle = o.optString("subtitle").ifBlank { if (url.isBlank()) "Start Page" else url }
-                            val desktopSite = o.optBoolean("desktopSite", false)
-                            add(
-                                BrowserTab(
-                                    id = id,
-                                    title = title,
-                                    subtitle = subtitle,
-                                    url = url,
-                                    incognito = false,
-                                    desktopSite = desktopSite
-                                )
-                            )
-                        }
-                    }
-                }
-                if (restored.isNotEmpty()) {
-                    // Only overwrite if user hasn't already added/navigated tabs before restore completed
-                    val current = _browserTabs.value
-                    val stillDefault = current.size == 1 && current.first().id == "tab_initial" && current.first().url.isBlank()
-                    if (stillDefault) {
-                        _browserTabs.value = restored
-                        val targetActive = restored.firstOrNull { it.id == savedActiveId }?.id ?: restored.first().id
-                        _activeBrowserTabId.value = targetActive
-                    }
-                }
+        val decoded = withContext(Dispatchers.Default) {
+            BrowserTabSerializer.decodeTabsJson(raw)
+        }
+        if (decoded != null) {
+            val current = _browserTabs.value
+            val stillDefault = current.size == 1 && current.first().id == "tab_initial" && current.first().url.isBlank()
+            if (stillDefault) {
+                _browserTabs.value = decoded.tabs
+                val targetActive = decoded.tabs.firstOrNull { it.id == decoded.activeTabId }?.id ?: decoded.tabs.first().id
+                _activeBrowserTabId.value = targetActive
             }
         }
         tabsRestored = true
@@ -628,28 +722,13 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         if (!tabsRestored) return
         val snapshotTabs = _browserTabs.value.filter { !it.incognito }
         val snapshotActiveId = _activeBrowserTabId.value
-        val json = runCatching {
-            val arr = org.json.JSONArray()
-            snapshotTabs.forEach { t ->
-                arr.put(
-                    org.json.JSONObject().apply {
-                        put("id", t.id)
-                        put("title", t.title)
-                        put("subtitle", t.subtitle)
-                        put("url", t.url)
-                        put("desktopSite", t.desktopSite)
-                    }
-                )
-            }
-            org.json.JSONObject().apply {
-                put("activeTabId", snapshotActiveId)
-                put("tabs", arr)
-            }.toString()
-        }.getOrNull() ?: return
 
         persistTabsJob?.cancel()
         persistTabsJob = viewModelScope.launch {
             if (!immediate) delay(250L)
+            val json = withContext(Dispatchers.Default) {
+                BrowserTabSerializer.encodeTabsJson(snapshotTabs, snapshotActiveId)
+            } ?: return@launch
             settingsRepo.saveBrowserTabsJson(json)
         }
     }
@@ -846,6 +925,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             webViewLoadedInitialUrl.remove(t.id)
             synchronized(webViewAccessOrder) { webViewAccessOrder.remove(t.id) }
             tabSearchGraceUntilMs.remove(t.id)
+            tabUserHistoryNavUntilMs.remove(t.id)
             mediaExtractor.clearForTab(t.id)
             redirectProtectionEngine.clearTabState(t.id)
             clearPendingRedirectsForTab(t.id)
@@ -867,6 +947,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             webViewLoadedInitialUrl.remove(t.id)
             synchronized(webViewAccessOrder) { webViewAccessOrder.remove(t.id) }
             tabSearchGraceUntilMs.remove(t.id)
+            tabUserHistoryNavUntilMs.remove(t.id)
             mediaExtractor.clearForTab(t.id)
             redirectProtectionEngine.clearTabState(t.id)
             clearPendingRedirectsForTab(t.id)
@@ -937,35 +1018,54 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshAddressSuggestions(query: String) {
         suggestionJob?.cancel()
         val trimmed = query.trim()
-        val localMatches = buildList {
-            bookmarks.value.forEach { bm ->
-                if (trimmed.isBlank() || bm.title.contains(trimmed, true) || bm.url.contains(trimmed, true)) {
-                    add(AddressSuggestion(text = bm.title, subtitle = bm.url, isHistoryOrBookmark = true, url = bm.url))
-                }
-            }
-            history.value.forEach { h ->
-                if (trimmed.isBlank() || h.title.contains(trimmed, true) || h.url.contains(trimmed, true)) {
-                    if (none { it.url == h.url }) {
-                        add(AddressSuggestion(text = h.title, subtitle = h.url, isHistoryOrBookmark = true, url = h.url))
-                    }
-                }
-            }
-        }.take(6)
-
-        _addressSuggestions.value = localMatches
-        if (trimmed.length < 2 || trimmed.contains("://")) return
+        val isIncognito = getActiveTab().incognito
+        val bookmarksSnapshot = bookmarks.value
+        val historySnapshot = history.value
 
         suggestionJob = viewModelScope.launch {
-            delay(180L)
-            val webSugs = searchSuggestionService.fetchWebSuggestions(trimmed, settings.value.searchEngine)
-            val combined = buildList {
-                addAll(localMatches)
-                webSugs.forEach { sug ->
-                    if (none { it.text.equals(sug, true) && !it.isHistoryOrBookmark }) {
-                        add(AddressSuggestion(text = sug, isHistoryOrBookmark = false))
+            val localMatches = withContext(Dispatchers.Default) {
+                val seenUrls = HashSet<String>(16)
+                val out = ArrayList<AddressSuggestion>(6)
+                for (bm in bookmarksSnapshot) {
+                    if (out.size >= 6) break
+                    if (trimmed.isBlank() || bm.title.contains(trimmed, true) || bm.url.contains(trimmed, true)) {
+                        if (seenUrls.add(bm.url)) {
+                            out.add(AddressSuggestion(text = bm.title, subtitle = bm.url, isHistoryOrBookmark = true, url = bm.url))
+                        }
                     }
                 }
-            }.take(10)
+                if (out.size < 6) {
+                    for (h in historySnapshot) {
+                        if (out.size >= 6) break
+                        if (trimmed.isBlank() || h.title.contains(trimmed, true) || h.url.contains(trimmed, true)) {
+                            if (seenUrls.add(h.url)) {
+                                out.add(AddressSuggestion(text = h.title, subtitle = h.url, isHistoryOrBookmark = true, url = h.url))
+                            }
+                        }
+                    }
+                }
+                out
+            }
+
+            _addressSuggestions.value = localMatches
+            if (isIncognito) return@launch
+            if (trimmed.length < 2 || trimmed.contains("://")) return@launch
+
+            delay(180L)
+            if (getActiveTab().incognito) return@launch
+            val webSugs = searchSuggestionService.fetchWebSuggestions(trimmed, settings.value.searchEngine)
+            val combined = withContext(Dispatchers.Default) {
+                val seenWeb = HashSet<String>(webSugs.size)
+                buildList(10) {
+                    addAll(localMatches)
+                    for (sug in webSugs) {
+                        if (size >= 10) break
+                        if (seenWeb.add(sug.lowercase())) {
+                            add(AddressSuggestion(text = sug, isHistoryOrBookmark = false))
+                        }
+                    }
+                }
+            }
             _addressSuggestions.value = combined
         }
     }
@@ -976,8 +1076,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun returnTabToStartPage(tabId: String) {
+        val wasIncognito = _browserTabs.value.firstOrNull { it.id == tabId }?.incognito == true
         webViews.remove(tabId)?.let { wv ->
-            destroyWebViewSafely(wv)
+            destroyWebViewSafely(wv, clearData = wasIncognito)
         }
         webViewLoadedInitialUrl.remove(tabId)
         synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
@@ -1248,7 +1349,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addRedirectRule(sourceInput: String, targetInput: String, allow: Boolean): Boolean {
-        val src = normalizeRuleDomain(sourceInput, allowWildcard = true) ?: "*"
+        val trimmedSource = sourceInput.trim()
+        val src = if (trimmedSource.isBlank() || trimmedSource == "*") {
+            "*"
+        } else {
+            normalizeRuleDomain(trimmedSource, allowWildcard = false) ?: return false
+        }
         val dst = normalizeRuleDomain(targetInput, allowWildcard = false) ?: return false
         redirectProtectionEngine.clearCaches()
         if (allow) {
@@ -1583,22 +1689,61 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setShowHiddenTransfers(show: Boolean) {
+        _showHiddenTransfers.value = show
+    }
+
+    fun getVaultPinLockoutRemainingMs(): Long {
+        val remaining = vaultLockedUntilMs - System.currentTimeMillis()
+        return if (remaining > 0L) remaining else 0L
+    }
+
     fun isVaultLocked(): Boolean = settings.value.vaultPin.isNotBlank()
 
     fun verifyVaultPin(pin: String): Boolean {
+        if (getVaultPinLockoutRemainingMs() > 0L) return false
         val stored = settings.value.vaultPin
+        if (stored.isBlank()) return true
         val matched = VaultCrypto.verifyPin(pin, stored)
-        if (matched && stored.isNotBlank() && !VaultCrypto.isPinHash(stored)) {
-            updateSettings { it.copy(vaultPin = VaultCrypto.hashPin(pin.trim())) }
+        if (matched) {
+            _vaultFailedAttempts.value = 0
+            vaultLockedUntilMs = 0L
+            if (!VaultCrypto.isPinHash(stored)) {
+                updateSettings { it.copy(vaultPin = VaultCrypto.hashPin(pin.trim())) }
+            }
+        } else {
+            val fails = _vaultFailedAttempts.value + 1
+            _vaultFailedAttempts.value = fails
+            if (fails >= 5) {
+                val backoffSec = (30L * (1L shl (fails - 5).coerceAtMost(4))).coerceAtMost(300L)
+                vaultLockedUntilMs = System.currentTimeMillis() + backoffSec * 1000L
+            }
         }
         return matched
     }
 
-    fun updateVaultPin(pin: String) {
-        val clean = pin.trim()
+    fun updateVaultPin(newPin: String, currentPin: String = ""): Boolean {
+        val stored = settings.value.vaultPin
+        if (stored.isNotBlank()) {
+            if (getVaultPinLockoutRemainingMs() > 0L) {
+                val secs = (getVaultPinLockoutRemainingMs() / 1000L).coerceAtLeast(1L)
+                showToast("Too many attempts. Try again in ${secs}s")
+                return false
+            }
+            if (!verifyVaultPin(currentPin)) {
+                showToast("Current Vault PIN is incorrect")
+                return false
+            }
+        }
+        val clean = newPin.trim()
         val hashed = if (clean.isEmpty()) "" else VaultCrypto.hashPin(clean)
         updateSettings { it.copy(vaultPin = hashed) }
+        if (clean.isEmpty()) {
+            _vaultFailedAttempts.value = 0
+            vaultLockedUntilMs = 0L
+        }
         showToast(if (clean.isEmpty()) "Vault PIN removed" else "Vault PIN updated")
+        return true
     }
 
     // Settings helper
@@ -1607,7 +1752,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun buildBackupJson(): String {
-        val dlList = downloadDao.getAllOnce()
+        // Exclude hidden vault downloads from unauthenticated backup exports
+        val dlList = downloadDao.getAllOnce().filterNot { it.hiddenFile }
         val arr = JSONArray().apply {
             dlList.forEach { d ->
                 put(
@@ -1616,6 +1762,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                         .put("url", d.url)
                         .put("pageUrl", d.pageUrl)
                         .put("status", d.status.name)
+                        .put("headersJson", d.headersJson)
+                        .put("isHls", d.isHls)
+                        .put("saveFolder", d.saveFolder)
+                        .put("expectedChecksum", d.expectedChecksum)
                 )
             }
         }
@@ -1654,76 +1804,42 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                     val existingUrls = downloadDao.getAllOnce().map { it.url }.toSet()
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
-                        val url = obj.optString("url")
+                        val url = obj.optString("url").trim()
+                        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) continue
+                        if (existingUrls.contains(url)) continue
                         val fileName = obj.optString("fileName")
                         val pageUrl = obj.optString("pageUrl")
-                        val statusStr = obj.optString("status")
-                        if (url.isNotBlank() && !existingUrls.contains(url)) {
-                            val startActive = statusStr == DownloadStatus.DOWNLOADING.name ||
-                                statusStr == DownloadStatus.QUEUED.name ||
-                                statusStr == DownloadStatus.MUXING.name
-                            val resolvedName = fileName.takeIf { it.isNotBlank() }
-                                ?: DownloadEngine.inferFileName(url, url.lowercase().substringBefore('?').endsWith(".m3u8"))
-                            if (startActive) {
-                                downloadEngine.startNewDownload(
-                                    DownloadRequestOptions(
-                                        url = url,
-                                        fileName = resolvedName,
-                                        pageUrl = pageUrl,
-                                        startImmediately = true
-                                    )
-                                )
-                            } else {
-                                downloadEngine.startNewDownload(
-                                    DownloadRequestOptions(
-                                        url = url,
-                                        fileName = resolvedName,
-                                        pageUrl = pageUrl,
-                                        startImmediately = false
-                                    )
-                                )
-                            }
-                        }
+                        val headersJson = obj.optString("headersJson")
+                        val headers = if (headersJson.isNotBlank()) DownloadHelpers.decodeHeaders(headersJson) else emptyMap()
+                        val isHls = obj.optBoolean("isHls", false) || DownloadHelpers.isHlsOrDashUrl(url)
+                        val saveFolder = obj.optString("saveFolder").takeIf { it.isNotBlank() }
+                        val resolvedName = fileName.takeIf { it.isNotBlank() }
+                            ?: DownloadEngine.inferFileName(url, isHls)
+                        // Never auto-start arbitrary URLs from an imported backup; restore paused for safety
+                        downloadEngine.startNewDownload(
+                            DownloadRequestOptions(
+                                url = url,
+                                fileName = resolvedName,
+                                pageUrl = pageUrl,
+                                headers = headers,
+                                isHls = isHls,
+                                customFolder = saveFolder,
+                                startImmediately = false,
+                                duplicateAction = DuplicateAction.KEEP_BOTH
+                            )
+                        )
                     }
                 }
             }
-            showToast("Backup restored")
+            showToast("Backup restored (downloads added paused)")
         } else {
             showToast("Invalid backup file")
         }
         return ok
     }
 
-    fun buildAddressOrSearchUrl(input: String, currentSettings: UdmSettings): String {
-        val trimmed = input.trim()
-        if (trimmed.isBlank()) return ""
-        if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
-            return trimmed
-        }
-        val looksLikeDomain = !trimmed.contains(' ') && trimmed.contains('.') && !trimmed.endsWith('.')
-        if (looksLikeDomain) {
-            val scheme = if (currentSettings.tryHttpsFirst) "https://" else "http://"
-            return "$scheme$trimmed"
-        }
-        val encoded = java.net.URLEncoder.encode(trimmed, "UTF-8")
-        return when (currentSettings.searchEngine) {
-            "Google" -> "https://www.google.com/search?q=$encoded"
-            "Brave" -> "https://search.brave.com/search?q=$encoded"
-            "Bing" -> "https://www.bing.com/search?q=$encoded"
-            "DuckDuckGo" -> "https://html.duckduckgo.com/html/?q=$encoded"
-            else -> {
-                val custom: CustomSearchEngine? = currentSettings.customSearchEngines.firstOrNull {
-                    it.name.equals(currentSettings.searchEngine, true)
-                }
-                if (custom != null) {
-                    val tpl = if (custom.urlTemplate.startsWith("http")) custom.urlTemplate else "https://${custom.urlTemplate}"
-                    if (tpl.contains("%s")) tpl.replace("%s", encoded) else "$tpl$encoded"
-                } else {
-                    "https://www.google.com/search?q=$encoded"
-                }
-            }
-        }
-    }
+    fun buildAddressOrSearchUrl(input: String, currentSettings: UdmSettings): String =
+        BrowserTabSerializer.buildAddressOrSearchUrl(input, currentSettings)
 
     override fun onCleared() {
         webViews.values.forEach { wv ->

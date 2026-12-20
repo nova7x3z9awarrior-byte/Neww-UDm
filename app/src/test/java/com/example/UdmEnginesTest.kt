@@ -2189,6 +2189,45 @@ class UdmEnginesTest {
             )
         )
     }
+
+    @Test
+    fun optimizationAndModularizationChecks_cachesAndMediaUrlHelper() {
+        // AdBlockEngine.trimCaches() clears cached verdicts and CSS safely under memory pressure
+        val adBlock = AdBlockEngine()
+        assertEquals(
+            BlockVerdict.BLOCK_AD,
+            adBlock.evaluateRequest("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "example.com", true, false, emptyList())
+        )
+        assertTrue(adBlock.verdictCacheSize() > 0)
+        assertTrue(adBlock.cosmeticCssFor("example.com", AdBlockEngine.ALL_LIST_IDS).isNotEmpty())
+        adBlock.trimCaches()
+        assertEquals(0, adBlock.verdictCacheSize())
+        assertEquals(
+            BlockVerdict.BLOCK_AD,
+            adBlock.evaluateRequest("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", "example.com", true, false, emptyList())
+        )
+
+        // Media URL extension detection (HashSet O(1) lookup)
+        assertTrue(com.example.ui.browser.isMediaOrStreamUrlForCookies("https://cdn.example.com/movie.m3u8?token=1"))
+        assertTrue(com.example.ui.browser.isMediaOrStreamUrlForCookies("https://cdn.example.com/clip.MP4#t=5"))
+        assertFalse(com.example.ui.browser.isMediaOrStreamUrlForCookies("https://example.com/article.html"))
+
+        // Transfer file-type icon resolution (Video, Audio, Image, Document, Archive, App, Fallback)
+        val videoItem = com.example.data.local.DownloadEntity(
+            id = "v1", url = "https://cdn.example/stream.m3u8", fileName = "movie_1080p.mp4", saveFolder = "Download/UDM", isHls = true
+        )
+        assertEquals("Video", com.example.ui.transfers.resolveTransferFileCategory(videoItem))
+        assertTrue(com.example.ui.transfers.fileCategoryIcon("Video").name.endsWith("Movie"))
+        val mimeVideoFallback = com.example.data.local.DownloadEntity(
+            id = "v2", url = "https://cdn.example/videoplayback", fileName = "videoplayback", saveFolder = "Download/UDM", mimeType = "video/mp4"
+        )
+        assertEquals("Video", com.example.ui.transfers.resolveTransferFileCategory(mimeVideoFallback))
+
+        val audioOverride = videoItem.copy(id = "a1", outputContainer = "mp3")
+        assertEquals("Audio", com.example.ui.transfers.resolveTransferFileCategory(audioOverride))
+        assertTrue(com.example.ui.transfers.fileCategoryIcon("Audio").name.endsWith("MusicNote"))
+        assertTrue(com.example.ui.transfers.fileCategoryIcon("Compressed").name.endsWith("FolderZip"))
+    }
 }
 
 

@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.TypeConverter
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 class UdmTypeConverters {
@@ -18,16 +19,40 @@ class UdmTypeConverters {
 
 @Dao
 interface DownloadDao {
-    @Query("SELECT * FROM downloads ORDER BY createdAt DESC")
+    @Query("SELECT * FROM downloads ORDER BY queuePriority DESC, createdAt DESC")
     fun observeAll(): Flow<List<DownloadEntity>>
 
-    @Query("SELECT * FROM downloads ORDER BY createdAt DESC")
+    @Query("SELECT * FROM downloads ORDER BY queuePriority DESC, createdAt DESC")
     suspend fun getAllOnce(): List<DownloadEntity>
+
+    @Query("SELECT * FROM downloads WHERE status = 'PAUSED' ORDER BY queuePriority DESC, createdAt DESC")
+    suspend fun getPausedDownloads(): List<DownloadEntity>
+
+    @Query("SELECT COUNT(*) FROM downloads WHERE status = 'PAUSED' AND errorMessage LIKE 'Scheduled for%'")
+    suspend fun countScheduledPaused(): Int
+
+    @Query("SELECT id FROM downloads WHERE status IN ('DOWNLOADING', 'QUEUED', 'MUXING')")
+    suspend fun getActiveAndQueuedIds(): List<String>
+
+    @Query("SELECT id FROM downloads WHERE status = 'FINISHED'")
+    suspend fun getFinishedIds(): List<String>
+
+    @Query("SELECT perItemSpeedLimitBytesPerSec FROM downloads WHERE id = :id LIMIT 1")
+    suspend fun getPerItemSpeedLimit(id: String): Long?
+
+    @Query("SELECT * FROM downloads WHERE LOWER(fileName) = LOWER(:fileName) AND hiddenFile = :hiddenFile")
+    suspend fun findByFileNameAndHidden(fileName: String, hiddenFile: Boolean): List<DownloadEntity>
+
+    @Query("SELECT * FROM downloads WHERE status = 'QUEUED' ORDER BY queuePriority DESC, createdAt DESC")
+    suspend fun getQueuedDownloads(): List<DownloadEntity>
+
+    @Query("SELECT fileName FROM downloads WHERE LOWER(saveFolder) = LOWER(:saveFolder) AND hiddenFile = :hiddenFile")
+    suspend fun getFileNamesInFolder(saveFolder: String, hiddenFile: Boolean): List<String>
 
     @Query("SELECT * FROM downloads WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): DownloadEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(item: DownloadEntity)
 
     @Query(
@@ -60,6 +85,24 @@ interface DownloadDao {
     @Query("UPDATE downloads SET fileName = :fileName, localPath = :localPath, contentUri = :contentUri WHERE id = :id")
     suspend fun updateFileLocation(id: String, fileName: String, localPath: String, contentUri: String)
 
+    @Query("UPDATE downloads SET queuePriority = :priority WHERE id = :id")
+    suspend fun updateQueuePriority(id: String, priority: Int)
+
+    @Query("SELECT COALESCE(MAX(queuePriority), 0) FROM downloads")
+    suspend fun getMaxQueuePriority(): Int
+
+    @Query("UPDATE downloads SET perItemSpeedLimitBytesPerSec = :bytesPerSec WHERE id = :id")
+    suspend fun updatePerItemSpeedLimit(id: String, bytesPerSec: Long)
+
+    @Query("UPDATE downloads SET outputContainer = :container WHERE id = :id")
+    suspend fun updateOutputContainer(id: String, container: String)
+
+    @Query("UPDATE downloads SET status = 'QUEUED', speedBytesPerSec = 0, errorMessage = '' WHERE status = 'PAUSED'")
+    suspend fun resumeAllPaused()
+
+    @Query("DELETE FROM downloads WHERE status = 'FINISHED'")
+    suspend fun deleteFinished()
+
     @Query("DELETE FROM downloads WHERE id = :id")
     suspend fun deleteById(id: String)
 
@@ -69,7 +112,7 @@ interface DownloadDao {
     @Query("SELECT * FROM download_chunks WHERE downloadId = :downloadId ORDER BY startByte ASC")
     fun observeChunks(downloadId: String): Flow<List<DownloadChunkEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertChunks(chunks: List<DownloadChunkEntity>)
 
     @Query("UPDATE download_chunks SET currentByte = :currentByte, completed = :completed WHERE downloadId = :downloadId AND chunkIndex = :chunkIndex")

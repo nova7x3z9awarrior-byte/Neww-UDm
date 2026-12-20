@@ -117,11 +117,9 @@ class RedirectProtectionEngine(
     private val reputationLock = Any()
 
     private val trustedCdnHosts = setOf(
-        "cloudfront.net", "akamaized.net", "akamaihd.net", "fastly.net",
-        "cloudflarestorage.com", "r2.dev", "amazonaws.com", "s3.amazonaws.com",
-        "googleapis.com", "storage.googleapis.com", "googleusercontent.com",
-        "github.com", "githubusercontent.com", "objects.githubusercontent.com",
-        "gitlab.com", "sourceforge.net", "mediafire.com", "mega.nz",
+        "akamaized.net", "akamaihd.net", "fastly.net",
+        "cloudflarestorage.com", "objects.githubusercontent.com",
+        "githubusercontent.com", "sourceforge.net", "mediafire.com", "mega.nz",
         "drive.google.com", "dropbox.com", "dropboxusercontent.com", "1drv.ms",
         "onedrive.live.com", "archive.org", "cdn.jsdelivr.net", "unpkg.com"
     )
@@ -274,7 +272,8 @@ class RedirectProtectionEngine(
     fun isCdnOrDownloadDestination(url: String, host: String?): Boolean {
         if (url.isBlank()) return false
         val path = url.lowercase().substringBefore('?')
-        if (downloadExtensions.any { path.endsWith(it) }) return true
+        val dot = path.lastIndexOf('.')
+        if (dot != -1 && path.substring(dot) in downloadExtensions) return true
         if (host.isNullOrBlank()) return false
         val cleanHost = host.lowercase().removePrefix("www.")
         if (trustedCdnHosts.any { cleanHost == it || cleanHost.endsWith(".$it") }) return true
@@ -381,7 +380,7 @@ class RedirectProtectionEngine(
         }
 
         val isBadwareOrHighMalicious = rep.isBadware || threat.score >= config.highRiskBlockThreshold
-        if (isBadwareOrHighMalicious && !isSiteAllowlisted(srcHost, siteDisabled, allowedSites)) {
+        if (isBadwareOrHighMalicious) {
             return RedirectDecision(
                 category = RedirectCategory.HIGHLY_SUSPICIOUS,
                 action = RedirectAction.BLOCK,
@@ -470,7 +469,9 @@ class RedirectProtectionEngine(
         }
 
         val isDownloadOrCdn = rep.isDownloadOrCdnHost || isCdnOrDownloadDestination(cleanUrl, destHost)
-        val hasExplicitMediaOrTrustedCdn = downloadExtensions.any { cleanUrl.lowercase().substringBefore('?').endsWith(it) } ||
+        val cleanPath = cleanUrl.lowercase().substringBefore('?')
+        val cleanDot = cleanPath.lastIndexOf('.')
+        val hasExplicitMediaOrTrustedCdn = (cleanDot != -1 && cleanPath.substring(cleanDot) in downloadExtensions) ||
             trustedCdnHosts.any { destHost.lowercase().removePrefix("www.").let { ch -> ch == it || ch.endsWith(".$it") } }
         val allowCdnAutoBypass = isDownloadOrCdn &&
             (!context.isNewWindow || hasExplicitMediaOrTrustedCdn) &&
@@ -590,8 +591,7 @@ class RedirectProtectionEngine(
             context.initiationMethod == NavigationInitiation.JS_OPEN &&
             !matchesIntendedTarget &&
             (!context.hasUserGesture || context.tapType != "link" ||
-                Regex("(/go/|/out/|/visit/|/jump/|/clk/|/redir|[?&](url|to|target|dest)=)", RegexOption.IGNORE_CASE)
-                    .containsMatchIn(cleanUrl))
+                SAME_SITE_REDIRECTOR_REGEX.containsMatchIn(cleanUrl))
         if (isSameSiteRedirectorPopup) {
             score += 48
             signals += "unexpected_new_window"
@@ -761,9 +761,14 @@ class RedirectProtectionEngine(
         enabledLists: Set<String>
     ): ReputationCacheEntry {
         val now = System.currentTimeMillis()
-        if (host.isNotBlank()) {
+        val pathPart = runCatching {
+            val idx = url.indexOf('/', startIndex = url.indexOf("://").takeIf { it >= 0 }?.plus(3) ?: 0)
+            if (idx >= 0) url.substring(idx).substringBefore('?').substringBefore('#').lowercase() else ""
+        }.getOrDefault("")
+        val cacheKey = if (host.isNotBlank()) "$host|$pathPart" else ""
+        if (cacheKey.isNotBlank()) {
             synchronized(reputationLock) {
-                val cached = reputationCache[host]
+                val cached = reputationCache[cacheKey]
                 if (cached != null && now - cached.cachedAtMs < 60_000L) {
                     return cached
                 }
@@ -786,9 +791,9 @@ class RedirectProtectionEngine(
             isBadware = badwareVerdict != BlockVerdict.ALLOW,
             cachedAtMs = now
         )
-        if (host.isNotBlank()) {
+        if (cacheKey.isNotBlank()) {
             synchronized(reputationLock) {
-                reputationCache[host] = entry
+                reputationCache[cacheKey] = entry
             }
         }
         return entry
@@ -822,4 +827,11 @@ class RedirectProtectionEngine(
 
     private fun normalizeUrlForMatch(url: String): String =
         url.trim().trimEnd('/')
+
+    private companion object {
+        val SAME_SITE_REDIRECTOR_REGEX = Regex(
+            "(/go/|/out/|/visit/|/jump/|/clk/|/redir|[?&](url|to|target|dest)=)",
+            RegexOption.IGNORE_CASE
+        )
+    }
 }

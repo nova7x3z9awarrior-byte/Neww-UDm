@@ -1,0 +1,452 @@
+package com.example.download
+
+import android.os.Build
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegSession
+import com.arthenica.ffmpegkit.ReturnCode
+import java.io.File
+import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+
+data class FfmpegStreamProgress(
+    val outputBytes: Long,
+    val timeMs: Long,
+    val bitrateKbps: Double
+)
+
+data class FfmpegMuxResult(
+    val success: Boolean,
+    val outputFile: File,
+    val extension: String,
+    val mimeType: String,
+    val errorMessage: String = ""
+)
+
+/**
+ * Safe wrapper around FFmpegKit (maintained LGPL https build) supporting:
+ * - RTMP / RTMPS / RTSP / MMS / MMST / MMSH / Smooth Streaming (.ism/.ismc/.isml) capture
+ * - Lossless container remuxing (-c copy) for MP4, MKV, MOV, WebM, TS, M4A, MP3
+ * - Fallback remuxing when native MediaMuxer rejects codecs/containers (e.g., AC3/EAC3/FLAC/AV1/VP9)
+ * - Graceful stop & finalization for live streams
+ *
+ * Uses argument arrays exclusively (never shell string interpolation) and safely
+ * disables native execution on Robolectric/JVM unit tests.
+ */
+object FfmpegMediaEngine {
+
+    val SUPPORTED_OUTPUT_CONTAINERS = listOf("auto", "mp4", "mkv", "mov", "webm", "ts", "m4a", "mp3")
+
+    private val ALLOWED_SCHEMES = setOf("http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "mms", "mmst", "mmsh")
+    private val FFMPEG_EXCLUSIVE_SCHEMES = setOf("rtmp", "rtmps", "rtsp", "rtsps", "mms", "mmst", "mmsh")
+
+    private val activeSessions = ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var availabilityCache: Boolean? = null
+
+    fun isAvailable(): Boolean {
+        availabilityCache?.let { return it }
+        val isRobolectric = runCatching {
+            Build.FINGERPRINT.equals("robolectric", ignoreCase = true) ||
+                Build.BRAND.equals("robolectric", ignoreCase = true)
+        }.getOrDefault(true)
+        if (isRobolectric) {
+            availabilityCache = false
+            return false
+        }
+        val ok = runCatching {
+            Class.forName("com.arthenica.ffmpegkit.FFmpegKit")
+            // Verify native library linkage via a lightweight static access
+            com.arthenica.ffmpegkit.FFmpegKitConfig.getVersion() != null
+        }.getOrDefault(false)
+        availabilityCache = ok
+        return ok
+    }
+
+    fun isSupportedDownloadUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        val scheme = runCatching { URI(trimmed).scheme?.lowercase() }.getOrNull()
+            ?: trimmed.substringBefore("://", "").lowercase()
+        return scheme in ALLOWED_SCHEMES
+    }
+
+    fun isFfmpegProtocolUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        val scheme = runCatching { URI(trimmed).scheme?.lowercase() }.getOrNull()
+            ?: trimmed.substringBefore("://", "").lowercase()
+        if (scheme in FFMPEG_EXCLUSIVE_SCHEMES) return true
+
+        val cleanLower = trimmed.lowercase().substringBefore('?').substringBefore('#')
+        return cleanLower.endsWith(".ism") ||
+            cleanLower.endsWith(".ismc") ||
+            cleanLower.endsWith(".isml") ||
+            cleanLower.contains(".ism/manifest") ||
+            cleanLower.contains(".isml/manifest")
+    }
+
+    fun isSmoothStreamingUrl(url: String): Boolean {
+        val cleanLower = url.trim().lowercase().substringBefore('?').substringBefore('#')
+        return cleanLower.endsWith(".ism") ||
+            cleanLower.endsWith(".ismc") ||
+            cleanLower.endsWith(".isml") ||
+            cleanLower.contains(".ism/manifest") ||
+            cleanLower.contains(".isml/manifest")
+    }
+
+    fun normalizeOutputContainer(raw: String?): String {
+        val cleaned = raw?.trim()?.lowercase()?.removePrefix(".").orEmpty()
+        return when (cleaned) {
+            "", "auto", "default" -> ""
+            "mpegts", "m2ts" -> "ts"
+            "matroska" -> "mkv"
+            "mp4", "mkv", "mov", "webm", "ts", "m4a", "mp3" -> cleaned
+            else -> ""
+        }
+    }
+
+    fun containerMimeType(container: String): String = when (normalizeOutputContainer(container)) {
+        "mp4" -> "video/mp4"
+        "mkv" -> "video/x-matroska"
+        "mov" -> "video/quicktime"
+        "webm" -> "video/webm"
+        "ts" -> "video/mp2t"
+        "m4a" -> "audio/mp4"
+        "mp3" -> "audio/mpeg"
+        else -> "video/mp4"
+    }
+
+    fun sanitizeHeaderBlock(headers: Map<String, String>): String {
+        if (headers.isEmpty()) return ""
+        val sb = StringBuilder()
+        headers.forEach { (rawKey, rawVal) ->
+            val key = rawKey.replace("\r", "").replace("\n", "").trim()
+            val value = rawVal.replace("\r", "").replace("\n", "").trim()
+            if (key.isNotEmpty() && value.isNotEmpty() && !key.equals("Host", ignoreCase = true) &&
+                !key.equals("Content-Length", ignoreCase = true)
+            ) {
+                sb.append(key).append(": ").append(value).append("\r\n")
+            }
+        }
+        return sb.toString()
+    }
+
+    fun buildRecordArgs(
+        url: String,
+        headers: Map<String, String>,
+        outputPath: String,
+        outputContainer: String = "",
+        audioOnly: Boolean = false
+    ): Array<String> {
+        val cleanUrl = url.trim()
+        require(isSupportedDownloadUrl(cleanUrl)) { "Unsupported stream URL scheme." }
+        val normalizedExt = normalizeOutputContainer(outputContainer).ifBlank {
+            if (audioOnly) "m4a" else "mkv"
+        }
+        val effectiveAudioOnly = audioOnly || normalizedExt == "m4a" || normalizedExt == "mp3"
+        val scheme = runCatching { URI(cleanUrl).scheme?.lowercase() }.getOrNull().orEmpty()
+        val isHttp = scheme == "http" || scheme == "https"
+
+        val args = mutableListOf(
+            "-y",
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-nostdin"
+        )
+
+        if (isHttp) {
+            args.addAll(listOf("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"))
+            val headerBlock = sanitizeHeaderBlock(headers)
+            if (headerBlock.isNotEmpty()) {
+                args.addAll(listOf("-headers", headerBlock))
+            }
+            headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                ?.replace("\r", "")?.replace("\n", "")?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { ua ->
+                    args.addAll(listOf("-user_agent", ua))
+                }
+        } else if (scheme == "rtsp" || scheme == "rtsps") {
+            args.addAll(listOf("-rtsp_transport", "tcp"))
+        }
+
+        args.addAll(listOf("-i", cleanUrl))
+
+        if (effectiveAudioOnly) {
+            args.add("-vn")
+            if (normalizedExt == "mp3") {
+                args.addAll(listOf("-c:a", "libmp3lame", "-q:a", "2"))
+            } else {
+                args.addAll(listOf("-c:a", "copy"))
+            }
+        } else {
+            args.addAll(listOf("-c", "copy"))
+        }
+
+        if (normalizedExt == "mp4" || normalizedExt == "mov" || normalizedExt == "m4a") {
+            args.addAll(listOf("-movflags", "+faststart"))
+        }
+
+        if (normalizedExt == "ts") {
+            args.addAll(listOf("-f", "mpegts"))
+        } else if (normalizedExt == "mkv") {
+            args.addAll(listOf("-f", "matroska"))
+        }
+
+        args.add(outputPath)
+        return args.toTypedArray()
+    }
+
+    fun buildRemuxArgs(
+        inputFiles: List<File>,
+        outputPath: String,
+        targetContainer: String,
+        audioOnly: Boolean = false,
+        subtitleFile: File? = null
+    ): Array<String> {
+        require(inputFiles.isNotEmpty()) { "At least one input file is required for remuxing." }
+        val ext = normalizeOutputContainer(targetContainer).ifBlank {
+            if (audioOnly) "m4a" else "mp4"
+        }
+        val effectiveAudioOnly = audioOnly || ext == "m4a" || ext == "mp3"
+
+        val args = mutableListOf(
+            "-y",
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-nostdin"
+        )
+
+        inputFiles.forEach { file ->
+            args.addAll(listOf("-i", file.absolutePath))
+        }
+        val hasSubtitle = !effectiveAudioOnly && subtitleFile != null && subtitleFile.exists() && subtitleFile.length() > 0L
+        if (hasSubtitle) {
+            args.addAll(listOf("-i", subtitleFile!!.absolutePath))
+        }
+
+        if (effectiveAudioOnly) {
+            args.add("-vn")
+            if (ext == "mp3") {
+                args.addAll(listOf("-c:a", "libmp3lame", "-q:a", "2"))
+            } else {
+                args.addAll(listOf("-c:a", "copy"))
+            }
+        } else {
+            if (inputFiles.size >= 2) {
+                args.addAll(listOf("-map", "0:v:0?", "-map", "1:a:0?"))
+                if (hasSubtitle) {
+                    args.addAll(listOf("-map", "2:s:0?"))
+                }
+            } else if (hasSubtitle) {
+                args.addAll(listOf("-map", "0", "-map", "1:s:0?"))
+            }
+            args.addAll(listOf("-c:v", "copy", "-c:a", "copy"))
+            if (hasSubtitle) {
+                when (ext) {
+                    "mp4", "mov" -> args.addAll(listOf("-c:s", "mov_text"))
+                    "mkv" -> args.addAll(listOf("-c:s", "copy"))
+                    else -> args.add("-sn")
+                }
+            }
+        }
+
+        if (ext == "mp4" || ext == "mov" || ext == "m4a") {
+            args.addAll(listOf("-movflags", "+faststart"))
+        } else if (ext == "ts") {
+            args.addAll(listOf("-f", "mpegts"))
+        } else if (ext == "mkv") {
+            args.addAll(listOf("-f", "matroska"))
+        }
+
+        args.add(outputPath)
+        return args.toTypedArray()
+    }
+
+    fun cancelSession(downloadId: String) {
+        val sessionId = activeSessions.remove(downloadId) ?: return
+        if (!isAvailable()) return
+        runCatching {
+            FFmpegKit.cancel(sessionId)
+        }
+    }
+
+    suspend fun recordStreamToFile(
+        downloadId: String,
+        url: String,
+        headers: Map<String, String>,
+        outputFile: File,
+        outputContainer: String = "",
+        audioOnly: Boolean = false,
+        shouldStop: () -> Boolean = { false },
+        onProgress: suspend (FfmpegStreamProgress) -> Unit = {}
+    ): FfmpegMuxResult = withContext(Dispatchers.IO) {
+        val targetExt = normalizeOutputContainer(outputContainer).ifBlank {
+            if (audioOnly) "m4a" else "mkv"
+        }
+        val mime = containerMimeType(targetExt)
+
+        if (!isSupportedDownloadUrl(url)) {
+            return@withContext FfmpegMuxResult(false, outputFile, targetExt, mime, "Unsupported stream URL scheme.")
+        }
+        if (!isAvailable()) {
+            return@withContext FfmpegMuxResult(
+                false,
+                outputFile,
+                targetExt,
+                mime,
+                "FFmpeg engine is unavailable on this runtime."
+            )
+        }
+
+        outputFile.parentFile?.mkdirs()
+        if (outputFile.exists()) outputFile.delete()
+
+        val args = try {
+            buildRecordArgs(
+                url = url,
+                headers = headers,
+                outputPath = outputFile.absolutePath,
+                outputContainer = targetExt,
+                audioOnly = audioOnly
+            )
+        } catch (e: Throwable) {
+            return@withContext FfmpegMuxResult(false, outputFile, targetExt, mime, e.message ?: "Invalid FFmpeg arguments")
+        }
+
+        val finished = AtomicBoolean(false)
+        val lastTimeMs = AtomicLong(0L)
+        val lastBitrate = AtomicReference(0.0)
+        val resultSession = AtomicReference<FFmpegSession?>(null)
+        val stopRequested = AtomicBoolean(false)
+
+        val session = FFmpegKit.executeWithArgumentsAsync(
+            args,
+            { completed ->
+                resultSession.set(completed)
+                finished.set(true)
+            },
+            null,
+            { stats ->
+                lastTimeMs.set(stats.time.toLong().coerceAtLeast(0L))
+                lastBitrate.set(stats.bitrate.coerceAtLeast(0.0))
+            }
+        )
+        activeSessions[downloadId] = session.sessionId
+
+        try {
+            while (!finished.get()) {
+                if (shouldStop() && stopRequested.compareAndSet(false, true)) {
+                    runCatching { FFmpegKit.cancel(session.sessionId) }
+                }
+                val bytes = if (outputFile.exists()) outputFile.length().coerceAtLeast(0L) else 0L
+                onProgress(
+                    FfmpegStreamProgress(
+                        outputBytes = bytes,
+                        timeMs = lastTimeMs.get(),
+                        bitrateKbps = lastBitrate.get()
+                    )
+                )
+                delay(450L)
+            }
+        } finally {
+            if (!finished.get()) {
+                runCatching { FFmpegKit.cancel(session.sessionId) }
+            }
+            activeSessions.remove(downloadId)
+        }
+
+        val completed = resultSession.get()
+        val returnCode = completed?.returnCode
+        val hasUsableOutput = outputFile.exists() && outputFile.length() > 1024L
+        val succeeded = ReturnCode.isSuccess(returnCode) ||
+            (ReturnCode.isCancel(returnCode) && stopRequested.get() && hasUsableOutput)
+
+        if (succeeded && hasUsableOutput) {
+            FfmpegMuxResult(true, outputFile, targetExt, mime)
+        } else {
+            val failSummary = completed?.failStackTrace?.take(200)
+                ?: completed?.output?.lines()?.lastOrNull { it.isNotBlank() }?.take(180)
+                ?: "Stream recording failed."
+            FfmpegMuxResult(false, outputFile, targetExt, mime, failSummary)
+        }
+    }
+
+    suspend fun remuxWithFfmpeg(
+        downloadId: String,
+        inputFiles: List<File>,
+        outputFile: File,
+        targetContainer: String,
+        audioOnly: Boolean = false,
+        subtitleFile: File? = null
+    ): FfmpegMuxResult = withContext(Dispatchers.IO) {
+        val ext = normalizeOutputContainer(targetContainer).ifBlank {
+            if (audioOnly) "m4a" else "mp4"
+        }
+        val mime = containerMimeType(ext)
+
+        if (!isAvailable()) {
+            return@withContext FfmpegMuxResult(
+                false,
+                outputFile,
+                ext,
+                mime,
+                "FFmpeg engine is unavailable on this runtime."
+            )
+        }
+        val validInputs = inputFiles.filter { it.exists() && it.length() > 0L }
+        if (validInputs.isEmpty()) {
+            return@withContext FfmpegMuxResult(false, outputFile, ext, mime, "No valid media input files found.")
+        }
+
+        outputFile.parentFile?.mkdirs()
+        if (outputFile.exists()) outputFile.delete()
+
+        val args = try {
+            buildRemuxArgs(
+                inputFiles = validInputs,
+                outputPath = outputFile.absolutePath,
+                targetContainer = ext,
+                audioOnly = audioOnly,
+                subtitleFile = subtitleFile
+            )
+        } catch (e: Throwable) {
+            return@withContext FfmpegMuxResult(false, outputFile, ext, mime, e.message ?: "Invalid remux arguments")
+        }
+
+        val session = suspendCancellableCoroutine<FFmpegSession> { cont ->
+            val started = FFmpegKit.executeWithArgumentsAsync(
+                args,
+                { completed ->
+                    activeSessions.remove(downloadId)
+                    if (cont.isActive) cont.resume(completed)
+                },
+                null,
+                null
+            )
+            activeSessions[downloadId] = started.sessionId
+            cont.invokeOnCancellation {
+                activeSessions.remove(downloadId)
+                runCatching { FFmpegKit.cancel(started.sessionId) }
+            }
+        }
+
+        val ok = ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0L
+        if (ok) {
+            FfmpegMuxResult(true, outputFile, ext, mime)
+        } else {
+            val msg = session.output?.lines()?.lastOrNull { it.isNotBlank() }?.take(180)
+                ?: "FFmpeg remux failed."
+            FfmpegMuxResult(false, outputFile, ext, mime, msg)
+        }
+    }
+}

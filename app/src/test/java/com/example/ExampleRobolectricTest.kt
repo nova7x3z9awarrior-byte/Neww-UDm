@@ -238,6 +238,22 @@ class ExampleRobolectricTest {
       app.adBlockEngine.evaluateRequest("https://accounts.google.com/o/oauth2/v2/auth", "example.com", true, false, emptyList())
     )
   }
+
+  @Test
+  fun `browserTabSerializer roundTripsTabsAndHandlesMalformedJson`() {
+    val tabs = listOf(
+      com.example.ui.BrowserTab(id = "tab-1", url = "https://example.com/a", title = "A", desktopSite = false),
+      com.example.ui.BrowserTab(id = "tab-2", url = "https://example.org/b", title = "B", desktopSite = true)
+    )
+    val encoded = com.example.ui.BrowserTabSerializer.encodeTabsJson(tabs, "tab-2")
+    val decoded = com.example.ui.BrowserTabSerializer.decodeTabsJson(encoded)
+    assertNotNull(decoded)
+    assertEquals(2, decoded!!.tabs.size)
+    assertEquals("tab-2", decoded.activeTabId)
+    assertEquals("https://example.com/a", decoded.tabs[0].url)
+    assertTrue(decoded.tabs[1].desktopSite)
+    assertNull(com.example.ui.BrowserTabSerializer.decodeTabsJson("{not-json"))
+  }
 }
 
 

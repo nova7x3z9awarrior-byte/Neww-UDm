@@ -43,7 +43,10 @@ data class DownloadEntity(
     val proxyHost: String = "",
     val proxyPort: Int = 0,
     val errorMessage: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val queuePriority: Int = 0,
+    val perItemSpeedLimitBytesPerSec: Long = 0L,
+    val outputContainer: String = ""
 )
 
 @Entity(

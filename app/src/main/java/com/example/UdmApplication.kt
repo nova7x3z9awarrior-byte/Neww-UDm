@@ -53,14 +53,13 @@ class UdmApplication : Application() {
         redirectProtectionEngine = RedirectProtectionEngine(adBlockEngine)
         cloudflareDohDns = CloudflareDohDns { cloudflareDnsEnabled }
 
-        val defaultBrowserUa = com.example.ui.browser.BrowserMediaHelpers.getMobileUserAgent(this)
         okHttpClient = OkHttpClient.Builder()
             .dns(cloudflareDohDns)
             .addInterceptor { chain ->
                 val original = chain.request()
                 val reqBuilder = original.newBuilder()
                 if (original.header("User-Agent").isNullOrBlank()) {
-                    reqBuilder.header("User-Agent", defaultBrowserUa)
+                    reqBuilder.header("User-Agent", com.example.ui.browser.BrowserMediaHelpers.getCachedOrFallbackMobileUa())
                 }
                 chain.proceed(reqBuilder.build())
             }
@@ -81,6 +80,9 @@ class UdmApplication : Application() {
             clientProvider = { okHttpClient }
         )
 
+        appScope.launch {
+            runCatching { com.example.ui.browser.BrowserMediaHelpers.getMobileUserAgent(this@UdmApplication) }
+        }
         appScope.launch {
             settingsRepository.settingsFlow.collectLatest { settings ->
                 cloudflareDnsEnabled = settings.cloudflareDns
@@ -108,13 +110,21 @@ class UdmApplication : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            runCatching { adBlockEngine.trimCaches() }
+            runCatching { redirectProtectionEngine.clearCaches() }
+        }
         if (level >= TRIM_MEMORY_BACKGROUND) {
             runCatching { okHttpClient.connectionPool.evictAll() }
+            runCatching { downloadEngine.clearProxyClientCache() }
         }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
+        runCatching { adBlockEngine.trimCaches() }
+        runCatching { redirectProtectionEngine.clearCaches() }
         runCatching { okHttpClient.connectionPool.evictAll() }
+        runCatching { downloadEngine.clearProxyClientCache() }
     }
 }

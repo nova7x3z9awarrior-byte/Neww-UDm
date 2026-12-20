@@ -1,0 +1,799 @@
+package com.example.ui.browser
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
+import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.webkit.WebViewFeature
+import com.example.browser.AdBlockEngine
+import com.example.browser.BlockVerdict
+import com.example.browser.MediaExtractorEngine
+import com.example.browser.NavigationInitiation
+import com.example.browser.RedirectAction
+import com.example.browser.RedirectNavigationContext
+import com.example.browser.ResourceType
+import com.example.data.preferences.UdmSettings
+import com.example.ui.BrowserTab
+import com.example.ui.UdmViewModel
+import java.io.ByteArrayInputStream
+
+private val EMPTY_BYTES = ByteArray(0)
+private val EMPTY_JS_BYTES = "/* */".toByteArray(Charsets.UTF_8)
+private val EMPTY_HTML_BYTES = "<!doctype html><html><body></body></html>".toByteArray(Charsets.UTF_8)
+private val EMPTY_JSON_BYTES = "{}".toByteArray(Charsets.UTF_8)
+private val EMPTY_VAST_BYTES = "<VAST version=\"3.0\"></VAST>".toByteArray(Charsets.UTF_8)
+private val IMA_STUB_BYTES = """
+(function(){
+  window.google=window.google||{};
+  var noop=function(){};
+  var AdEvType={ALL_ADS_COMPLETED:'allAdsCompleted',CONTENT_RESUME_REQUESTED:'contentResumeRequested',CONTENT_PAUSE_REQUESTED:'contentPauseRequested',COMPLETE:'complete',LOADED:'loaded',STARTED:'started',SKIPPED:'skipped'};
+  var ErrEvType={AD_ERROR:'adError'};
+  var MgrEvType={ADS_MANAGER_LOADED:'adsManagerLoaded'};
+  function FakeAdsManager(){
+    this._ls={};
+    this.addEventListener=function(t,fn){(this._ls[t]=this._ls[t]||[]).push(fn);};
+    this.removeEventListener=noop;
+    this._emit=function(t,d){var a=this._ls[t]||[];for(var i=0;i<a.length;i++){try{a[i](d||{});}catch(e){}}};
+    this.init=noop;
+    this.resize=noop;
+    this.setVolume=noop;
+    this.getVolume=function(){return 1;};
+    this.getRemainingTime=function(){return 0;};
+    this.destroy=noop;
+    this.stop=noop;
+    this.pause=noop;
+    this.resume=noop;
+    this.start=function(){
+      var self=this;
+      setTimeout(function(){
+        self._emit(AdEvType.CONTENT_RESUME_REQUESTED,{});
+        self._emit(AdEvType.ALL_ADS_COMPLETED,{});
+        self._emit(AdEvType.COMPLETE,{});
+      },0);
+    };
+  }
+  window.google.ima={
+    settings:{setVpaidMode:noop,setLocale:noop,setDisableCustomPlaybackForIOS10Plus:noop,setNumRedirects:noop,setPlayerType:noop,setPlayerVersion:noop},
+    ViewMode:{NORMAL:'normal',FULLSCREEN:'fullscreen'},
+    ImaSdkSettings:{VpaidMode:{DISABLED:0,ENABLED:1,INSECURE:2}},
+    AdDisplayContainer:function(){this.initialize=noop;this.destroy=noop;},
+    AdsRenderingSettings:function(){},
+    AdsRequest:function(){},
+    AdEvent:{Type:AdEvType},
+    AdErrorEvent:{Type:ErrEvType},
+    AdsManagerLoadedEvent:{Type:MgrEvType},
+    AdsLoader:function(){
+      this._ls={};
+      this.getSettings=function(){return window.google.ima.settings;};
+      this.addEventListener=function(t,fn){(this._ls[t]=this._ls[t]||[]).push(fn);};
+      this.removeEventListener=noop;
+      this.contentComplete=noop;
+      this.destroy=noop;
+      this.requestAds=function(){
+        var ls=this._ls;
+        setTimeout(function(){
+          var mgr=new FakeAdsManager();
+          var loaded=(ls[MgrEvType.ADS_MANAGER_LOADED]||[]);
+          if(loaded.length){
+            for(var i=0;i<loaded.length;i++){try{loaded[i]({getAdsManager:function(){return mgr;}});}catch(e){}}
+          }else{
+            var errs=ls[ErrEvType.AD_ERROR]||[];
+            for(var j=0;j<errs.length;j++){try{errs[j]({getError:function(){return {getMessage:function(){return 'Ad blocked';}};}});}catch(e){}}
+          }
+        },0);
+      };
+    }
+  };
+})();
+""".trimIndent().toByteArray(Charsets.UTF_8)
+
+internal fun createUdmWebViewClient(
+    tabId: String,
+    initialTab: BrowserTab,
+    context: Context,
+    viewModel: UdmViewModel,
+    hasDocStartScript: Boolean,
+    tapTargetState: TapTargetState,
+    navLoopGuard: NavLoopGuard
+): WebViewClient = object : WebViewClient() {
+
+    private fun latestTab(): BrowserTab =
+        viewModel.browserTabs.value.firstOrNull { it.id == tabId } ?: initialTab
+
+    private fun latestSettings(): UdmSettings = viewModel.settings.value
+
+    private fun shouldSkipRuntimeShield(url: String, s: UdmSettings, t: BrowserTab): Boolean =
+        isSiteShieldExempt(viewModel, url, s, t) ||
+            viewModel.adBlockEngine.isCompatProtectedUrl(url) ||
+            viewModel.adBlockEngine.isSearchEngineHost(url)
+
+    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        super.onPageStarted(view, url, favicon)
+        val safeUrl = url ?: return
+        val cb = view?.tag as? WebViewUiCallbacks
+        cb?.currentMainUrl = safeUrl
+        cb?.lastLegacyInjectedUrl = ""
+        viewModel.mediaExtractor.onPageNavigated(tabId, safeUrl)
+        if (System.currentTimeMillis() - tapTargetState.ts > 1600L) {
+            tapTargetState.clear()
+        }
+        val t = latestTab()
+        val s = latestSettings()
+        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        if (viewModel.adBlockEngine.isSearchClickRedirect(safeUrl)) {
+            viewModel.markSearchTransitionGrace(tabId, 10_000L)
+        }
+        viewModel.updateTab(tabId) {
+            it.copy(
+                url = safeUrl,
+                subtitle = safeUrl,
+                isLoading = true,
+                canGoBack = view?.canGoBack() ?: false,
+                canGoForward = view?.canGoForward() ?: false
+            )
+        }
+        if (!hasDocStartScript) {
+            if (!shouldSkipRuntimeShield(safeUrl, s, t)) {
+                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                    enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+                ) {
+                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                }
+                if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
+                    enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
+                ) {
+                    view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
+                }
+                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_QUICKFIXES)) {
+                    view?.evaluateJavascript(AdBlockEngine.QUICK_FIXES_JS, null)
+                }
+            }
+            view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
+            view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
+        }
+    }
+
+    override fun onPageCommitVisible(view: WebView?, url: String?) {
+        super.onPageCommitVisible(view, url)
+        val cb = view?.tag as? WebViewUiCallbacks
+        if (!url.isNullOrBlank()) {
+            cb?.currentMainUrl = url
+        }
+        val safeUrl = url ?: cb?.currentMainUrl ?: latestTab().url
+        val t = latestTab()
+        val s = latestSettings()
+        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        if (!shouldSkipRuntimeShield(safeUrl, s, t) && safeUrl.isNotBlank()) {
+            val pageHost = viewModel.adBlockEngine.extractHost(safeUrl)
+            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+            ) {
+                if (!hasDocStartScript) {
+                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                }
+                view?.evaluateJavascript(
+                    viewModel.adBlockEngine.buildCosmeticScript(pageHost, enabledLists, s.protectionMode),
+                    null
+                )
+            }
+        }
+        if (s.darkPages && (cb?.isDarkTheme == true) &&
+            !WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
+        ) {
+            view?.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
+        }
+        if (!hasDocStartScript) {
+            view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
+        }
+        view?.requestLayout()
+        view?.invalidate()
+    }
+
+    override fun onPageFinished(view: WebView?, url: String?) {
+        super.onPageFinished(view, url)
+        val cb = view?.tag as? WebViewUiCallbacks
+        cb?.onLoadFinished?.invoke()
+        val safeUrl = url ?: return
+        cb?.currentMainUrl = safeUrl
+        viewModel.mediaExtractor.onPageNavigated(tabId, safeUrl)
+        val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: safeUrl
+        viewModel.mediaExtractor.onPageTitleUpdated(tabId, safeUrl, pageTitle)
+        val t = latestTab()
+        val s = latestSettings()
+        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        viewModel.updateTab(tabId) {
+            it.copy(
+                url = safeUrl,
+                title = pageTitle,
+                subtitle = safeUrl,
+                isLoading = false,
+                loadProgress = 100,
+                canGoBack = view?.canGoBack() ?: false,
+                canGoForward = view?.canGoForward() ?: false
+            )
+        }
+        viewModel.recordHistoryIfEnabled(t, pageTitle, safeUrl)
+        if (!viewModel.adBlockEngine.isSearchEngineHost(safeUrl) &&
+            !viewModel.adBlockEngine.isSearchClickRedirect(safeUrl)
+        ) {
+            viewModel.clearSearchTransitionGrace(tabId)
+        }
+
+        val skipRuntimeShield = shouldSkipRuntimeShield(safeUrl, s, t)
+        if (!skipRuntimeShield) {
+            val pageHost = viewModel.adBlockEngine.extractHost(safeUrl)
+            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+            ) {
+                view?.evaluateJavascript(
+                    viewModel.adBlockEngine.buildCosmeticScript(pageHost, enabledLists, s.protectionMode),
+                    null
+                )
+            }
+        }
+        if (s.darkPages && (cb?.isDarkTheme == true) &&
+            !WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
+        ) {
+            view?.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
+        }
+        if (!hasDocStartScript && cb?.lastLegacyInjectedUrl != safeUrl) {
+            cb?.lastLegacyInjectedUrl = safeUrl
+            if (!skipRuntimeShield) {
+                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                    enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+                ) {
+                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+                }
+                if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
+                    enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
+                ) {
+                    view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
+                }
+                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_QUICKFIXES)) {
+                    view?.evaluateJavascript(AdBlockEngine.QUICK_FIXES_JS, null)
+                }
+            }
+            view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
+            view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
+        }
+    }
+
+    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+        val reqUrl = request?.url?.toString() ?: return null
+        val t = latestTab()
+        val s = latestSettings()
+        val liveMainUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+        val refererHeader = if (!request.isForMainFrame) {
+            request.requestHeaders?.entries?.firstOrNull {
+                it.key.equals("Referer", ignoreCase = true)
+            }?.value?.trim()?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        } else null
+        val pageUrl = when {
+            request.isForMainFrame -> reqUrl
+            refererHeader != null -> refererHeader
+            else -> liveMainUrl
+        }
+        val pageHost = viewModel.adBlockEngine.extractHost(pageUrl)
+        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val resType = AdBlockEngine.inferResourceType(reqUrl, request.requestHeaders, request.isForMainFrame)
+
+        if (!request.isForMainFrame) {
+            val verdict = viewModel.adBlockEngine.evaluateRequest(
+                requestUrl = reqUrl,
+                pageHost = pageHost,
+                adBlockingEnabled = s.adBlocking,
+                siteDisabled = t.disableAdblockOnSite,
+                allowedSites = s.allowedSites,
+                enabledLists = enabledLists,
+                isMainFrame = false,
+                resourceType = resType,
+                protectionMode = s.protectionMode
+            )
+            if (verdict != BlockVerdict.ALLOW) {
+                viewModel.recordShieldBlock(verdict)
+                val lowerReq = reqUrl.lowercase()
+                if (lowerReq.contains("imasdk.googleapis.com") || lowerReq.contains("ima3.js")) {
+                    return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(IMA_STUB_BYTES))
+                }
+                if (lowerReq.contains("/vast") || lowerReq.contains("/vmap") || lowerReq.contains("vast.xml") || lowerReq.contains("vmap.xml")) {
+                    return WebResourceResponse("application/xml", "utf-8", ByteArrayInputStream(EMPTY_VAST_BYTES))
+                }
+                val cleanPath = reqUrl.substringBefore('?').lowercase()
+                val acceptHeader = request.requestHeaders?.entries
+                    ?.firstOrNull { it.key.equals("Accept", true) }?.value?.lowercase().orEmpty()
+                return when {
+                    resType == ResourceType.SCRIPT || cleanPath.endsWith(".js") || cleanPath.endsWith(".mjs") ->
+                        WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(EMPTY_JS_BYTES))
+                    resType == ResourceType.IMAGE || cleanPath.endsWith(".gif") || cleanPath.endsWith(".png") ||
+                        cleanPath.endsWith(".jpg") || cleanPath.endsWith(".jpeg") || cleanPath.endsWith(".webp") ->
+                        WebResourceResponse("image/gif", "utf-8", ByteArrayInputStream(BrowserMediaHelpers.TRANSPARENT_GIF_BYTES))
+                    resType == ResourceType.STYLESHEET || cleanPath.endsWith(".css") ->
+                        WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
+                    resType == ResourceType.SUBDOCUMENT ->
+                        WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(EMPTY_HTML_BYTES))
+                    resType == ResourceType.XHR || cleanPath.endsWith(".json") || acceptHeader.contains("application/json") ->
+                        WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(EMPTY_JSON_BYTES))
+                    else ->
+                        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
+                }
+            }
+        }
+
+        if (isMediaOrStreamUrlForCookies(reqUrl)) {
+            val reqReferer = request.requestHeaders?.entries
+                ?.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+                ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            val effectiveRef = reqReferer ?: pageUrl
+            val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+                buildMap {
+                    request.requestHeaders?.forEach { (k, v) -> put(k, v) }
+                    val cookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
+                    if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                },
+                fallbackReferer = effectiveRef
+            )
+            viewModel.mediaExtractor.inspectNetworkRequest(
+                tabId = tabId,
+                url = reqUrl,
+                pageUrl = pageUrl,
+                headers = headers,
+                searchSources = s.searchSources,
+                subtitlesEnabled = s.subtitlesEnabled,
+                frameUrl = reqReferer.orEmpty(),
+                preferredSubtitleLang = s.subtitlesLanguage
+            )
+        }
+        return super.shouldInterceptRequest(view, request)
+    }
+
+    override fun onLoadResource(view: WebView?, url: String?) {
+        super.onLoadResource(view, url)
+        val resUrl = url ?: return
+        if (!resUrl.startsWith("http://", true) && !resUrl.startsWith("https://", true)) return
+        if (!isMediaOrStreamUrlForCookies(resUrl)) return
+        val t = latestTab()
+        val s = latestSettings()
+        val liveMainUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+        val cookie = runCatching { CookieManager.getInstance().getCookie(resUrl) }.getOrNull()
+        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+        val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+            buildMap {
+                if (liveMainUrl.isNotBlank()) put("Referer", liveMainUrl)
+                if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                put("User-Agent", ua)
+            },
+            fallbackReferer = liveMainUrl
+        )
+        viewModel.mediaExtractor.inspectNetworkRequest(
+            tabId = tabId,
+            url = resUrl,
+            pageUrl = liveMainUrl,
+            headers = headers,
+            searchSources = s.searchSources,
+            subtitlesEnabled = s.subtitlesEnabled,
+            preferredSubtitleLang = s.subtitlesLanguage
+        )
+    }
+
+    override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+        super.doUpdateVisitedHistory(view, url, isReload)
+        val newUrl = url ?: return
+        if (isReload || (!newUrl.startsWith("http://", true) && !newUrl.startsWith("https://", true))) return
+        val now = System.currentTimeMillis()
+        if (navLoopGuard.lastEvaluatedMainUrl == newUrl && (now - navLoopGuard.lastEvaluatedMainTs) < 3000L) {
+            return
+        }
+        val t = latestTab()
+        val s = latestSettings()
+        val prevUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+        if (newUrl != prevUrl) {
+            val title = view?.title?.takeIf { it.isNotBlank() } ?: newUrl
+            viewModel.recordHistoryIfEnabled(t, title, newUrl)
+        }
+        val srcHost = viewModel.adBlockEngine.extractHost(prevUrl)
+        val dstHost = viewModel.adBlockEngine.extractHost(newUrl)
+        val dstBase = dstHost?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
+        val alreadyAllowed = (navLoopGuard.lastAllowedMainUrl == newUrl ||
+            (dstBase.isNotBlank() && navLoopGuard.lastAllowedBase == dstBase)) &&
+            (now - navLoopGuard.lastAllowedTs) < 12_000L
+        val isCrossDomainChange = srcHost != null && dstHost != null &&
+            viewModel.adBlockEngine.extractBaseDomain(srcHost) != dstBase
+        if (isCrossDomainChange &&
+            !alreadyAllowed &&
+            !viewModel.isWithinSearchGrace(tabId) &&
+            !viewModel.isWithinUserHistoryNav(tabId) &&
+            !viewModel.redirectProtectionEngine.consumeOneTimeApproval(tabId, newUrl)
+        ) {
+            val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+            val decision = viewModel.redirectProtectionEngine.evaluate(
+                context = RedirectNavigationContext(
+                    tabId = tabId,
+                    sourceUrl = prevUrl,
+                    destinationUrl = newUrl,
+                    isMainFrame = true,
+                    isNewWindow = false,
+                    hasUserGesture = false,
+                    isServerRedirect = false,
+                    initiationMethod = viewModel.redirectProtectionEngine.consumeRecentJsInitiation(tabId, newUrl)
+                        ?: NavigationInitiation.JS_LOCATION,
+                    inSearchGrace = viewModel.isWithinSearchGrace(tabId)
+                ),
+                redirectMode = s.redirectProtectionMode,
+                adProtectionMode = s.protectionMode,
+                adBlockingEnabled = s.adBlocking,
+                siteDisabled = t.disableAdblockOnSite,
+                allowedSites = s.allowedSites,
+                allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+                blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+                allowedRedirectDomains = s.allowedRedirectDomains,
+                blockedRedirectDomains = s.blockedRedirectDomains,
+                popupPolicy = s.popupPolicy,
+                enabledLists = enabledLists
+            )
+            if (decision.action == RedirectAction.BLOCK) {
+                viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, decision.resolvedUrl)
+                viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                if (view?.canGoBack() == true) {
+                    viewModel.markUserInitiatedHistoryNav(tabId)
+                    view.goBack()
+                }
+                return
+            } else if (decision.action == RedirectAction.CONFIRM) {
+                if (view?.canGoBack() == true) {
+                    viewModel.markUserInitiatedHistoryNav(tabId)
+                    view.goBack()
+                }
+                viewModel.requestRedirectPermission(
+                    tabId = tabId,
+                    targetUrl = decision.resolvedUrl,
+                    isPopup = false,
+                    sourceUrl = prevUrl,
+                    reason = decision.reason,
+                    riskScore = decision.riskScore,
+                    category = decision.category,
+                    initiationMethod = NavigationInitiation.JS_LOCATION
+                )
+                return
+            }
+        }
+        (view?.tag as? WebViewUiCallbacks)?.currentMainUrl = newUrl
+        viewModel.mediaExtractor.onPageNavigated(tabId, newUrl)
+        viewModel.updateTab(tabId) {
+            it.copy(
+                url = newUrl,
+                subtitle = newUrl,
+                canGoBack = view?.canGoBack() ?: it.canGoBack,
+                canGoForward = view?.canGoForward() ?: it.canGoForward
+            )
+        }
+    }
+
+    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+        val targetUrl = request?.url?.toString() ?: return false
+        val lowerTarget = targetUrl.lowercase()
+        if (lowerTarget.startsWith("javascript:")) return true
+        if (lowerTarget.startsWith("about:")) {
+            return request.isForMainFrame
+        }
+        if (lowerTarget.startsWith("blob:") || lowerTarget.startsWith("data:")) {
+            return false
+        }
+        val t = latestTab()
+        val s = latestSettings()
+        if (!targetUrl.startsWith("http://", true) && !targetUrl.startsWith("https://", true)) {
+            val inSearchOrGesture = request.hasGesture() ||
+                viewModel.isWithinSearchGrace(tabId) ||
+                viewModel.adBlockEngine.isSearchEngineHost(t.url)
+            if (!inSearchOrGesture) return true
+            if (lowerTarget.startsWith("intent://")) {
+                val parsed = runCatching { Intent.parseUri(targetUrl, Intent.URI_INTENT_SCHEME) }.getOrNull()
+                if (parsed != null) {
+                    parsed.addCategory(Intent.CATEGORY_BROWSABLE)
+                    parsed.component = null
+                    parsed.selector = null
+                    val resolved = context.packageManager.resolveActivity(parsed, 0)
+                    if (resolved != null) {
+                        runCatching { context.startActivity(parsed) }
+                        return true
+                    }
+                    val fallback = parsed.getStringExtra("browser_fallback_url")
+                    if (!fallback.isNullOrBlank() &&
+                        (fallback.startsWith("http://", true) || fallback.startsWith("https://", true))
+                    ) {
+                        view?.post { navLoopGuard.loadUrlOnce(view, fallback) }
+                    }
+                }
+                return true
+            }
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+            }
+            return true
+        }
+        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+
+        if (!request.isForMainFrame) {
+            val subVerdict = viewModel.adBlockEngine.evaluateRequest(
+                requestUrl = targetUrl,
+                pageHost = viewModel.adBlockEngine.extractHost(t.url),
+                adBlockingEnabled = s.adBlocking,
+                siteDisabled = t.disableAdblockOnSite,
+                allowedSites = s.allowedSites,
+                enabledLists = enabledLists,
+                isMainFrame = false,
+                resourceType = ResourceType.SUBDOCUMENT,
+                protectionMode = s.protectionMode
+            )
+            if (subVerdict != BlockVerdict.ALLOW) {
+                viewModel.recordShieldBlock(subVerdict)
+                return true
+            }
+            return false
+        }
+
+        val nowMs = System.currentTimeMillis()
+        navLoopGuard.lastEvaluatedMainUrl = targetUrl
+        navLoopGuard.lastEvaluatedMainTs = nowMs
+
+        if (viewModel.redirectProtectionEngine.isWithinBlockCooldown(tabId, targetUrl)) {
+            tapTargetState.clear()
+            return true
+        }
+
+        val isFromSearchPage = viewModel.adBlockEngine.isSearchEngineHost(t.url)
+        val searchUnwrapped = viewModel.adBlockEngine.unwrapSearchClickUrl(targetUrl)
+        if (searchUnwrapped != null) {
+            tapTargetState.clear()
+            viewModel.markSearchTransitionGrace(tabId, 10_000L)
+            val cleanedSearchTarget = if (s.adBlocking && !t.disableAdblockOnSite) {
+                viewModel.adBlockEngine.stripTrackingParams(searchUnwrapped, enabledLists)
+            } else {
+                searchUnwrapped
+            }
+            val decision = viewModel.redirectProtectionEngine.evaluate(
+                context = RedirectNavigationContext(
+                    tabId = tabId,
+                    sourceUrl = t.url,
+                    destinationUrl = cleanedSearchTarget,
+                    isMainFrame = true,
+                    isNewWindow = false,
+                    hasUserGesture = true,
+                    isServerRedirect = request.isRedirect,
+                    initiationMethod = NavigationInitiation.LINK_CLICK,
+                    intendedTargetUrl = cleanedSearchTarget,
+                    tapType = "link",
+                    inSearchGrace = true,
+                    timestampMs = nowMs
+                ),
+                redirectMode = s.redirectProtectionMode,
+                adProtectionMode = s.protectionMode,
+                adBlockingEnabled = s.adBlocking,
+                siteDisabled = t.disableAdblockOnSite,
+                allowedSites = s.allowedSites,
+                allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+                blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+                allowedRedirectDomains = s.allowedRedirectDomains,
+                blockedRedirectDomains = s.blockedRedirectDomains,
+                popupPolicy = s.popupPolicy,
+                enabledLists = enabledLists
+            )
+            when (decision.action) {
+                RedirectAction.BLOCK -> {
+                    viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, decision.resolvedUrl)
+                    viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                }
+                RedirectAction.CONFIRM -> {
+                    viewModel.requestRedirectPermission(
+                        tabId = tabId,
+                        targetUrl = decision.resolvedUrl,
+                        isPopup = false,
+                        sourceUrl = t.url,
+                        reason = decision.reason,
+                        riskScore = decision.riskScore,
+                        category = decision.category,
+                        initiationMethod = NavigationInitiation.LINK_CLICK
+                    )
+                }
+                RedirectAction.ALLOW -> {
+                    viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, decision.resolvedUrl)
+                    navLoopGuard.lastEvaluatedMainUrl = decision.resolvedUrl
+                    navLoopGuard.lastEvaluatedMainTs = nowMs
+                    navLoopGuard.lastAllowedMainUrl = decision.resolvedUrl
+                    navLoopGuard.lastAllowedBase = viewModel.adBlockEngine.extractHost(decision.resolvedUrl)
+                        ?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
+                    navLoopGuard.lastAllowedTs = nowMs
+                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl) }
+                }
+            }
+            return true
+        }
+
+        val cleanedUrl = if (s.adBlocking && !t.disableAdblockOnSite) {
+            viewModel.adBlockEngine.stripTrackingParams(targetUrl, enabledLists)
+        } else {
+            targetUrl
+        }
+
+        if (viewModel.redirectProtectionEngine.consumeOneTimeApproval(tabId, targetUrl, request.isRedirect, nowMs) ||
+            viewModel.redirectProtectionEngine.consumeOneTimeApproval(tabId, cleanedUrl, request.isRedirect, nowMs)
+        ) {
+            tapTargetState.clear()
+            navLoopGuard.lastAllowedMainUrl = cleanedUrl
+            navLoopGuard.lastAllowedBase = viewModel.adBlockEngine.extractHost(cleanedUrl)
+                ?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
+            navLoopGuard.lastAllowedTs = nowMs
+            if (cleanedUrl != targetUrl && cleanedUrl != t.url) {
+                viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, cleanedUrl, nowMs)
+                navLoopGuard.lastEvaluatedMainUrl = cleanedUrl
+                navLoopGuard.lastEvaluatedMainTs = nowMs
+                view?.post { navLoopGuard.loadUrlOnce(view, cleanedUrl) }
+                return true
+            }
+            return false
+        }
+
+        val tapType = tapTargetState.tapType
+        val tappedHref = tapTargetState.href
+        val tapAgeMs = nowMs - tapTargetState.ts
+        val isFreshTap = tapAgeMs in 0..1600L
+        val cleanTappedHref = if (isFreshTap && tappedHref.isNotBlank() && s.adBlocking && !t.disableAdblockOnSite) {
+            viewModel.adBlockEngine.stripTrackingParams(tappedHref, enabledLists)
+        } else if (isFreshTap) {
+            tappedHref
+        } else ""
+
+        val siteExempt = isSiteShieldExempt(viewModel, t.url, s, t)
+        val unwrappedTarget = if (!siteExempt) {
+            viewModel.adBlockEngine.unwrapRedirectTarget(cleanedUrl, enabledLists)
+        } else null
+        val finalCandidateUrl = unwrappedTarget ?: cleanedUrl
+
+        val isPaidAdClick = finalCandidateUrl.lowercase().contains("/aclk?")
+        if (isFromSearchPage && !isPaidAdClick) {
+            viewModel.markSearchTransitionGrace(tabId, 10_000L)
+        }
+        val inSearchGrace = viewModel.isWithinSearchGrace(tabId)
+
+        val jsHint = viewModel.redirectProtectionEngine.consumeRecentJsInitiation(tabId, finalCandidateUrl, nowMs)
+        val initiation = when {
+            jsHint != null -> jsHint
+            request.isRedirect -> NavigationInitiation.HTTP_REDIRECT
+            isFreshTap && tapType == "download" -> NavigationInitiation.DOWNLOAD_BUTTON
+            isFreshTap && tapType == "link" -> NavigationInitiation.LINK_CLICK
+            else -> NavigationInitiation.UNKNOWN
+        }
+        tapTargetState.clear()
+
+        val decision = viewModel.redirectProtectionEngine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = tabId,
+                sourceUrl = t.url,
+                destinationUrl = finalCandidateUrl,
+                isMainFrame = true,
+                isNewWindow = false,
+                hasUserGesture = request.hasGesture() || isFromSearchPage || inSearchGrace,
+                isServerRedirect = request.isRedirect,
+                initiationMethod = initiation,
+                intendedTargetUrl = cleanTappedHref.takeIf { it.isNotBlank() },
+                tapType = if (isFreshTap) tapType else "",
+                inSearchGrace = inSearchGrace,
+                timestampMs = nowMs
+            ),
+            redirectMode = s.redirectProtectionMode,
+            adProtectionMode = s.protectionMode,
+            adBlockingEnabled = s.adBlocking,
+            siteDisabled = t.disableAdblockOnSite,
+            allowedSites = s.allowedSites,
+            allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+            blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+            allowedRedirectDomains = s.allowedRedirectDomains,
+            blockedRedirectDomains = s.blockedRedirectDomains,
+            popupPolicy = s.popupPolicy,
+            enabledLists = enabledLists
+        )
+
+        return when (decision.action) {
+            RedirectAction.BLOCK -> {
+                viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, decision.resolvedUrl)
+                viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                true
+            }
+            RedirectAction.CONFIRM -> {
+                viewModel.requestRedirectPermission(
+                    tabId = tabId,
+                    targetUrl = decision.resolvedUrl,
+                    isPopup = false,
+                    sourceUrl = t.url,
+                    reason = decision.reason,
+                    riskScore = decision.riskScore,
+                    category = decision.category,
+                    initiationMethod = initiation
+                )
+                true
+            }
+            RedirectAction.ALLOW -> {
+                navLoopGuard.lastAllowedMainUrl = decision.resolvedUrl
+                navLoopGuard.lastAllowedBase = viewModel.adBlockEngine.extractHost(decision.resolvedUrl)
+                    ?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
+                navLoopGuard.lastAllowedTs = nowMs
+                if (!siteExempt && unwrappedTarget != null && unwrappedTarget != t.url) {
+                    viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, decision.resolvedUrl, nowMs)
+                    navLoopGuard.lastEvaluatedMainUrl = decision.resolvedUrl
+                    navLoopGuard.lastEvaluatedMainTs = nowMs
+                    viewModel.recordShieldBlock(BlockVerdict.BLOCK_TRACKER)
+                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl) }
+                    true
+                } else if (decision.resolvedUrl != targetUrl && decision.resolvedUrl != t.url) {
+                    viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, decision.resolvedUrl, nowMs)
+                    navLoopGuard.lastEvaluatedMainUrl = decision.resolvedUrl
+                    navLoopGuard.lastEvaluatedMainTs = nowMs
+                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl) }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    override fun onReceivedError(
+        view: WebView?,
+        request: WebResourceRequest?,
+        error: WebResourceError?
+    ) {
+        super.onReceivedError(view, request, error)
+        if (request?.isForMainFrame != true) return
+        val failingUrl = request.url?.toString().orEmpty()
+        val s = latestSettings()
+        val code = error?.errorCode
+        if (s.tryHttpsFirst &&
+            failingUrl.startsWith("https://", ignoreCase = true) &&
+            (code == ERROR_CONNECT || code == ERROR_FAILED_SSL_HANDSHAKE || code == ERROR_TIMEOUT) &&
+            navLoopGuard.httpFallbackTried.add(failingUrl)
+        ) {
+            val httpUrl = "http://" + failingUrl.removePrefix("https://")
+            view?.post { view.loadUrl(httpUrl) }
+            return
+        }
+        (view?.tag as? WebViewUiCallbacks)?.onLoadFinished?.invoke()
+        viewModel.updateTab(tabId) {
+            it.copy(isLoading = false, loadProgress = 100)
+        }
+    }
+
+    override fun onReceivedSslError(
+        view: WebView?,
+        handler: SslErrorHandler?,
+        error: SslError?
+    ) {
+        handler?.cancel()
+        val errUrl = error?.url.orEmpty()
+        val currentMain = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: latestTab().url
+        val isMainFrameSsl = errUrl.isBlank() ||
+            errUrl.equals(currentMain, ignoreCase = true) ||
+            viewModel.adBlockEngine.extractHost(errUrl)?.equals(
+                viewModel.adBlockEngine.extractHost(currentMain),
+                ignoreCase = true
+            ) == true
+        if (!isMainFrameSsl) return
+        (view?.tag as? WebViewUiCallbacks)?.onLoadFinished?.invoke()
+        viewModel.showToast("Blocked insecure connection (invalid SSL certificate)")
+        viewModel.updateTab(tabId) {
+            it.copy(isLoading = false, loadProgress = 100)
+        }
+    }
+
+    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+        viewModel.onWebViewRendererCrashed(tabId)
+        return true
+    }
+}

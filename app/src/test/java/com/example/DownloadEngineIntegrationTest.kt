@@ -1002,6 +1002,40 @@ class DownloadEngineIntegrationTest {
 
         override suspend fun getAllOnce(): List<DownloadEntity> = synchronized(lock) { itemsFlow.value }
 
+        override suspend fun getPausedDownloads(): List<DownloadEntity> = synchronized(lock) {
+            itemsFlow.value.filter { it.status == DownloadStatus.PAUSED }
+        }
+
+        override suspend fun countScheduledPaused(): Int = synchronized(lock) {
+            itemsFlow.value.count { it.status == DownloadStatus.PAUSED && it.errorMessage.startsWith("Scheduled for", ignoreCase = true) }
+        }
+
+        override suspend fun getActiveAndQueuedIds(): List<String> = synchronized(lock) {
+            itemsFlow.value.filter {
+                it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.MUXING
+            }.map { it.id }
+        }
+
+        override suspend fun getFinishedIds(): List<String> = synchronized(lock) {
+            itemsFlow.value.filter { it.status == DownloadStatus.FINISHED }.map { it.id }
+        }
+
+        override suspend fun getPerItemSpeedLimit(id: String): Long? = synchronized(lock) {
+            itemsFlow.value.firstOrNull { it.id == id }?.perItemSpeedLimitBytesPerSec
+        }
+
+        override suspend fun findByFileNameAndHidden(fileName: String, hiddenFile: Boolean): List<DownloadEntity> = synchronized(lock) {
+            itemsFlow.value.filter { it.fileName.equals(fileName, ignoreCase = true) && it.hiddenFile == hiddenFile }
+        }
+
+        override suspend fun getQueuedDownloads(): List<DownloadEntity> = synchronized(lock) {
+            itemsFlow.value.filter { it.status == DownloadStatus.QUEUED }
+        }
+
+        override suspend fun getFileNamesInFolder(saveFolder: String, hiddenFile: Boolean): List<String> = synchronized(lock) {
+            itemsFlow.value.filter { it.saveFolder.equals(saveFolder, ignoreCase = true) && it.hiddenFile == hiddenFile }.map { it.fileName }
+        }
+
         override suspend fun getById(id: String): DownloadEntity? = synchronized(lock) {
             itemsFlow.value.firstOrNull { it.id == id }
         }
@@ -1083,6 +1117,38 @@ class DownloadEngineIntegrationTest {
             itemsFlow.value = itemsFlow.value.map {
                 if (it.id == id) it.copy(fileName = fileName, localPath = localPath, contentUri = contentUri) else it
             }
+        }
+
+        override suspend fun updateQueuePriority(id: String, priority: Int) = synchronized(lock) {
+            itemsFlow.value = itemsFlow.value.map {
+                if (it.id == id) it.copy(queuePriority = priority) else it
+            }.sortedWith(compareByDescending<DownloadEntity> { it.queuePriority }.thenByDescending { it.createdAt })
+        }
+
+        override suspend fun getMaxQueuePriority(): Int = synchronized(lock) {
+            itemsFlow.value.maxOfOrNull { it.queuePriority } ?: 0
+        }
+
+        override suspend fun updatePerItemSpeedLimit(id: String, bytesPerSec: Long) = synchronized(lock) {
+            itemsFlow.value = itemsFlow.value.map {
+                if (it.id == id) it.copy(perItemSpeedLimitBytesPerSec = bytesPerSec) else it
+            }
+        }
+
+        override suspend fun updateOutputContainer(id: String, container: String) = synchronized(lock) {
+            itemsFlow.value = itemsFlow.value.map {
+                if (it.id == id) it.copy(outputContainer = container) else it
+            }
+        }
+
+        override suspend fun resumeAllPaused() = synchronized(lock) {
+            itemsFlow.value = itemsFlow.value.map {
+                if (it.status == DownloadStatus.PAUSED) it.copy(status = DownloadStatus.QUEUED, speedBytesPerSec = 0L, errorMessage = "") else it
+            }
+        }
+
+        override suspend fun deleteFinished() = synchronized(lock) {
+            itemsFlow.value = itemsFlow.value.filterNot { it.status == DownloadStatus.FINISHED }
         }
 
         override suspend fun deleteById(id: String) {

@@ -6,6 +6,8 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Manages durable per-part files on disk for true multi-part downloading & crash-safe resume.
@@ -23,6 +25,10 @@ object DownloadPartStore {
 
     /** Absolute ceiling on total parts (including dynamically split parts) per download. */
     const val MAX_TOTAL_PARTS: Int = 32
+
+    /** Durable sidecar manifest inside each download's parts directory for self-healing resume. */
+    const val MANIFEST_FILE_NAME: String = "parts.json"
+    private const val MANIFEST_TEMP_FILE_NAME: String = "parts.json.tmp"
 
     fun partsDirFor(activeDir: File, downloadId: String): File =
         File(File(activeDir, "parts"), downloadId)
@@ -130,7 +136,11 @@ object DownloadPartStore {
         if (!partsDir.exists()) partsDir.mkdirs()
         val validFileNames = chunks.map { "part_%03d.bin".format(it.chunkIndex) }.toSet()
         partsDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name !in validFileNames) {
+            if (f.isFile &&
+                f.name !in validFileNames &&
+                f.name != MANIFEST_FILE_NAME &&
+                f.name != MANIFEST_TEMP_FILE_NAME
+            ) {
                 runCatching { f.delete() }
             }
         }
@@ -319,6 +329,80 @@ object DownloadPartStore {
         }
         return contiguousBytes
     }
+
+    fun saveManifest(
+        partsDir: File,
+        downloadId: String,
+        totalBytes: Long,
+        chunks: List<DownloadChunkEntity>
+    ): Boolean = runCatching {
+        if (totalBytes <= 0L || !isValidPartition(chunks, totalBytes)) return@runCatching false
+        if (!partsDir.exists()) partsDir.mkdirs()
+        val array = JSONArray()
+        chunks.sortedBy { it.startByte }.forEach { c ->
+            array.put(
+                JSONObject()
+                    .put("chunkIndex", c.chunkIndex)
+                    .put("startByte", c.startByte)
+                    .put("endByte", c.endByte)
+                    .put("currentByte", c.currentByte)
+                    .put("completed", c.completed)
+                    .put("retryCount", c.retryCount)
+            )
+        }
+        val payload = JSONObject()
+            .put("version", 1)
+            .put("downloadId", downloadId)
+            .put("totalBytes", totalBytes)
+            .put("chunks", array)
+            .toString()
+
+        val tmpFile = File(partsDir, MANIFEST_TEMP_FILE_NAME)
+        val manifestFile = File(partsDir, MANIFEST_FILE_NAME)
+        tmpFile.writeText(payload, Charsets.UTF_8)
+        if (!tmpFile.renameTo(manifestFile)) {
+            if (manifestFile.exists()) manifestFile.delete()
+            tmpFile.copyTo(manifestFile, overwrite = true)
+            tmpFile.delete()
+        }
+        manifestFile.exists() && manifestFile.length() > 0L
+    }.getOrDefault(false)
+
+    fun loadManifest(
+        partsDir: File,
+        expectedDownloadId: String,
+        expectedTotalBytes: Long
+    ): List<DownloadChunkEntity>? = runCatching {
+        val manifestFile = File(partsDir, MANIFEST_FILE_NAME)
+        if (!manifestFile.exists() || !manifestFile.isFile) return@runCatching null
+        val root = JSONObject(manifestFile.readText(Charsets.UTF_8))
+        val id = root.optString("downloadId")
+        val total = root.optLong("totalBytes", -1L)
+        if (id != expectedDownloadId || total <= 0L || (expectedTotalBytes > 0L && total != expectedTotalBytes)) {
+            return@runCatching null
+        }
+        val arr = root.optJSONArray("chunks") ?: return@runCatching null
+        val loaded = buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(
+                    DownloadChunkEntity(
+                        downloadId = expectedDownloadId,
+                        chunkIndex = obj.optInt("chunkIndex", -1),
+                        startByte = obj.optLong("startByte", -1L),
+                        endByte = obj.optLong("endByte", -1L),
+                        currentByte = obj.optLong("currentByte", 0L),
+                        completed = obj.optBoolean("completed", false),
+                        retryCount = obj.optInt("retryCount", 0)
+                    )
+                )
+            }
+        }
+        if (loaded.any { it.chunkIndex < 0 } || !isValidPartition(loaded, total)) {
+            return@runCatching null
+        }
+        loaded
+    }.getOrNull()
 
     fun deletePartsDir(activeDir: File, downloadId: String) {
         runCatching { partsDirFor(activeDir, downloadId).deleteRecursively() }

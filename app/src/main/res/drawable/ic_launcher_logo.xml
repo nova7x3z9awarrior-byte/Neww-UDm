@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- مکمل نارنجی پس منظر (بغیر کسی خالی جگہ کے) -->
+    <path
+        android:fillColor="#FF3B00"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- درمیانی سفید بجلی کا نشان -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M58.5,27.5 L34.2,56.8 C33.5,57.6 34.1,58.9 35.2,58.9 L51.4,58.9 L47.2,79.8 C46.9,81.1 48.7,81.8 49.5,80.8 L73.8,51.5 C74.5,50.7 73.9,49.4 72.8,49.4 L56.6,49.4 L60.8,28.5 C61.1,27.2 59.3,26.5 58.5,27.5 Z" />
+</vector>

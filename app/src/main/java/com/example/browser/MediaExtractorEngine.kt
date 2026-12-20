@@ -661,7 +661,7 @@ class MediaExtractorEngine(
         val path = lowerUrl.substringBefore('?')
         if (!path.endsWith(".ts") && !path.endsWith(".m4s")) return false
         return path.contains("seg") || path.contains("chunk") || path.contains("frag") ||
-            Regex(".*[-_/]\\d{1,5}\\.(ts|m4s)$").matches(path)
+            HLS_SEG_REGEX.matches(path)
     }
 
     private fun classifyUrl(
@@ -681,18 +681,12 @@ class MediaExtractorEngine(
             (isDisguisedTxtPlaylist && (mimeLower.isBlank() || mimeLower.contains("text/plain") || mimeLower.contains("octet-stream")))
         val isDash = path.endsWith(".mpd") || lower.contains(".mpd?") || mimeLower.contains("dash+xml")
 
-        val videoExts = listOf(
-            ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".flv", ".3gp",
-            ".wmv", ".m2ts", ".ts", ".ogv", ".mpeg", ".mpg"
-        )
-        val audioExts = listOf(".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav", ".wma")
-        val imageExts = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
-        val otherExts = listOf(".zip", ".rar", ".7z", ".pdf", ".apk")
-
-        val matchedVideoExt = videoExts.firstOrNull { path.endsWith(it) }
-        val matchedAudioExt = audioExts.firstOrNull { path.endsWith(it) }
-        val matchedImageExt = imageExts.firstOrNull { path.endsWith(it) }
-        val matchedOtherExt = otherExts.firstOrNull { path.endsWith(it) }
+        val dot = path.lastIndexOf('.')
+        val ext = if (dot != -1) path.substring(dot) else ""
+        val matchedVideoExt = ext.takeIf { it in VIDEO_EXTS }
+        val matchedAudioExt = ext.takeIf { it in AUDIO_EXTS }
+        val matchedImageExt = ext.takeIf { it in IMAGE_EXTS }
+        val matchedOtherExt = ext.takeIf { it in OTHER_EXTS }
 
         val category: MediaCategory
         val format: String
@@ -808,7 +802,7 @@ class MediaExtractorEngine(
             }
             val resolvedDisp = dispName
             val upgradedName = if (!resolvedDisp.isNullOrBlank() && !isGenericOrRandomFileName(resolvedDisp)) {
-                resolvedDisp.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(84)
+                resolvedDisp.replace(ILLEGAL_FILENAME_CHARS_REGEX, "_").take(84)
             } else {
                 item.name
             }
@@ -839,10 +833,10 @@ class MediaExtractorEngine(
                 val parsedSubs = body.lines()
                     .filter { it.trim().startsWith("#EXT-X-MEDIA:") && it.contains("TYPE=SUBTITLES") }
                     .mapNotNull { line ->
-                        val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
+                        val uri = HLS_URI_ATTR_REGEX.find(line)?.groupValues?.getOrNull(1)
                         if (uri.isNullOrBlank()) return@mapNotNull null
-                        val lang = Regex("LANGUAGE=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1) ?: "en"
-                        val name = Regex("NAME=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1) ?: lang
+                        val lang = HLS_LANG_ATTR_REGEX.find(line)?.groupValues?.getOrNull(1) ?: "en"
+                        val name = HLS_NAME_ATTR_REGEX.find(line)?.groupValues?.getOrNull(1) ?: lang
                         val subUrl = resolveUrl(master.url, uri) ?: uri
                         SubtitleTrack(subUrl, name, lang, "text/vtt")
                     }
@@ -871,9 +865,9 @@ class MediaExtractorEngine(
                         pendingInfo = trimmed
                     } else if (trimmed.isNotBlank() && !trimmed.startsWith("#") && pendingInfo != null) {
                         val variantUrl = resolveUrl(master.url, trimmed) ?: trimmed
-                        val res = Regex("RESOLUTION=(\\d+x\\d+)").find(pendingInfo)?.groupValues?.getOrNull(1)
+                        val res = HLS_RES_ATTR_REGEX.find(pendingInfo)?.groupValues?.getOrNull(1)
                         val height = res?.substringAfter('x')?.let { "${it}p" } ?: ""
-                        val bw = Regex("BANDWIDTH=(\\d+)").find(pendingInfo)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                        val bw = HLS_BW_ATTR_REGEX.find(pendingInfo)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                         val labelRes = height.ifBlank {
                             if (bw > 0) "${bw / 1000}kbps" else "Stream"
                         }
@@ -913,7 +907,7 @@ class MediaExtractorEngine(
                     emitUpdate()
                 }
             } else if (body.contains("#EXTINF:")) {
-                val totalSec = Regex("#EXTINF:([0-9.]+)").findAll(body)
+                val totalSec = HLS_EXTINF_REGEX.findAll(body)
                     .mapNotNull { it.groupValues[1].toDoubleOrNull() }
                     .sum()
                 if (totalSec > 0.0 && isCurrentPageForTab(tabId, master.pageUrl)) {
@@ -978,6 +972,36 @@ class MediaExtractorEngine(
     }
 
     companion object {
+        private val VIDEO_EXTS = hashSetOf(
+            ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".flv", ".3gp",
+            ".wmv", ".m2ts", ".ts", ".ogv", ".mpeg", ".mpg"
+        )
+        private val AUDIO_EXTS = hashSetOf(".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav", ".wma")
+        private val IMAGE_EXTS = hashSetOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+        private val OTHER_EXTS = hashSetOf(".zip", ".rar", ".7z", ".pdf", ".apk")
+
+        private val HLS_SEG_REGEX = Regex(".*[-_/]\\d{1,5}\\.(ts|m4s)$")
+        private val ILLEGAL_FILENAME_CHARS_REGEX = Regex("[\\\\/:*?\"<>|]")
+        private val DISPOSITION_PARAM_REGEX = Regex("filename\\*?=(?:UTF-8''|\"?)([^\";\\r\\n]+)", RegexOption.IGNORE_CASE)
+        private val HLS_URI_ATTR_REGEX = Regex("URI=\"([^\"]+)\"")
+        private val HLS_LANG_ATTR_REGEX = Regex("LANGUAGE=\"([^\"]+)\"")
+        private val HLS_NAME_ATTR_REGEX = Regex("NAME=\"([^\"]+)\"")
+        private val HLS_RES_ATTR_REGEX = Regex("RESOLUTION=(\\d+x\\d+)")
+        private val HLS_BW_ATTR_REGEX = Regex("BANDWIDTH=(\\d+)")
+        private val HLS_EXTINF_REGEX = Regex("#EXTINF:([0-9.]+)")
+        private val PLAYLIST_EXT_REGEX = Regex("\\.(m3u8|mpd)$", RegexOption.IGNORE_CASE)
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val MULTI_SPACE_REGEX = Regex("\\s{2,}")
+        private val TITLE_SPLIT_REGEX = Regex("\\s+(?:-|—|\\||::|»)\\s+")
+        private val SPAM_WORDS_REGEX = Regex("\\b(watch online|free streaming|online free|full movie download|stream hd)\\b", RegexOption.IGNORE_CASE)
+        private val NON_ALNUM_TITLE_REGEX = Regex("[^a-zA-Z0-9._ -]")
+        private val PAGE_EXT_REGEX = Regex("\\.(html?|php|aspx?|jsp)$", RegexOption.IGNORE_CASE)
+        private val SEP_RUN_REGEX = Regex("[-_+]+")
+        private val NON_ALNUM_SLUG_REGEX = Regex("[^a-zA-Z0-9. ]")
+        private val RES_P_REGEX = Regex("(\\d{3,4})p", RegexOption.IGNORE_CASE)
+        private val RES_DIM_REGEX = Regex("\\d{3,4}x(\\d{3,4})", RegexOption.IGNORE_CASE)
+        private val QUERY_FILE_KEYS = hashSetOf("filename", "file", "name", "title", "dl", "response-content-disposition")
+
         private val UNSAFE_REPLAY_HEADERS = setOf(
             "host", "range", "if-range", "if-modified-since", "if-none-match",
             "accept-encoding", "content-length", "connection", "upgrade",
@@ -1063,8 +1087,7 @@ class MediaExtractorEngine(
 
         fun parseContentDispositionFileName(headerVal: String?): String? {
             if (headerVal.isNullOrBlank()) return null
-            val match = Regex("filename\\*?=(?:UTF-8''|\"?)([^\";\\r\\n]+)", RegexOption.IGNORE_CASE).find(headerVal)
-                ?: return null
+            val match = DISPOSITION_PARAM_REGEX.find(headerVal) ?: return null
             val raw = match.groupValues.getOrNull(1)?.trim('"', '\'', ' ') ?: return null
             val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
             return decoded.substringAfterLast('/').trim().takeIf { it.isNotBlank() }
@@ -1092,17 +1115,17 @@ class MediaExtractorEngine(
         }
 
         fun cleanPageTitle(rawTitle: String): String {
-            val trimmed = rawTitle.replace(Regex("\\s+"), " ").trim()
+            val trimmed = rawTitle.replace(WHITESPACE_REGEX, " ").trim()
             if (trimmed.isBlank() || trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) return ""
             val primary = trimmed
-                .split(Regex("\\s+(?:-|—|\\||::|»)\\s+"))
+                .split(TITLE_SPLIT_REGEX)
                 .firstOrNull { it.isNotBlank() }
                 ?.trim()
                 ?: trimmed
             val cleaned = primary
-                .replace(Regex("\\b(watch online|free streaming|online free|full movie download|stream hd)\\b", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("[^a-zA-Z0-9._ -]"), " ")
-                .replace(Regex("\\s{2,}"), " ")
+                .replace(SPAM_WORDS_REGEX, "")
+                .replace(NON_ALNUM_TITLE_REGEX, " ")
+                .replace(MULTI_SPACE_REGEX, " ")
                 .trim(' ', '-', '_', '.')
             if (cleaned.length < 3) return ""
             if (cleaned.lowercase() in GENERIC_PAGE_TITLES) return ""
@@ -1115,14 +1138,14 @@ class MediaExtractorEngine(
             val segments = path.split('/').filter { it.isNotBlank() }
             for (seg in segments.asReversed()) {
                 val decoded = runCatching { java.net.URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
-                val noExt = decoded.replace(Regex("\\.(html?|php|aspx?|jsp)$", RegexOption.IGNORE_CASE), "").trim()
+                val noExt = decoded.replace(PAGE_EXT_REGEX, "").trim()
                 val lower = noExt.lowercase()
                 if (lower.isBlank() || lower in GENERIC_URL_SEGMENTS || lower.length <= 2) continue
                 if (PURE_DIGITS_REGEX.matches(lower) || HEX_HASH_REGEX.matches(lower)) continue
                 val words = noExt
-                    .replace(Regex("[-_+]+"), " ")
-                    .replace(Regex("[^a-zA-Z0-9. ]"), " ")
-                    .replace(Regex("\\s{2,}"), " ")
+                    .replace(SEP_RUN_REGEX, " ")
+                    .replace(NON_ALNUM_SLUG_REGEX, " ")
+                    .replace(MULTI_SPACE_REGEX, " ")
                     .trim()
                 if (words.length >= 3 && words.any { it.isLetter() } && !isGenericOrRandomFileName(words)) {
                     return words.split(' ')
@@ -1153,9 +1176,9 @@ class MediaExtractorEngine(
             }.orEmpty()
 
             fun withQualityAndSanitize(candidate: String, forceMp4ForPlaylist: Boolean): String {
-                val safe = candidate.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+                val safe = candidate.replace(ILLEGAL_FILENAME_CHARS_REGEX, "_").trim()
                 val normalized = if (forceMp4ForPlaylist && (safe.endsWith(".m3u8", true) || safe.endsWith(".mpd", true))) {
-                    safe.replace(Regex("\\.(m3u8|mpd)$", RegexOption.IGNORE_CASE), ".$ext")
+                    safe.replace(PLAYLIST_EXT_REGEX, ".$ext")
                 } else safe
                 val stem = normalized.substringBeforeLast('.', normalized)
                 val finalExt = if (normalized.contains('.')) normalized.substringAfterLast('.') else ext
@@ -1173,13 +1196,12 @@ class MediaExtractorEngine(
             // 2. Check query/path filename from mediaUrl — preserve it when it is genuinely descriptive
             val fromQuery = runCatching {
                 val q = URI(mediaUrl).rawQuery ?: return@runCatching null
-                val keys = setOf("filename", "file", "name", "title", "dl", "response-content-disposition")
                 for (pair in q.split('&')) {
                     val eq = pair.indexOf('=')
                     if (eq <= 0) continue
-                    if (pair.substring(0, eq).lowercase() !in keys) continue
+                    if (pair.substring(0, eq).lowercase() !in QUERY_FILE_KEYS) continue
                     val rawVal = java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim()
-                    val dispMatch = Regex("filename\\*?=(?:UTF-8''|\"?)([^\";]+)", RegexOption.IGNORE_CASE).find(rawVal)
+                    val dispMatch = DISPOSITION_PARAM_REGEX.find(rawVal)
                     val cand = (dispMatch?.groupValues?.getOrNull(1) ?: rawVal).substringAfterLast('/').trim('"', '\'', ' ')
                     if (cand.isNotBlank() && cand.contains('.')) return@runCatching cand
                 }
@@ -1208,17 +1230,17 @@ class MediaExtractorEngine(
             val withQual = if (cleanQuality.isNotBlank() && !chosenBase.contains(cleanQuality, ignoreCase = true)) {
                 "${chosenBase}_$cleanQuality"
             } else chosenBase
-            return "${withQual.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(76)}.$ext"
+            return "${withQual.replace(ILLEGAL_FILENAME_CHARS_REGEX, "_").trim().take(76)}.$ext"
         }
 
         fun parseResolutionScore(item: DetectedMediaItem): Int {
-            val fromRes = Regex("(\\d{3,4})p", RegexOption.IGNORE_CASE)
+            val fromRes = RES_P_REGEX
                 .find(item.resolution)?.groupValues?.getOrNull(1)?.toIntOrNull()
             if (fromRes != null) return fromRes
-            val fromDim = Regex("\\d{3,4}x(\\d{3,4})", RegexOption.IGNORE_CASE)
+            val fromDim = RES_DIM_REGEX
                 .find(item.resolution)?.groupValues?.getOrNull(1)?.toIntOrNull()
             if (fromDim != null) return fromDim
-            val fromName = Regex("(\\d{3,4})p", RegexOption.IGNORE_CASE)
+            val fromName = RES_P_REGEX
                 .find(item.name)?.groupValues?.getOrNull(1)?.toIntOrNull()
             return fromName ?: 0
         }
