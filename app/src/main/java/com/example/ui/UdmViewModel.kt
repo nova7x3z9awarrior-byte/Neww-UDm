@@ -55,6 +55,7 @@ import com.example.download.FfmpegMediaEngine
 import com.example.download.PostQueueEvent
 import com.example.download.QueueMoveAction
 import com.example.security.VaultCrypto
+import com.example.ui.browser.BrowserMediaHelpers
 import com.example.ui.components.MainNavTab
 import java.net.URI
 import java.util.Collections
@@ -200,6 +201,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     private val webViewAccessOrder = LinkedHashMap<String, Long>(8, 0.75f, true)
     private val webViewLoadedInitialUrl = ConcurrentHashMap<String, Boolean>()
     private val restoredWebViewStates = ConcurrentHashMap<String, Bundle>()
+    private val pendingScrollRestoreY = ConcurrentHashMap<String, Int>()
     private val _rendererGeneration = MutableStateFlow<Map<String, Int>>(emptyMap())
     val rendererGeneration: StateFlow<Map<String, Int>> = _rendererGeneration.asStateFlow()
 
@@ -648,6 +650,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 if (tab != null && !tab.incognito) {
                     val scrollPos = runCatching { old.scrollY.coerceAtLeast(0) }.getOrDefault(0)
                     updateTab(evictedId) { it.copy(scrollY = scrollPos) }
+                    if (scrollPos > 0) pendingScrollRestoreY[evictedId] = scrollPos
                     snapshotAndPersistWebViewBundle(evictedId, old)
                 }
                 destroyWebViewSafely(old, clearData = tab?.incognito == true)
@@ -688,8 +691,17 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun consumeRestoredWebViewState(tabId: String): Bundle? = restoredWebViewStates.remove(tabId)
 
+    fun consumePendingScrollRestore(tabId: String): Int? = pendingScrollRestoreY.remove(tabId)
+
+    fun clearPendingScrollRestore(tabId: String) {
+        pendingScrollRestoreY.remove(tabId)
+    }
+
+    fun getPendingScrollRestore(tabId: String): Int? = pendingScrollRestoreY[tabId]
+
     private fun destroyWebViewSafely(wv: WebView, clearData: Boolean = false) {
         runCatching {
+            wv.evaluateJavascript("window.__udmCleanupObservers && window.__udmCleanupObservers();", null)
             wv.visibility = View.GONE
             wv.onPause()
         }
@@ -749,6 +761,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 BrowserTabSerializer.pruneOrphanTabStateFiles(app.filesDir, activeIds)
                 decoded.tabs.forEach { tab ->
                     if (tab.url.isNotBlank()) {
+                        if (tab.scrollY > 0) {
+                            pendingScrollRestoreY[tab.id] = tab.scrollY
+                        }
                         BrowserTabSerializer.loadWebViewStateFromFile(app.filesDir, tab.id)?.let { bundle ->
                             restoredWebViewStates[tab.id] = bundle
                         }
@@ -852,14 +867,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun getActiveTab(): BrowserTab =
         _browserTabs.value.firstOrNull { it.id == _activeBrowserTabId.value } ?: _browserTabs.value.first()
 
-    fun resolvedDesktopModeForUrl(url: String, s: UdmSettings = settings.value): Boolean {
-        val host = BrowserProtectionPolicy.normalizeHost(url)
-        if (host.isNotBlank()) {
-            s.perSiteDesktopMode[host]?.let { return it }
-            BrowserProtectionPolicy.findSiteConfig(host, emptyMap())
-        }
-        return s.desktopSiteByDefault
-    }
+    fun resolvedDesktopModeForUrl(url: String, s: UdmSettings = settings.value): Boolean =
+        BrowserProtectionPolicy.resolveDesktopMode(url, s)
 
     fun addBrowserTab(
         url: String = "",
@@ -943,6 +952,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     private fun cleanupClosedTabResources(tabId: String) {
         webViewLoadedInitialUrl.remove(tabId)
         restoredWebViewStates.remove(tabId)
+        pendingScrollRestoreY.remove(tabId)
         backExhaustedTabIds.remove(tabId)
         tabSearchGraceUntilMs.remove(tabId)
         tabUserHistoryNavUntilMs.remove(tabId)
@@ -1106,9 +1116,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             if (active.incognito) recordIncognitoOrigin(resolved)
         }
         val desktopForSite = if (resolved.isNotBlank()) {
-            val host = BrowserProtectionPolicy.normalizeHost(resolved)
-            settings.value.perSiteDesktopMode[host] ?: active.desktopSite
-        } else active.desktopSite
+            resolvedDesktopModeForUrl(resolved, settings.value)
+        } else settings.value.desktopSiteByDefault
+        pendingScrollRestoreY.remove(active.id)
         updateTab(active.id) {
             it.copy(
                 url = resolved,
@@ -1129,6 +1139,11 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             wv.visibility = View.VISIBLE
             wv.onResume()
             wv.resumeTimers()
+            wv.settings.userAgentString = if (desktopForSite) {
+                BrowserMediaHelpers.DESKTOP_UA
+            } else {
+                BrowserMediaHelpers.getMobileUserAgent(app)
+            }
             wv.loadUrl(resolved)
         }
     }
@@ -1144,15 +1159,18 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
         updateTab(tabId) { it.copy(desktopSite = nextDesktop, pageError = null) }
         webViews[tabId]?.let { wv ->
+            val desiredUa = if (nextDesktop) {
+                BrowserMediaHelpers.DESKTOP_UA
+            } else {
+                BrowserMediaHelpers.getMobileUserAgent(app)
+            }
+            if (wv.settings.userAgentString != desiredUa) {
+                wv.settings.userAgentString = desiredUa
+            }
+            wv.settings.useWideViewPort = true
+            wv.settings.loadWithOverviewMode = true
             if (tab.url.isNotBlank()) {
                 updateTab(tabId) { it.copy(isLoading = true, loadProgress = 12) }
-                wv.settings.userAgentString = if (nextDesktop) {
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                } else {
-                    android.webkit.WebSettings.getDefaultUserAgent(app)
-                }
-                wv.settings.useWideViewPort = true
-                wv.settings.loadWithOverviewMode = true
                 wv.loadUrl(tab.url)
             }
         }
@@ -1226,6 +1244,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
         webViewLoadedInitialUrl.remove(tabId)
         restoredWebViewStates.remove(tabId)
+        pendingScrollRestoreY.remove(tabId)
         synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
         tabSearchGraceUntilMs.remove(tabId)
         antiAdblockDismissedUrls.remove(tabId)
@@ -1512,30 +1531,45 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleSiteException(tabId: String, pageUrl: String) {
         adBlockEngine.clearVerdictCache()
-        val host = adBlockEngine.extractHost(pageUrl)?.lowercase()?.removePrefix("www.")
+        val host = BrowserProtectionPolicy.normalizeHost(pageUrl)
         val currentTab = _browserTabs.value.firstOrNull { it.id == tabId }
+        val activeGrant = _tempAllowGrants.value[tabId]?.takeIf { !it.isExpired() }
+        if (activeGrant != null) {
+            revokeTemporaryAllow(tabId, reload = true)
+            return
+        }
+        val effective = currentTab?.let { resolveSiteProtection(it, pageUrl) }
+        val globalShieldOn = settings.value.protectionMode != ProtectionMode.DISABLED && settings.value.adBlocking
         val wasDisabled = currentTab?.disableAdblockOnSite == true ||
-            (host != null && settings.value.allowedSites.any {
-                val c = it.lowercase().removePrefix("www.")
-                host == c || host.endsWith(".$c")
-            })
+            (host.isNotBlank() && BrowserProtectionPolicy.isInAllowedSites(host, settings.value.allowedSites)) ||
+            (effective != null && globalShieldOn && effective.allProtectionsDisabled)
         val nowDisabled = !wasDisabled
         updateTab(tabId) { it.copy(disableAdblockOnSite = nowDisabled) }
-        if (!host.isNullOrBlank()) {
+        if (host.isNotBlank()) {
             updateSettings { s ->
-                val updatedAllowed = if (nowDisabled) {
-                    (s.allowedSites + host).distinct()
-                } else {
-                    s.allowedSites.filterNot {
-                        val c = it.lowercase().removePrefix("www.")
-                        host == c || host.endsWith(".$c")
-                    }
+                val cleanedAllowed = s.allowedSites.filterNot {
+                    val c = BrowserProtectionPolicy.normalizeHost(it)
+                    host == c || host.endsWith(".$c")
                 }
-                s.copy(allowedSites = updatedAllowed)
+                val updatedAllowed = if (nowDisabled) {
+                    (cleanedAllowed + host).distinct()
+                } else {
+                    cleanedAllowed
+                }
+                val updatedSiteProtections = if (!nowDisabled && s.siteProtections.isNotEmpty()) {
+                    val matchedKey = BrowserProtectionPolicy.findSiteConfig(host, s.siteProtections)?.first
+                    if (matchedKey != null) s.siteProtections - matchedKey else s.siteProtections
+                } else {
+                    s.siteProtections
+                }
+                s.copy(
+                    allowedSites = updatedAllowed,
+                    siteProtections = updatedSiteProtections
+                )
             }
         }
         webViews[tabId]?.reload()
-        showToast(if (nowDisabled) "Protection disabled on ${host ?: "this site"}" else "Protection enabled on ${host ?: "this site"}")
+        showToast(if (nowDisabled) "Protection disabled on ${host.ifBlank { "this site" }}" else "Protection enabled on ${host.ifBlank { "this site" }}")
     }
 
     fun setPopupPolicy(policy: PopupPolicy) {
@@ -1892,7 +1926,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 subtitle = resolved,
                 url = resolved,
                 incognito = effectiveIncognito,
-                desktopSite = s.desktopSiteByDefault
+                desktopSite = resolvedDesktopModeForUrl(resolved, s)
             )
             backExhaustedTabIds.clear()
             _browserTabs.update { it + tab }
@@ -2271,6 +2305,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
 private const val PAUSE_INACTIVE_WEBVIEW_MEDIA_JS =
     "window.__udmSetTabActive&&window.__udmSetTabActive(false);" +
-        "try{var vs=document.querySelectorAll('video');" +
-        "for(var i=0;i<vs.length;i++){if(vs[i]&&!vs[i].paused){vs[i].pause();}}}catch(e){}"
+        "window.__udmSetVideoObsActive&&window.__udmSetVideoObsActive(false);" +
+        "try{var ms=document.querySelectorAll('video, audio');" +
+        "for(var i=0;i<ms.length;i++){if(ms[i]&&!ms[i].paused){ms[i].pause();}}}catch(e){}"
 

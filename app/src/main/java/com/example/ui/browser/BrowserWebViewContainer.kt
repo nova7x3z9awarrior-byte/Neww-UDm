@@ -106,13 +106,16 @@ internal fun UdmWebViewContainer(
     onFullscreenHide: () -> Unit,
     onLoadFinished: () -> Unit,
     onLongPressTarget: (BrowserLongPressTarget) -> Unit,
-    onScrollYChanged: (Int) -> Unit = {}
+    onScrollYChanged: (Int) -> Unit = {},
+    onFindDomChanged: () -> Unit = {}
 ) {
     val p = LocalUdmPalette.current
     val context = LocalContext.current
     val tabId = tab.id
     val rendererGens by viewModel.rendererGeneration.collectAsStateWithLifecycle()
     val rendererGen = rendererGens[tabId] ?: 0
+    val tempAllowGrants by viewModel.tempAllowGrants.collectAsStateWithLifecycle()
+    val activeTempAllow = tempAllowGrants[tabId]?.takeIf { !it.isExpired() }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var pendingPermission by remember(tabId) { mutableStateOf<PendingSitePermission?>(null) }
@@ -159,7 +162,7 @@ internal fun UdmWebViewContainer(
         }
     }
 
-    val effectiveSite = remember(tab.url, tab.disableAdblockOnSite, settings) {
+    val effectiveSite = remember(tabId, tab.url, tab.disableAdblockOnSite, settings, activeTempAllow) {
         viewModel.resolveSiteProtection(tab)
     }
 
@@ -179,6 +182,7 @@ internal fun UdmWebViewContainer(
                     }
                 },
                 onScrollYChanged = onScrollYChanged,
+                onFindDomChanged = onFindDomChanged,
                 currentMainUrl = tab.url
             )
             val tapTargetState = TapTargetState()
@@ -234,6 +238,8 @@ internal fun UdmWebViewContainer(
                 setOnTouchListener { v, ev ->
                     if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
                         val wv = v as? WebView
+                        viewModel.clearPendingScrollRestore(tabId)
+                        (wv?.tag as? WebViewUiCallbacks)?.lastUserTouchTs = System.currentTimeMillis()
                         @Suppress("DEPRECATION")
                         val scale = (wv?.scale?.takeIf { it > 0.1f } ?: v.resources.displayMetrics.density).coerceAtLeast(0.5f)
                         lastTouchCssX = ev.x / scale
@@ -428,6 +434,7 @@ internal fun UdmWebViewContainer(
                     webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
                 }
             }
+            runCatching { webView.evaluateJavascript(AdBlockEngine.FIND_IN_PAGE_STOP_JS, null) }
             viewModel.releaseWebViewContext(tabId)
         }
     }
@@ -435,7 +442,7 @@ internal fun UdmWebViewContainer(
     LaunchedEffect(
         webView, tab.url, settings.textSizePct, settings.darkPages, tab.desktopSite, tab.incognito,
         effectiveSite.thirdPartyCookies, p.isDark, onFindMatches, onFullscreenShow, onFullscreenHide,
-        onLoadFinished, onLongPressTarget, onScrollYChanged
+        onLoadFinished, onLongPressTarget, onScrollYChanged, onFindDomChanged
     ) {
         (webView.tag as? WebViewUiCallbacks)?.let { cb ->
             cb.onFindMatches = onFindMatches
@@ -444,6 +451,7 @@ internal fun UdmWebViewContainer(
             cb.onLoadFinished = onLoadFinished
             cb.onLongPressTarget = onLongPressTarget
             cb.onScrollYChanged = onScrollYChanged
+            cb.onFindDomChanged = onFindDomChanged
             cb.isDarkTheme = p.isDark
             if (tab.url.isNotBlank()) {
                 cb.currentMainUrl = tab.url
@@ -454,10 +462,13 @@ internal fun UdmWebViewContainer(
             else android.graphics.Color.WHITE
         )
         webView.settings.textZoom = settings.textSizePct
-        webView.settings.userAgentString = if (tab.desktopSite) {
+        val desiredUa = if (tab.desktopSite) {
             BrowserMediaHelpers.DESKTOP_UA
         } else {
             BrowserMediaHelpers.getMobileUserAgent(context)
+        }
+        if (webView.settings.userAgentString != desiredUa) {
+            webView.settings.userAgentString = desiredUa
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, !tab.incognito && effectiveSite.thirdPartyCookies)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
@@ -490,6 +501,8 @@ internal fun UdmWebViewContainer(
             if (!restoredOk) {
                 webView.loadUrl(tab.url)
             } else {
+                // Chromium restored its own scroll position; drop any queued fallback scroll offset
+                viewModel.clearPendingScrollRestore(tabId)
                 viewModel.updateTab(tabId) {
                     it.copy(
                         isLoading = false,

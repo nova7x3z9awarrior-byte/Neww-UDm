@@ -208,6 +208,16 @@ fun BrowserLinkContextSheet(
                         )
                         HairlineDivider()
                         ContextMenuActionRow(
+                            icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                            label = "Open video in background tab",
+                            testTag = "context_open_video_background_tab",
+                            onClick = {
+                                onDismiss()
+                                onOpenInBackgroundTab(vid)
+                            }
+                        )
+                        HairlineDivider()
+                        ContextMenuActionRow(
                             icon = Icons.Rounded.Download,
                             label = "Download video",
                             accented = true,
@@ -322,26 +332,58 @@ fun BrowserLinkContextSheet(
 
                         if (target.hasImage) {
                             val img = target.imageUrl.orEmpty()
-                            HairlineDivider()
-                            ContextMenuActionRow(
-                                icon = Icons.Rounded.Image,
-                                label = "Open image in new tab",
-                                testTag = "context_open_image_new_tab",
-                                onClick = {
-                                    onDismiss()
-                                    onOpenInNewTab(img)
-                                }
-                            )
-                            HairlineDivider()
-                            ContextMenuActionRow(
-                                icon = Icons.Rounded.Download,
-                                label = "Download image",
-                                testTag = "context_download_image",
-                                onClick = {
-                                    onDismiss()
-                                    onDownloadLink(img)
-                                }
-                            )
+                            if (isDownloadableHttpUrl(img)) {
+                                HairlineDivider()
+                                ContextMenuActionRow(
+                                    icon = Icons.Rounded.Image,
+                                    label = "Open image in new tab",
+                                    testTag = "context_open_image_new_tab",
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenInNewTab(img)
+                                    }
+                                )
+                                HairlineDivider()
+                                ContextMenuActionRow(
+                                    icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    label = "Open image in background tab",
+                                    testTag = "context_open_image_background_tab",
+                                    onClick = {
+                                        onDismiss()
+                                        onOpenInBackgroundTab(img)
+                                    }
+                                )
+                                HairlineDivider()
+                                ContextMenuActionRow(
+                                    icon = Icons.Rounded.ContentCopy,
+                                    label = "Copy image link",
+                                    testTag = "context_copy_image_link",
+                                    onClick = {
+                                        onDismiss()
+                                        onCopyLink(img)
+                                    }
+                                )
+                                HairlineDivider()
+                                ContextMenuActionRow(
+                                    icon = Icons.Rounded.Download,
+                                    label = "Download image",
+                                    testTag = "context_download_image",
+                                    onClick = {
+                                        onDismiss()
+                                        onDownloadLink(img)
+                                    }
+                                )
+                                HairlineDivider()
+                                ContextMenuActionRow(
+                                    icon = Icons.Rounded.Share,
+                                    label = "Share image",
+                                    testTag = "context_share_image",
+                                    onClick = {
+                                        onDismiss()
+                                        onShareLink(img)
+                                    }
+                                )
+                            }
                         }
                     } else if (target.hasImage) {
                         val img = target.imageUrl.orEmpty()

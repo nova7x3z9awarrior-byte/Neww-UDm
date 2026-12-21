@@ -118,6 +118,8 @@ internal class WebViewUiCallbacks(
     var isDarkTheme: Boolean,
     var onSitePermissionPrompt: (PendingSitePermission) -> Unit = {},
     var onScrollYChanged: (Int) -> Unit = {},
+    var onFindDomChanged: () -> Unit = {},
+    @Volatile var lastUserTouchTs: Long = 0L,
     @Volatile var currentMainUrl: String = "",
     @Volatile var lastLegacyInjectedUrl: String = "",
     @Volatile var lastCosmeticInjectedKey: String = "",
@@ -234,6 +236,13 @@ internal class UdmJsBridge(
     fun onAntiAdblockDetected(reason: String) {
         webView.post {
             viewModel.onAntiAdblockDetected(tabId, reason)
+        }
+    }
+
+    @JavascriptInterface
+    fun onFindDomChanged() {
+        webView.post {
+            (webView.tag as? WebViewUiCallbacks)?.onFindDomChanged?.invoke()
         }
     }
 

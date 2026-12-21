@@ -178,6 +178,31 @@ object BrowserProtectionPolicy {
         return matchedKey?.let { it to siteProtections.getValue(it) }
     }
 
+    fun findDesktopModeOverride(host: String, perSiteDesktopMode: Map<String, Boolean>): Boolean? {
+        val clean = normalizeHost(host)
+        if (clean.isBlank() || perSiteDesktopMode.isEmpty()) return null
+        var matchedKey: String? = null
+        var matchedLen = -1
+        for ((k, _) in perSiteDesktopMode) {
+            val ck = normalizeHost(k)
+            if (ck.isNotBlank() && (clean == ck || clean.endsWith(".$ck"))) {
+                if (ck.length > matchedLen) {
+                    matchedKey = k
+                    matchedLen = ck.length
+                }
+            }
+        }
+        return matchedKey?.let { perSiteDesktopMode[it] }
+    }
+
+    fun resolveDesktopMode(urlOrHost: String, settings: UdmSettings): Boolean {
+        val clean = normalizeHost(urlOrHost)
+        if (clean.isNotBlank()) {
+            findDesktopModeOverride(clean, settings.perSiteDesktopMode)?.let { return it }
+        }
+        return settings.desktopSiteByDefault
+    }
+
     fun isInAllowedSites(host: String, allowedSites: List<String>): Boolean {
         val clean = normalizeHost(host)
         if (clean.isBlank()) return false

@@ -452,7 +452,10 @@ internal fun BrowserSiteProtectionSheet(
     onRevokeTempAllow: () -> Unit,
     onUpdateSiteConfig: (adBlock: Boolean?, trackerBlock: Boolean?, cosmetic: Boolean?, popupBlock: Boolean?, redirectBlock: Boolean?, thirdPartyCookies: Boolean?) -> Unit,
     onResetSiteDefaults: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    globalAdBlockingEnabled: Boolean = globalMode != ProtectionMode.DISABLED,
+    globalPopupBlockingEnabled: Boolean = globalMode != ProtectionMode.DISABLED,
+    globalRedirectBlockingEnabled: Boolean = true
 ) {
     val p = LocalUdmPalette.current
     var statsScope by remember { mutableIntStateOf(0) } // 0 = Tab, 1 = Site, 2 = Global
@@ -554,12 +557,34 @@ internal fun BrowserSiteProtectionSheet(
                         }
 
                         HairlineDivider()
-                        SiteSwitchRow("Block Ads", effective.adBlocking) { onUpdateSiteConfig(it, null, null, null, null, null) }
-                        SiteSwitchRow("Block Trackers", effective.trackerBlocking) { onUpdateSiteConfig(null, it, null, null, null, null) }
-                        SiteSwitchRow("Cosmetic Filtering", effective.cosmeticFiltering) { onUpdateSiteConfig(null, null, it, null, null, null) }
-                        SiteSwitchRow("Block Pop-ups", effective.popupBlocking) { onUpdateSiteConfig(null, null, null, it, null, null) }
-                        SiteSwitchRow("Redirect Protection", effective.redirectBlocking) { onUpdateSiteConfig(null, null, null, null, it, null) }
-                        SiteSwitchRow("Allow 3rd-Party Cookies", effective.thirdPartyCookies) { onUpdateSiteConfig(null, null, null, null, null, it) }
+                        val globalShieldOff = globalMode == ProtectionMode.DISABLED || !globalAdBlockingEnabled
+                        if (globalShieldOff) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(p.input)
+                                    .border(1.dp, p.borderSubtle, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .testTag("global_protection_off_indicator"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = "Global protection is off. Enable it in Settings to activate ad, tracker, and cosmetic controls.",
+                                    color = p.textSecondary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                        }
+                        SiteSwitchRow("Block Ads", effective.adBlocking, enabled = !globalShieldOff) { onUpdateSiteConfig(it, null, null, null, null, null) }
+                        SiteSwitchRow("Block Trackers", effective.trackerBlocking, enabled = !globalShieldOff) { onUpdateSiteConfig(null, it, null, null, null, null) }
+                        SiteSwitchRow("Cosmetic Filtering", effective.cosmeticFiltering, enabled = !globalShieldOff) { onUpdateSiteConfig(null, null, it, null, null, null) }
+                        SiteSwitchRow("Block Pop-ups", effective.popupBlocking, enabled = globalPopupBlockingEnabled) { onUpdateSiteConfig(null, null, null, it, null, null) }
+                        SiteSwitchRow("Redirect Protection", effective.redirectBlocking, enabled = globalRedirectBlockingEnabled) { onUpdateSiteConfig(null, null, null, null, it, null) }
+                        SiteSwitchRow("Allow 3rd-Party Cookies", effective.thirdPartyCookies, enabled = true) { onUpdateSiteConfig(null, null, null, null, null, it) }
 
                         OutlinedButton(
                             onClick = onResetSiteDefaults,
@@ -595,15 +620,32 @@ private fun StatMiniPill(label: String, value: Int, modifier: Modifier = Modifie
 }
 
 @Composable
-private fun SiteSwitchRow(label: String, checked: Boolean, onChanged: (Boolean) -> Unit) {
+private fun SiteSwitchRow(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onChanged: (Boolean) -> Unit
+) {
     val p = LocalUdmPalette.current
     Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { onChanged(!checked) },
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(enabled = enabled) { onChanged(!checked) },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(label, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-        UdmSwitch(checked = checked, onCheckedChange = onChanged, contentDesc = label)
+        Text(
+            label,
+            color = if (enabled) p.textPrimary else p.textSecondary.copy(alpha = 0.55f),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium
+        )
+        UdmSwitch(
+            checked = checked,
+            onCheckedChange = { if (enabled) onChanged(it) },
+            contentDesc = label
+        )
     }
 }
 

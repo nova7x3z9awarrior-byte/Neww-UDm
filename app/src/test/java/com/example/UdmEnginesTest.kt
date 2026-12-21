@@ -49,7 +49,7 @@ class UdmEnginesTest {
             engine.evaluateRequest("https://www.google-analytics.com/analytics.js", "example.com", true, false, emptyList())
         )
         assertEquals(
-            BlockVerdict.BLOCK_POPUP,
+            BlockVerdict.BLOCK_AD,
             engine.evaluateRequest("https://c1.popads.net/pop.js", "example.com", true, false, emptyList())
         )
         assertEquals(
@@ -217,7 +217,7 @@ class UdmEnginesTest {
             engine.evaluateRequest("https://popcash.net/script.js", "example.com", true, false, emptyList(), emptySet())
         )
         assertEquals(
-            BlockVerdict.BLOCK_POPUP,
+            BlockVerdict.BLOCK_AD,
             engine.evaluateRequest("https://popcash.net/script.js", "example.com", true, false, emptyList(), setOf(AdBlockEngine.LIST_UBLOCK_FILTERS))
         )
 
@@ -248,7 +248,7 @@ class UdmEnginesTest {
 
         // uBlock Origin badware toggle
         assertEquals(
-            BlockVerdict.BLOCK_POPUP,
+            BlockVerdict.BLOCK_AD,
             engine.evaluateRequest("https://coinhive.com/lib/miner.js", "example.com", true, false, emptyList(), setOf(AdBlockEngine.LIST_UBLOCK_BADWARE))
         )
         assertEquals(
@@ -398,7 +398,7 @@ class UdmEnginesTest {
             )
         )
         assertEquals(
-            BlockVerdict.BLOCK_POPUP,
+            BlockVerdict.BLOCK_AD,
             engine.evaluateRequest(
                 requestUrl = "https://cdn123.xyz/400/9876543",
                 pageHost = "movies-site.example",
@@ -738,7 +738,7 @@ class UdmEnginesTest {
                 )
             )
             assertEquals(
-                BlockVerdict.BLOCK_POPUP,
+                BlockVerdict.BLOCK_AD,
                 engine.evaluateRequest(
                     requestUrl = "https://ads.exoclick.com/iframe.php?id=99",
                     pageHost = "tutorial.example.org",

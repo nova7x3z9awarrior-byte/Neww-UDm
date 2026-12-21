@@ -104,6 +104,10 @@ private val IMA_STUB_BYTES = """
 })();
 """.trimIndent().toByteArray(Charsets.UTF_8)
 
+internal fun shouldAttemptHttpFallback(failingUrl: String, errorCode: Int): Boolean =
+    failingUrl.startsWith("https://", ignoreCase = true) &&
+        (errorCode == WebViewClient.ERROR_CONNECT || errorCode == WebViewClient.ERROR_TIMEOUT)
+
 internal fun createUdmWebViewClient(
     tabId: String,
     initialTab: BrowserTab,
@@ -135,6 +139,11 @@ internal fun createUdmWebViewClient(
         val offline = isDeviceOffline()
         return when {
             offline -> BrowserPageError.NoInternet(url = url, errorCode = errorCode)
+            errorCode == ERROR_FAILED_SSL_HANDSHAKE -> BrowserPageError.SslCertificateError(
+                url = url,
+                primaryError = SslError.SSL_INVALID,
+                reason = "Secure TLS/SSL handshake failed."
+            )
             errorCode == ERROR_HOST_LOOKUP -> BrowserPageError.DnsFailure(url = url, errorCode = errorCode)
             errorCode == ERROR_TIMEOUT -> BrowserPageError.Timeout(url = url, errorCode = errorCode)
             errorCode == ERROR_UNSUPPORTED_SCHEME ||
@@ -184,8 +193,17 @@ internal fun createUdmWebViewClient(
         if (viewModel.adBlockEngine.isSearchClickRedirect(safeUrl)) {
             viewModel.markSearchTransitionGrace(tabId, 10_000L)
         }
-        val pinnedHost = BrowserProtectionPolicy.normalizeHost(safeUrl)
-        val desktopForSite = s.perSiteDesktopMode[pinnedHost] ?: t.desktopSite
+        val desktopForSite = viewModel.resolvedDesktopModeForUrl(safeUrl, s)
+        if (view != null && desktopForSite != t.desktopSite) {
+            val desiredUa = if (desktopForSite) {
+                BrowserMediaHelpers.DESKTOP_UA
+            } else {
+                BrowserMediaHelpers.getMobileUserAgent(context)
+            }
+            if (view.settings.userAgentString != desiredUa) {
+                view.settings.userAgentString = desiredUa
+            }
+        }
         viewModel.updateTab(tabId) {
             it.copy(
                 url = safeUrl,
@@ -306,6 +324,10 @@ internal fun createUdmWebViewClient(
             )
         }
         viewModel.recordHistoryIfEnabled(t, pageTitle, safeUrl)
+        val pendingScrollY = viewModel.consumePendingScrollRestore(tabId)
+        if (pendingScrollY != null && pendingScrollY > 0 && view != null) {
+            applyControlledScrollRestore(view, tabId, safeUrl, pendingScrollY, viewModel, attemptsLeft = 4)
+        }
         if (!viewModel.adBlockEngine.isSearchEngineHost(safeUrl) &&
             !viewModel.adBlockEngine.isSearchClickRedirect(safeUrl)
         ) {
@@ -852,7 +874,7 @@ internal fun createUdmWebViewClient(
                     viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, decision.resolvedUrl, nowMs)
                     navLoopGuard.lastEvaluatedMainUrl = decision.resolvedUrl
                     navLoopGuard.lastEvaluatedMainTs = nowMs
-                    viewModel.recordShieldBlock(ShieldBlockCategory.TRACKER, tabId, t.url, decision.resolvedUrl)
+                    viewModel.recordShieldBlock(ShieldBlockCategory.REDIRECT, tabId, t.url, decision.resolvedUrl)
                     view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl) }
                     true
                 } else if (decision.resolvedUrl != targetUrl && decision.resolvedUrl != t.url) {
@@ -879,11 +901,11 @@ internal fun createUdmWebViewClient(
         val s = latestSettings()
         val code = error?.errorCode ?: ERROR_UNKNOWN
         if (s.tryHttpsFirst &&
-            failingUrl.startsWith("https://", ignoreCase = true) &&
-            (code == ERROR_CONNECT || code == ERROR_FAILED_SSL_HANDSHAKE || code == ERROR_TIMEOUT) &&
+            shouldAttemptHttpFallback(failingUrl, code) &&
             navLoopGuard.httpFallbackTried.add(failingUrl)
         ) {
             val httpUrl = "http://" + failingUrl.removePrefix("https://")
+            viewModel.showToast("HTTPS unreachable — trying HTTP")
             view?.post { view.loadUrl(httpUrl) }
             return
         }
@@ -946,4 +968,36 @@ internal fun createUdmWebViewClient(
         viewModel.onWebViewRendererCrashed(tabId, didCrash = detail?.didCrash() ?: true)
         return true
     }
+}
+
+private fun applyControlledScrollRestore(
+    view: WebView,
+    tabId: String,
+    expectedUrl: String,
+    targetScrollY: Int,
+    viewModel: UdmViewModel,
+    attemptsLeft: Int,
+    scheduledAtMs: Long = System.currentTimeMillis()
+) {
+    if (targetScrollY <= 0 || attemptsLeft <= 0) return
+    view.postDelayed({
+        val cb = view.tag as? WebViewUiCallbacks
+        val curUrl = cb?.currentMainUrl.orEmpty()
+        if (curUrl.isNotBlank() && curUrl != expectedUrl) return@postDelayed
+        // Never overwrite scroll if the user touched or manually scrolled after restore was queued
+        if ((cb?.lastUserTouchTs ?: 0L) > scheduledAtMs) return@postDelayed
+        if (view.scrollY > 24 && attemptsLeft < 4) return@postDelayed
+        @Suppress("DEPRECATION")
+        val contentHeightPx = (view.contentHeight * view.scale).toInt()
+        val maxScroll = (contentHeightPx - view.height).coerceAtLeast(0)
+        if (maxScroll >= targetScrollY) {
+            view.scrollTo(0, targetScrollY)
+            viewModel.updateTab(tabId) { it.copy(scrollY = targetScrollY) }
+        } else if (attemptsLeft > 1) {
+            applyControlledScrollRestore(view, tabId, expectedUrl, targetScrollY, viewModel, attemptsLeft - 1, scheduledAtMs)
+        } else if (maxScroll > 0) {
+            view.scrollTo(0, maxScroll)
+            viewModel.updateTab(tabId) { it.copy(scrollY = maxScroll) }
+        }
+    }, if (attemptsLeft == 4) 120L else 280L)
 }

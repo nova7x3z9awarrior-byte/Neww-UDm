@@ -65,11 +65,9 @@ internal object AdBlockThreatDetector {
         "recaptcha.net", "hcaptcha.com", "challenges.cloudflare.com", "arkoselabs.com", "funcaptcha.com"
     )
 
-    val AUTH_OR_CHECKOUT_KEYWORDS: Set<String> = hashSetOf(
-        "oauth", "login", "signin", "sign-in", "sso", "auth", "authorize", "openid", "saml",
-        "checkout", "payment", "pay=", "paypal", "stripe", "razorpay", "adyen", "klarna",
-        "recaptcha", "hcaptcha", "turnstile", "challenges.cloudflare", "accounts.google",
-        "appleid.apple", "login.microsoftonline", "github.com/login"
+    private val AUTH_OR_CHECKOUT_REGEX = Regex(
+        "(?:^|[^a-z0-9])(?:oauth|oauth2|login|signin|sign-in|sso|auth|authorize|openid|saml|checkout|payment|paypal|stripe|razorpay|adyen|klarna|recaptcha|hcaptcha|turnstile)(?:$|[^a-z0-9])|[?&]pay=|challenges\\.cloudflare|accounts\\.google|appleid\\.apple|login\\.microsoftonline|github\\.com/login",
+        RegexOption.IGNORE_CASE
     )
 
     private val MULTI_PART_PUBLIC_SUFFIXES: Set<String> = hashSetOf(
@@ -117,16 +115,19 @@ internal object AdBlockThreatDetector {
         return if (parts.size >= 2) "${parts[parts.size - 2]}.${parts[parts.size - 1]}" else clean
     }
 
-    fun matchesDomainSet(host: String, set: Set<String>): Boolean {
-        if (host.isBlank() || set.isEmpty()) return false
-        if (set.contains(host)) return true
+    fun matchesDomainSet(host: String, set: Set<String>): Boolean =
+        longestMatchingDomainLength(host, set) >= 0
+
+    fun longestMatchingDomainLength(host: String, set: Set<String>): Int {
+        if (host.isBlank() || set.isEmpty()) return -1
+        if (set.contains(host)) return host.length
         var idx = host.indexOf('.')
         while (idx != -1) {
             val parent = host.substring(idx + 1)
-            if (set.contains(parent)) return true
+            if (set.contains(parent)) return parent.length
             idx = host.indexOf('.', idx + 1)
         }
-        return false
+        return -1
     }
 
     fun isSearchEngineHost(url: String): Boolean {
@@ -155,7 +156,7 @@ internal object AdBlockThreatDetector {
         val host = extractHost(url)
         if (host != null && matchesDomainSet(host, COMPAT_SAFE_HOSTS)) return true
         if (lower.contains("google.com/recaptcha") || lower.contains("gstatic.com/recaptcha")) return true
-        return AUTH_OR_CHECKOUT_KEYWORDS.any { lower.contains(it) }
+        return AUTH_OR_CHECKOUT_REGEX.containsMatchIn(lower)
     }
 
     fun isDgaLikeHostnameLabel(label: String): Boolean {

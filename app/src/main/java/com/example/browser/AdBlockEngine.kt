@@ -364,21 +364,61 @@ class AdBlockEngine(
             extractBaseDomain(host) != extractBaseDomain(normalizedPageHost)
 
         if (!hasExplicitAdEndpoint) {
+            var maxExceptionDomainLen = -1
+            var matchedExceptionUrlRule = false
             for (listId in enabledLists) {
                 val b = buckets[listId] ?: continue
-                if (matchesExceptions(b, lower, host, normalizedPageHost, isThirdParty, isPopup = false, resourceType = resourceType)) {
+                val excLen = AdBlockThreatDetector.longestMatchingDomainLength(host, b.exceptionDomains)
+                if (excLen > maxExceptionDomainLen) maxExceptionDomainLen = excLen
+                if (!matchedExceptionUrlRule && b.exceptionUrlRules.any {
+                        matchesUrlPatternRule(it, lower, host, normalizedPageHost, isThirdParty, isPopup = false, resourceType = resourceType)
+                    }
+                ) {
+                    matchedExceptionUrlRule = true
+                }
+            }
+            if (matchedExceptionUrlRule) return BlockVerdict.ALLOW
+            if (maxExceptionDomainLen >= 0) {
+                val maxBlockDomainLen = maxSpecificBlockDomainLength(
+                    buckets = buckets,
+                    enabledLists = enabledLists,
+                    host = host,
+                    isThirdParty = isThirdParty,
+                    isPopup = isMainFrame,
+                    resourceType = resourceType
+                )
+                // Only let exception win if it is at least as specific as the matching block rule.
+                if (maxExceptionDomainLen >= maxBlockDomainLen) {
                     return BlockVerdict.ALLOW
                 }
             }
         }
 
-        if (enabledLists.contains(LIST_UBLOCK_BADWARE) &&
-            matchesBucket(buckets.getValue(LIST_UBLOCK_BADWARE), lower, host, normalizedPageHost, isThirdParty, isPopup = isMainFrame, resourceType = resourceType)
-        ) return BlockVerdict.BLOCK_POPUP
+        if (enabledLists.contains(LIST_UBLOCK_BADWARE)) {
+            val match = matchBucketVerdict(
+                bucket = buckets.getValue(LIST_UBLOCK_BADWARE),
+                lowerUrl = lower,
+                host = host,
+                pageHost = normalizedPageHost,
+                isThirdParty = isThirdParty,
+                isPopup = isMainFrame,
+                resourceType = resourceType
+            )
+            if (match != null) return match
+        }
 
-        if (enabledLists.contains(LIST_UBLOCK_FILTERS) &&
-            matchesBucket(buckets.getValue(LIST_UBLOCK_FILTERS), lower, host, normalizedPageHost, isThirdParty, isPopup = isMainFrame, resourceType = resourceType)
-        ) return BlockVerdict.BLOCK_POPUP
+        if (enabledLists.contains(LIST_UBLOCK_FILTERS)) {
+            val match = matchBucketVerdict(
+                bucket = buckets.getValue(LIST_UBLOCK_FILTERS),
+                lowerUrl = lower,
+                host = host,
+                pageHost = normalizedPageHost,
+                isThirdParty = isThirdParty,
+                isPopup = isMainFrame,
+                resourceType = resourceType
+            )
+            if (match != null) return match
+        }
 
         if (enabledLists.contains(LIST_EASYLIST) &&
             matchesBucket(buckets.getValue(LIST_EASYLIST), lower, host, normalizedPageHost, isThirdParty, isPopup = isMainFrame, resourceType = resourceType)
@@ -859,6 +899,70 @@ class AdBlockEngine(
         }
     }
 
+    private fun maxSpecificBlockDomainLength(
+        buckets: Map<String, FilterBucket>,
+        enabledLists: Set<String>,
+        host: String,
+        isThirdParty: Boolean,
+        isPopup: Boolean,
+        resourceType: ResourceType
+    ): Int {
+        var best = -1
+        for (listId in BLOCKING_LIST_IDS) {
+            if (!enabledLists.contains(listId)) continue
+            val b = buckets[listId] ?: continue
+            best = maxOf(best, AdBlockThreatDetector.longestMatchingDomainLength(host, b.domains))
+            if (isThirdParty) {
+                best = maxOf(best, AdBlockThreatDetector.longestMatchingDomainLength(host, b.thirdPartyDomains))
+            }
+            if (isPopup || resourceType == ResourceType.DOCUMENT) {
+                best = maxOf(best, AdBlockThreatDetector.longestMatchingDomainLength(host, b.documentDomains))
+            }
+            if (isPopup) {
+                best = maxOf(best, AdBlockThreatDetector.longestMatchingDomainLength(host, b.popupDomains))
+                if (isThirdParty) {
+                    best = maxOf(best, AdBlockThreatDetector.longestMatchingDomainLength(host, b.thirdPartyPopupDomains))
+                }
+            }
+        }
+        return best
+    }
+
+    private fun matchBucketVerdict(
+        bucket: FilterBucket,
+        lowerUrl: String,
+        host: String,
+        pageHost: String,
+        isThirdParty: Boolean,
+        isPopup: Boolean,
+        resourceType: ResourceType
+    ): BlockVerdict? {
+        if (isPopup && AdBlockThreatDetector.matchesDomainSet(host, bucket.popupDomains)) {
+            return BlockVerdict.BLOCK_POPUP
+        }
+        if (isPopup && isThirdParty && AdBlockThreatDetector.matchesDomainSet(host, bucket.thirdPartyPopupDomains)) {
+            return BlockVerdict.BLOCK_POPUP
+        }
+        if ((isPopup || resourceType == ResourceType.DOCUMENT) &&
+            AdBlockThreatDetector.matchesDomainSet(host, bucket.documentDomains)
+        ) {
+            return BlockVerdict.BLOCK_POPUP
+        }
+        if (AdBlockThreatDetector.matchesDomainSet(host, bucket.domains)) {
+            return if (isPopup || resourceType == ResourceType.DOCUMENT) BlockVerdict.BLOCK_POPUP else BlockVerdict.BLOCK_AD
+        }
+        if (isThirdParty && AdBlockThreatDetector.matchesDomainSet(host, bucket.thirdPartyDomains)) {
+            return if (isPopup || resourceType == ResourceType.DOCUMENT) BlockVerdict.BLOCK_POPUP else BlockVerdict.BLOCK_AD
+        }
+        val matchedRule = bucket.urlRules.firstOrNull {
+            matchesUrlPatternRule(it, lowerUrl, host, pageHost, isThirdParty, isPopup, resourceType)
+        } ?: return null
+        return if (isPopup && matchedRule.popupAllowed) BlockVerdict.BLOCK_POPUP
+        else if (isPopup || resourceType == ResourceType.DOCUMENT) BlockVerdict.BLOCK_POPUP
+        else if (matchedRule.popupAllowed && !matchedRule.allowedTypes.any { it != ResourceType.DOCUMENT }) BlockVerdict.BLOCK_POPUP
+        else BlockVerdict.BLOCK_AD
+    }
+
     private fun matchesBucket(
         bucket: FilterBucket,
         lowerUrl: String,
@@ -960,6 +1064,17 @@ class AdBlockEngine(
             LIST_ADGUARD_MOBILE,
             LIST_PETER_LOWE
         )
+        private val BLOCKING_LIST_IDS = listOf(
+            LIST_UBLOCK_BADWARE,
+            LIST_UBLOCK_FILTERS,
+            LIST_EASYLIST,
+            LIST_ADGUARD_MOBILE,
+            LIST_EASYPRIVACY,
+            LIST_UBLOCK_PRIVACY,
+            LIST_HAGEZI_PRO,
+            LIST_PETER_LOWE,
+            LIST_UBLOCK_ANNOYANCES
+        )
         private val COSMETIC_LISTS = listOf(
             LIST_EASYLIST,
             LIST_UBLOCK_FILTERS,
@@ -979,6 +1094,8 @@ class AdBlockEngine(
         const val ANTI_ADBLOCK_DETECT_JS = AdBlockScripts.ANTI_ADBLOCK_DETECT_JS
         const val ELEMENT_HIDE_PICKER_JS = AdBlockScripts.ELEMENT_HIDE_PICKER_JS
         const val DARK_PAGE_CSS_JS = AdBlockScripts.DARK_PAGE_CSS_JS
+        const val FIND_IN_PAGE_START_JS = AdBlockScripts.FIND_IN_PAGE_START_JS
+        const val FIND_IN_PAGE_STOP_JS = AdBlockScripts.FIND_IN_PAGE_STOP_JS
 
         fun buildLongPressInspectJs(cssX: Float, cssY: Float): String =
             AdBlockScripts.buildLongPressInspectJs(cssX, cssY)

@@ -59,7 +59,9 @@ import com.example.browser.MediaExtractorEngine
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.local.SavedCredentialEntity
+import com.example.data.preferences.PopupPolicy
 import com.example.data.preferences.ProtectionMode
+import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.SiteProtectionConfig
 import com.example.data.preferences.UdmSettings
 import com.example.ui.BrowserTab
@@ -137,6 +139,7 @@ fun BrowserScreen(
     var showFindBar by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var findMatchSummary by remember { mutableStateOf("0/0") }
+    var findDomRevision by remember(activeTab.id) { mutableIntStateOf(0) }
     var fullscreenCustomView by remember { mutableStateOf<View?>(null) }
     var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var isPullRefreshing by remember { mutableStateOf(false) }
@@ -168,11 +171,37 @@ fun BrowserScreen(
         viewModel.resolveSiteProtection(activeTab)
     }
 
+    val hasPage = activeTab.url.isNotBlank()
+
     LaunchedEffect(activeTab.id) {
         isPullRefreshing = false
         showFindBar = false
         findQuery = ""
         findMatchSummary = "0/0"
+    }
+
+    LaunchedEffect(activeTab.id, showFindBar, findQuery.isNotBlank(), hasPage, activeTab.pageError) {
+        val wv = viewModel.getWebView(activeTab.id)
+        if (showFindBar && findQuery.isNotBlank() && hasPage && activeTab.pageError == null) {
+            wv?.evaluateJavascript(AdBlockEngine.FIND_IN_PAGE_START_JS, null)
+        } else {
+            wv?.evaluateJavascript(AdBlockEngine.FIND_IN_PAGE_STOP_JS, null)
+        }
+    }
+
+    LaunchedEffect(activeTab.id, findDomRevision) {
+        if (findDomRevision > 0 && showFindBar && findQuery.isNotBlank() && hasPage && activeTab.pageError == null) {
+            delay(300L)
+            if (showFindBar && findQuery.isNotBlank()) {
+                viewModel.getWebView(activeTab.id)?.findAllAsync(findQuery)
+            }
+        }
+    }
+
+    DisposableEffect(activeTab.id) {
+        onDispose {
+            viewModel.getWebView(activeTab.id)?.evaluateJavascript(AdBlockEngine.FIND_IN_PAGE_STOP_JS, null)
+        }
     }
 
     LaunchedEffect(isPullRefreshing) {
@@ -194,7 +223,6 @@ fun BrowserScreen(
         }
     }
 
-    val hasPage = activeTab.url.isNotBlank()
     val isBookmarked = remember(hasPage, activeTab.url, bookmarks) {
         hasPage && bookmarks.any { it.url == activeTab.url }
     }
@@ -313,7 +341,7 @@ fun BrowserScreen(
                 onStopLoading = {
                     viewModel.getWebView(activeTab.id)?.stopLoading()
                     isPullRefreshing = false
-                    viewModel.updateTab(activeTab.id) { it.copy(isLoading = false) }
+                    viewModel.updateTab(activeTab.id) { it.copy(isLoading = false, loadProgress = 0) }
                 },
                 onRefreshPage = {
                     if (hasPage) {
@@ -492,7 +520,12 @@ fun BrowserScreen(
                                         }
                                     },
                                     onLongPressTarget = { target -> longPressTarget = target },
-                                    onScrollYChanged = { y -> webScrollY = y }
+                                    onScrollYChanged = { y -> webScrollY = y },
+                                    onFindDomChanged = {
+                                        if (showFindBar && findQuery.isNotBlank()) {
+                                            findDomRevision += 1
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -869,6 +902,10 @@ fun BrowserScreen(
             effective = effectiveSite,
             statsSnapshot = protectionStats,
             tempAllowRemainingSec = tempAllowRemainingSec,
+            globalAdBlockingEnabled = settings.adBlocking,
+            globalPopupBlockingEnabled = settings.protectionMode != ProtectionMode.DISABLED &&
+                settings.blockPopups && settings.popupPolicy != PopupPolicy.ALWAYS_ALLOW,
+            globalRedirectBlockingEnabled = settings.redirectProtectionMode != RedirectProtectionMode.DISABLED,
             onGrantTempAllow = { viewModel.grantTemporaryAllow(activeTab.id, activeTab.url) },
             onRevokeTempAllow = { viewModel.revokeTemporaryAllow(activeTab.id) },
             onUpdateSiteConfig = { ad, tracker, cosmetic, popup, redirect, cookies ->

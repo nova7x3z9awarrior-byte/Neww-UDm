@@ -522,7 +522,11 @@ object AdBlockScripts {
                         }
                     } catch (shErr) {}
 
+                    if (window.__udmDomGuardObs && typeof window.__udmDomGuardObs.disconnect === 'function') {
+                        try { window.__udmDomGuardObs.disconnect(); } catch (oldDe) {}
+                    }
                     var domGuard = new MutationObserver(function(muts) {
+                        if (document.hidden || window.__udmTabActive === false) return;
                         try {
                             for (var m = 0; m < muts.length; m++) {
                                 var added = muts[m].addedNodes;
@@ -572,10 +576,19 @@ object AdBlockScripts {
                             }
                         } catch (e) {}
                     });
-                    var observeRoot = document.documentElement || document;
-                    if (observeRoot) {
-                        domGuard.observe(observeRoot, { childList: true, subtree: true });
-                    }
+                    window.__udmDomGuardObs = domGuard;
+                    window.__udmSetDomGuardActive = function(active) {
+                        try {
+                            if (!active || document.hidden || window.__udmTabActive === false) {
+                                domGuard.disconnect();
+                            } else {
+                                var root = document.documentElement || document;
+                                if (root) domGuard.observe(root, { childList: true, subtree: true });
+                            }
+                        } catch (dgErr) {}
+                    };
+                    if (window.__udmTabActive === undefined) window.__udmTabActive = true;
+                    window.__udmSetDomGuardActive(!document.hidden && window.__udmTabActive !== false);
                 } catch (e) {}
             })();
         """
@@ -899,6 +912,9 @@ object AdBlockScripts {
                         setTimeout(sweepAdSpaces, 1000);
                         setTimeout(sweepAdSpaces, 2400);
                         var sweepTimer = null;
+                        if (window.__udmCosmeticObs && typeof window.__udmCosmeticObs.disconnect === 'function') {
+                            try { window.__udmCosmeticObs.disconnect(); } catch (oldCe) {}
+                        }
                         var obs = new MutationObserver(function(muts) {
                             if (document.hidden || window.__udmTabActive === false) return;
                             if (sweepTimer || !muts || muts.length === 0) return;
@@ -914,35 +930,59 @@ object AdBlockScripts {
                             }
                         }
                         attachObs();
-                        function pauseActiveVideos() {
+                        function pauseActiveMedia() {
                             try {
-                                var vids = document.querySelectorAll('video');
-                                for (var vi = 0; vi < vids.length; vi++) {
-                                    var v = vids[vi];
-                                    if (v && !v.paused) {
-                                        v.pause();
+                                var mediaEls = document.querySelectorAll('video, audio');
+                                for (var mi = 0; mi < mediaEls.length; mi++) {
+                                    var m = mediaEls[mi];
+                                    if (m && !m.paused) {
+                                        m.pause();
                                     }
                                 }
                             } catch (ve) {}
                         }
+                        function disconnectAllObservers(pauseMedia) {
+                            if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+                            if (window.__udmFindTimer) { clearTimeout(window.__udmFindTimer); window.__udmFindTimer = null; }
+                            try { obs.disconnect(); } catch (de) {}
+                            try { if (window.__udmSetDomGuardActive) window.__udmSetDomGuardActive(false); else if (window.__udmDomGuardObs) window.__udmDomGuardObs.disconnect(); } catch (dge) {}
+                            try { if (window.__udmSetVideoObsActive) window.__udmSetVideoObsActive(false); else if (window.__udmVideoObs) window.__udmVideoObs.disconnect(); } catch (voe) {}
+                            try { if (window.__udmFindObs) window.__udmFindObs.disconnect(); } catch (foe) {}
+                            if (pauseMedia) pauseActiveMedia();
+                        }
+                        window.__udmCleanupObservers = function() {
+                            window.__udmTabActive = false;
+                            window.__udmFindActive = false;
+                            disconnectAllObservers(true);
+                        };
                         window.__udmSetTabActive = function(active) {
                             window.__udmTabActive = !!active;
                             if (!active) {
-                                if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
-                                try { obs.disconnect(); } catch (de) {}
-                                pauseActiveVideos();
+                                disconnectAllObservers(true);
                             } else {
                                 attachObs();
+                                try { if (window.__udmSetDomGuardActive) window.__udmSetDomGuardActive(true); } catch (dge) {}
+                                try { if (window.__udmSetVideoObsActive) window.__udmSetVideoObsActive(true); } catch (voe) {}
+                                try {
+                                    if (window.__udmFindActive && window.__udmFindObs && (document.body || document.documentElement)) {
+                                        window.__udmFindObs.observe(document.body || document.documentElement, { childList: true, subtree: true, characterData: true });
+                                    }
+                                } catch (foe) {}
                                 sweepAdSpaces();
                             }
                         };
                         document.addEventListener('visibilitychange', function() {
                             if (document.hidden) {
-                                if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
-                                try { obs.disconnect(); } catch (de) {}
-                                pauseActiveVideos();
+                                disconnectAllObservers(true);
                             } else if (window.__udmTabActive !== false) {
                                 attachObs();
+                                try { if (window.__udmSetDomGuardActive) window.__udmSetDomGuardActive(true); } catch (dge) {}
+                                try { if (window.__udmSetVideoObsActive) window.__udmSetVideoObsActive(true); } catch (voe) {}
+                                try {
+                                    if (window.__udmFindActive && window.__udmFindObs && (document.body || document.documentElement)) {
+                                        window.__udmFindObs.observe(document.body || document.documentElement, { childList: true, subtree: true, characterData: true });
+                                    }
+                                } catch (foe) {}
                                 sweepAdSpaces();
                             }
                         });
@@ -1148,6 +1188,56 @@ object AdBlockScripts {
                         s.textContent = 'html { filter: invert(0.92) hue-rotate(180deg); background: #0a0a0a !important; } img, video, picture, canvas, iframe { filter: invert(1) hue-rotate(180deg) !important; }';
                         (document.head || document.documentElement).appendChild(s);
                     }
+                } catch (e) {}
+            })();
+        """
+
+    const val FIND_IN_PAGE_START_JS = """
+            (function() {
+                try {
+                    window.__udmFindActive = true;
+                    if (window.__udmFindObs && typeof window.__udmFindObs.disconnect === 'function') {
+                        try { window.__udmFindObs.disconnect(); } catch (oldErr) {}
+                    }
+                    if (window.__udmFindTimer) {
+                        clearTimeout(window.__udmFindTimer);
+                        window.__udmFindTimer = null;
+                    }
+                    var obs = new MutationObserver(function(muts) {
+                        if (!window.__udmFindActive || document.hidden || window.__udmTabActive === false) return;
+                        if (!muts || muts.length === 0) return;
+                        if (window.__udmFindTimer) return;
+                        window.__udmFindTimer = setTimeout(function() {
+                            window.__udmFindTimer = null;
+                            if (!window.__udmFindActive || document.hidden || window.__udmTabActive === false) return;
+                            try {
+                                if (window.UDMBridge && window.UDMBridge.onFindDomChanged) {
+                                    window.UDMBridge.onFindDomChanged();
+                                }
+                            } catch (cbErr) {}
+                        }, 450);
+                    });
+                    window.__udmFindObs = obs;
+                    var root = document.body || document.documentElement;
+                    if (root && !document.hidden && window.__udmTabActive !== false) {
+                        obs.observe(root, { childList: true, subtree: true, characterData: true });
+                    }
+                } catch (e) {}
+            })();
+        """
+
+    const val FIND_IN_PAGE_STOP_JS = """
+            (function() {
+                try {
+                    window.__udmFindActive = false;
+                    if (window.__udmFindTimer) {
+                        clearTimeout(window.__udmFindTimer);
+                        window.__udmFindTimer = null;
+                    }
+                    if (window.__udmFindObs && typeof window.__udmFindObs.disconnect === 'function') {
+                        window.__udmFindObs.disconnect();
+                    }
+                    window.__udmFindObs = null;
                 } catch (e) {}
             })();
         """

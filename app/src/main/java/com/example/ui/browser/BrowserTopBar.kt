@@ -114,6 +114,7 @@ internal fun BrowserTopAddressBar(
         AnimatedVisibility(visible = !isAddressFocused) {
             Box(
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .size(width = 36.dp, height = 40.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(onClick = onOpenTabs)
@@ -244,6 +245,7 @@ internal fun BrowserTopAddressBar(
                     if (addressValue.text.isNotEmpty()) {
                         Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(32.dp)
                                 .clip(CircleShape)
                                 .clickable(onClick = onClearAddress),
@@ -260,6 +262,7 @@ internal fun BrowserTopAddressBar(
                 } else if (hasPage && (activeTab.isLoading || isPullRefreshing)) {
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(32.dp)
                             .clip(CircleShape)
                             .clickable(onClick = onStopLoading)
@@ -276,6 +279,7 @@ internal fun BrowserTopAddressBar(
                 } else {
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(32.dp)
                             .clip(CircleShape)
                             .clickable(onClick = onRefreshPage)
@@ -301,6 +305,7 @@ internal fun BrowserTopAddressBar(
                 Box(contentAlignment = Alignment.Center) {
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .size(width = 34.dp, height = 40.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .clickable(onClick = onOpenFiles)
@@ -335,6 +340,7 @@ internal fun BrowserTopAddressBar(
 
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .size(width = 30.dp, height = 40.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .clickable(onClick = onOpenMenu)

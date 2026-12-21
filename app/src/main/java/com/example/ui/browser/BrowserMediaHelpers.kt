@@ -121,10 +121,6 @@ object BrowserMediaHelpers {
             if (window.__udmVideoHelperInstalled) return;
             window.__udmVideoHelperInstalled = true;
 
-            var hlsLoading = false;
-            var hlsCallbacks = [];
-            var HLS_CDN = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
-
             function isHlsUrl(url) {
                 if (!url || typeof url !== 'string') return false;
                 if (url.indexOf('blob:') === 0 || url.indexOf('data:') === 0) return false;
@@ -138,39 +134,7 @@ object BrowserMediaHelpers {
                 } catch (e) { return false; }
             }
 
-            function ensureHlsJs(cb) {
-                try {
-                    if (window.Hls && typeof window.Hls.isSupported === 'function') {
-                        cb(window.Hls);
-                        return;
-                    }
-                    hlsCallbacks.push(cb);
-                    if (hlsLoading) return;
-                    hlsLoading = true;
-                    var s = document.createElement('script');
-                    s.src = HLS_CDN;
-                    s.async = true;
-                    s.crossOrigin = 'anonymous';
-                    s.onload = function() {
-                        var list = hlsCallbacks.slice();
-                        hlsCallbacks = [];
-                        if (window.Hls && typeof window.Hls.isSupported === 'function') {
-                            for (var i = 0; i < list.length; i++) {
-                                try { list[i](window.Hls); } catch (e) {}
-                            }
-                        }
-                    };
-                    s.onerror = function() {
-                        hlsLoading = false;
-                        hlsCallbacks = [];
-                    };
-                    (document.head || document.documentElement || document.body).appendChild(s);
-                } catch (e) {
-                    hlsLoading = false;
-                }
-            }
-
-            // Only attach HLS.js fallback after a raw <video> element actually fails to decode an .m3u8 source
+            // Use native playback or page-provided window.Hls only (no unpinned external CDN injection)
             function attachHlsFallback(v) {
                 try {
                     if (!v || v.tagName !== 'VIDEO' || v.__udmHlsAttached || v.readyState > 0) return;
@@ -188,14 +152,14 @@ object BrowserMediaHelpers {
                         }
                     }
                     if (!isHlsUrl(candidate)) return;
+                    var HlsLib = window.Hls;
+                    if (!HlsLib || typeof HlsLib.isSupported !== 'function' || !HlsLib.isSupported()) return;
+                    if (v.__udmHlsInstance || v.readyState > 0) return;
                     v.__udmHlsAttached = true;
-                    ensureHlsJs(function(HlsLib) {
-                        if (!HlsLib.isSupported() || v.__udmHlsInstance || v.readyState > 0) return;
-                        var hls = new HlsLib({ enableWorker: true, lowLatencyMode: false });
-                        v.__udmHlsInstance = hls;
-                        hls.loadSource(candidate);
-                        hls.attachMedia(v);
-                    });
+                    var hls = new HlsLib({ enableWorker: true, lowLatencyMode: false });
+                    v.__udmHlsInstance = hls;
+                    hls.loadSource(candidate);
+                    hls.attachMedia(v);
                 } catch (e) {}
             }
 
@@ -243,7 +207,11 @@ object BrowserMediaHelpers {
 
             try {
                 var scanTimer = null;
+                if (window.__udmVideoObs && typeof window.__udmVideoObs.disconnect === 'function') {
+                    try { window.__udmVideoObs.disconnect(); } catch (oldVe) {}
+                }
                 var mo = new MutationObserver(function() {
+                    if (document.hidden || window.__udmTabActive === false) return;
                     if (scanTimer) return;
                     scanTimer = setTimeout(function() {
                         scanTimer = null;
@@ -251,10 +219,23 @@ object BrowserMediaHelpers {
                         elevateVideos();
                     }, 450);
                 });
-                var root = document.documentElement || document.body;
-                if (root) {
-                    mo.observe(root, { childList: true, subtree: true });
-                }
+                window.__udmVideoObs = mo;
+                window.__udmSetVideoObsActive = function(active) {
+                    try {
+                        if (!active || document.hidden || window.__udmTabActive === false) {
+                            if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+                            mo.disconnect();
+                        } else {
+                            var root = document.documentElement || document.body;
+                            if (root) mo.observe(root, { childList: true, subtree: true });
+                        }
+                    } catch (voErr) {}
+                };
+                if (window.__udmTabActive === undefined) window.__udmTabActive = true;
+                window.__udmSetVideoObsActive(!document.hidden && window.__udmTabActive !== false);
+                document.addEventListener('visibilitychange', function() {
+                    window.__udmSetVideoObsActive(!document.hidden && window.__udmTabActive !== false);
+                });
             } catch (e) {}
         })();
     """

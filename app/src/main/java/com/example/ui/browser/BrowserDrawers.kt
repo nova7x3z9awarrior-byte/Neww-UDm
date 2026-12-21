@@ -504,16 +504,28 @@ fun BrowserMenuDrawer(
                     val siteHost = remember(activeTab.url) {
                         runCatching { java.net.URI(activeTab.url).host?.lowercase()?.removePrefix("www.") }.getOrNull()
                     }
-                    val siteExempt = activeTab.disableAdblockOnSite || (
-                        siteHost != null && settings.allowedSites.any {
-                            val clean = it.lowercase().removePrefix("www.")
-                            siteHost == clean || siteHost.endsWith(".$clean")
-                        }
-                        )
+                    val globalShieldOn = settings.adBlocking &&
+                        settings.protectionMode != com.example.data.preferences.ProtectionMode.DISABLED
+                    val siteExempt = if (effectiveSiteProtection != null) {
+                        effectiveSiteProtection.isTemporarilyAllowed ||
+                            (globalShieldOn && effectiveSiteProtection.allProtectionsDisabled)
+                    } else {
+                        activeTab.disableAdblockOnSite || (
+                            siteHost != null && settings.allowedSites.any {
+                                val clean = it.lowercase().removePrefix("www.")
+                                siteHost == clean || siteHost.endsWith(".$clean")
+                            }
+                            )
+                    }
+                    val siteExemptLabel = if (effectiveSiteProtection?.isTemporarilyAllowed == true) {
+                        "Temp Allow Active (Tap to Restore)"
+                    } else {
+                        "Disable Protection on This Site"
+                    }
                     DrawerActionItem(Icons.Rounded.Shield, "Site Protection & Stats", iconTint = p.accent) { onOpenSiteShields(); onCloseDrawer() }
-                    DrawerSwitchItem(Icons.Rounded.Shield, "Block Ads", settings.adBlocking && settings.protectionMode != com.example.data.preferences.ProtectionMode.DISABLED, iconTint = p.accent) { onToggleBlockAds() }
+                    DrawerSwitchItem(Icons.Rounded.Shield, "Block Ads", globalShieldOn, iconTint = p.accent) { onToggleBlockAds() }
                     DrawerSwitchItem(Icons.Rounded.Shield, "Block Pop-up Ads", settings.blockPopups, iconTint = p.accent) { onToggleBlockPopups() }
-                    DrawerSwitchItem(Icons.Rounded.Shield, "Disable Protection on This Site", siteExempt) { onToggleDisableAdblockSite() }
+                    DrawerSwitchItem(Icons.Rounded.Shield, siteExemptLabel, siteExempt) { onToggleDisableAdblockSite() }
 
                     HairlineDivider()
 
@@ -565,8 +577,9 @@ private fun DrawerActionItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clickable { onClick() }
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -587,6 +600,7 @@ private fun DrawerSwitchItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clickable { onToggle() }
             .padding(horizontal = 16.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
