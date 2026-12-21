@@ -30,6 +30,8 @@ android {
   }
   buildTypes {
     release {
+      // Use the standard debug keystore so this release APK can be installed for testing.
+      signingConfig = signingConfigs.getByName("debugConfig")
       isCrunchPngs = false
       isMinifyEnabled = true
       isShrinkResources = true
