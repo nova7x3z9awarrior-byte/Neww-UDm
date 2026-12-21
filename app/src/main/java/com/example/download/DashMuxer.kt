@@ -88,21 +88,34 @@ class DashMuxer(
 
         val initialXml = fetchText(mpdUrl, cleanHeaders, httpClient)
             ?: throw IllegalStateException("Failed to fetch DASH MPD manifest")
+        if (!initialXml.contains("<MPD", ignoreCase = true)) {
+            throw IllegalStateException("Server did not return a valid MPEG-DASH MPD manifest")
+        }
         val initialParsed = DashManifestParser.parse(mpdUrl, initialXml)
 
+        val defaultPair = if (effectiveAudioOnly && initialParsed.audioRepresentations.isNotEmpty()) {
+            null to DashManifestParser.selectAudioRepresentation(initialParsed.audioRepresentations, effectiveLanguage)
+        } else {
+            DashManifestParser.selectCompatibleVideoAudioPair(
+                videoReps = initialParsed.videoRepresentations,
+                audioReps = initialParsed.audioRepresentations,
+                preferredQuality = effectiveQuality,
+                preferredLanguage = effectiveLanguage
+            )
+        }
         val pickedVideo = if (effectiveAudioOnly && initialParsed.audioRepresentations.isNotEmpty()) {
             null
         } else {
             val byPinned = existingManifest?.videoRepId?.takeIf { it.isNotBlank() }?.let { pinnedId ->
                 initialParsed.videoRepresentations.firstOrNull { it.id == pinnedId }
             }
-            byPinned ?: DashManifestParser.selectVideoRepresentation(initialParsed.videoRepresentations, effectiveQuality)
+            byPinned ?: defaultPair.first
         }
         val pickedAudio = run {
             val byPinned = existingManifest?.audioRepId?.takeIf { it.isNotBlank() }?.let { pinnedId ->
                 initialParsed.audioRepresentations.firstOrNull { it.id == pinnedId }
             }
-            byPinned ?: DashManifestParser.selectAudioRepresentation(initialParsed.audioRepresentations, effectiveLanguage)
+            byPinned ?: defaultPair.second
         }
 
         if (pickedVideo == null && pickedAudio == null) {
@@ -309,6 +322,7 @@ class DashMuxer(
         onMuxing: suspend () -> Unit
     ): DashMuxResult {
         var currentParsed = initialParsed
+        var activeMpdUrl = initialParsed.locationUrl.ifBlank { mpdUrl }
         val seenVideoKeys = LinkedHashSet<String>()
         val seenAudioKeys = LinkedHashSet<String>()
         val savedVideoFiles = mutableListOf<File>()
@@ -464,8 +478,9 @@ class DashMuxer(
             delayWithStopCheck(refreshDelayMs, shouldStopLive)
             if (shouldStopLive()) break
 
-            val refreshedXml = fetchText(mpdUrl, headers, httpClient)
-            if (refreshedXml == null) {
+            val refreshUrl = currentParsed.locationUrl.ifBlank { activeMpdUrl }
+            val refreshedXml = fetchText(refreshUrl, headers, httpClient)
+            if (refreshedXml == null || !refreshedXml.contains("<MPD", ignoreCase = true)) {
                 consecutiveErrors++
                 if (!fetchedAny && consecutiveErrors >= 10) {
                     // Preserve what was already recorded if stream dropped permanently
@@ -476,7 +491,8 @@ class DashMuxer(
                 continue
             }
             consecutiveErrors = 0
-            currentParsed = DashManifestParser.parse(mpdUrl, refreshedXml)
+            currentParsed = DashManifestParser.parse(refreshUrl, refreshedXml)
+            if (currentParsed.locationUrl.isNotBlank()) activeMpdUrl = currentParsed.locationUrl
         }
 
         if (savedVideoFiles.isEmpty() && savedAudioFiles.isEmpty()) {
@@ -675,18 +691,30 @@ class DashMuxer(
                     val retryAfter = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)?.times(1000L)
                     return@use AttemptOutcome(null, retryable = transient, retryAfterMs = retryAfter)
                 }
+                val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                if (ct.contains("text/html")) {
+                    return@use AttemptOutcome(null, retryable = false)
+                }
                 val expectedLen = if (byteRangeHeader.isNullOrBlank()) {
                     resp.header("Content-Length")?.toLongOrNull() ?: -1L
                 } else -1L
                 val stream = resp.body?.byteStream() ?: return@use AttemptOutcome(null, retryable = true)
                 var totalWritten = 0L
                 val buf = ByteArray(64 * 1024)
+                var checkedFirstChunk = false
                 FileOutputStream(destTmp).use { out ->
                     stream.use { input ->
                         while (true) {
                             if (parentJob?.isActive == false) throw CancellationException("DASH segment cancelled")
                             val read = input.read(buf)
                             if (read == -1) break
+                            if (!checkedFirstChunk) {
+                                checkedFirstChunk = true
+                                if (looksLikeHtmlResponse(buf, read)) {
+                                    runCatching { destTmp.delete() }
+                                    return@use AttemptOutcome(null, retryable = false)
+                                }
+                            }
                             out.write(buf, 0, read)
                             totalWritten += read
                         }
@@ -708,6 +736,17 @@ class DashMuxer(
         } finally {
             cancelHandle?.dispose()
         }
+    }
+
+    private fun looksLikeHtmlResponse(bytes: ByteArray, length: Int): Boolean {
+        if (length <= 0) return false
+        val sample = String(bytes, 0, minOf(length, 512), Charsets.UTF_8)
+            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            .lowercase()
+        return sample.startsWith("<!doctype html") ||
+            sample.startsWith("<html") ||
+            sample.startsWith("<head") ||
+            sample.startsWith("<body")
     }
 
     private suspend fun fetchText(url: String, headers: Map<String, String>, httpClient: OkHttpClient): String? {

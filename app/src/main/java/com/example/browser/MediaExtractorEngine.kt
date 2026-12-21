@@ -1,10 +1,14 @@
 package com.example.browser
 
+import android.util.Log
 import com.example.data.preferences.SearchSourceItem
+import com.example.download.DashManifestParser
 import java.net.URI
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,40 +16,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
-
-enum class MediaCategory(val label: String) {
-    VIDEO("Video"),
-    IMAGE("Image"),
-    AUDIO("Audio"),
-    OTHER("Other")
-}
-
-data class SubtitleTrack(
-    val url: String,
-    val label: String,
-    val language: String = "en",
-    val mimeType: String = "text/vtt"
-)
-
-data class DetectedMediaItem(
-    val id: String,
-    val name: String,
-    val url: String,
-    val pageUrl: String,
-    val category: MediaCategory,
-    val format: String,
-    val resolution: String = "",
-    val bandwidth: Long = 0L,
-    val sizeBytes: Long = -1L,
-    val headers: Map<String, String> = emptyMap(),
-    val isHls: Boolean = false,
-    val isDash: Boolean = false,
-    val subtitles: List<SubtitleTrack> = emptyList(),
-    val detectedAt: Long = System.currentTimeMillis(),
-    val isActiveStream: Boolean = false,
-    val familyKey: String = "",
-    val frameUrl: String = ""
-)
 
 class MediaExtractorEngine(
     private val clientProvider: () -> OkHttpClient
@@ -57,22 +27,55 @@ class MediaExtractorEngine(
     private val currentPageByTab = ConcurrentHashMap<String, String>()
     private val tabDomMediaUrls = ConcurrentHashMap<String, Set<String>>()
     private val tabPageTitleMap = ConcurrentHashMap<String, String>()
+    private val tabMetadataMap = ConcurrentHashMap<String, PageMediaMetadata>()
     private val activeVideoFamilyByTab = ConcurrentHashMap<String, String>()
     private val activeFrameUrlByTab = ConcurrentHashMap<String, String>()
     private val activeIframesByTab = ConcurrentHashMap<String, Set<String>>()
+    private val tabJobs = ConcurrentHashMap<String, MutableSet<Job>>()
+    private val recentNetworkByTab = ConcurrentHashMap<String, ArrayDeque<RecentNetworkCandidate>>()
+
+    private data class RecentNetworkCandidate(
+        val url: String,
+        val headers: Map<String, String>,
+        val frameUrl: String,
+        val tsMs: Long
+    )
 
     private val _mediaByTab = MutableStateFlow<Map<String, List<DetectedMediaItem>>>(emptyMap())
     val mediaByTab: StateFlow<Map<String, List<DetectedMediaItem>>> = _mediaByTab.asStateFlow()
 
+    private fun launchForTab(tabId: String, block: suspend CoroutineScope.() -> Unit) {
+        val set = tabJobs.getOrPut(tabId) { java.util.Collections.synchronizedSet(hashSetOf()) }
+        var jobRef: Job? = null
+        val job = scope.launch {
+            try {
+                block()
+            } finally {
+                jobRef?.let { set.remove(it) }
+            }
+        }
+        jobRef = job
+        set.add(job)
+    }
+
+    private fun cancelTabJobs(tabId: String) {
+        val set = tabJobs.remove(tabId) ?: return
+        val snapshot = synchronized(set) { set.toList() }
+        snapshot.forEach { runCatching { it.cancel() } }
+    }
+
     fun clearForTab(tabId: String) {
+        cancelTabJobs(tabId)
         tabMediaMap.remove(tabId)
         tabSubtitlesMap.remove(tabId)
         tabDomMediaUrls.remove(tabId)
         tabPageTitleMap.remove(tabId)
+        tabMetadataMap.remove(tabId)
         activeVideoFamilyByTab.remove(tabId)
         activeFrameUrlByTab.remove(tabId)
         activeIframesByTab.remove(tabId)
         currentPageByTab.remove(tabId)
+        recentNetworkByTab.remove(tabId)
         probedUrls.keys.removeIf { it.startsWith("$tabId|") }
         emitUpdate()
     }
@@ -82,13 +85,16 @@ class MediaExtractorEngine(
         if (nextKey.isBlank()) return
         val prevKey = currentPageByTab.put(tabId, nextKey)
         if (prevKey != null && prevKey != nextKey) {
+            cancelTabJobs(tabId)
             tabMediaMap.remove(tabId)
             tabSubtitlesMap.remove(tabId)
             tabDomMediaUrls.remove(tabId)
             tabPageTitleMap.remove(tabId)
+            tabMetadataMap.remove(tabId)
             activeVideoFamilyByTab.remove(tabId)
             activeFrameUrlByTab.remove(tabId)
             activeIframesByTab.remove(tabId)
+            recentNetworkByTab.remove(tabId)
             probedUrls.keys.removeIf { it.startsWith("$tabId|") }
             emitUpdate()
         }
@@ -99,7 +105,33 @@ class MediaExtractorEngine(
         val cleaned = cleanPageTitle(title)
         if (cleaned.isBlank()) return
         val prev = tabPageTitleMap.put(tabId, cleaned)
+        val existingMeta = tabMetadataMap[tabId] ?: PageMediaMetadata()
+        tabMetadataMap[tabId] = existingMeta.copy(pageTitle = cleaned)
         if (prev == cleaned) return
+        upgradeGenericItemTitles(tabId, pageUrl, tabMetadataMap[tabId] ?: PageMediaMetadata(pageTitle = cleaned))
+    }
+
+    fun onPageMetadataUpdated(tabId: String, pageUrl: String, metadata: PageMediaMetadata) {
+        if (!isCurrentPageForTab(tabId, pageUrl)) return
+        val prev = tabMetadataMap[tabId] ?: PageMediaMetadata()
+        val merged = PageMediaMetadata(
+            mediaSpecificTitle = metadata.mediaSpecificTitle.ifBlank { prev.mediaSpecificTitle },
+            jsonLdTitle = metadata.jsonLdTitle.ifBlank { prev.jsonLdTitle },
+            ogTitle = metadata.ogTitle.ifBlank { prev.ogTitle },
+            playerConfigTitle = metadata.playerConfigTitle.ifBlank { prev.playerConfigTitle },
+            manifestTitle = metadata.manifestTitle.ifBlank { prev.manifestTitle },
+            responseDispositionName = metadata.responseDispositionName.ifBlank { prev.responseDispositionName },
+            elementTitle = metadata.elementTitle.ifBlank { prev.elementTitle },
+            pageTitle = cleanPageTitle(metadata.pageTitle).ifBlank { prev.pageTitle },
+            durationSec = if (metadata.durationSec > 0.0) metadata.durationSec else prev.durationSec,
+            playerType = metadata.playerType.ifBlank { prev.playerType },
+            frameUrl = metadata.frameUrl.ifBlank { prev.frameUrl }
+        )
+        tabMetadataMap[tabId] = merged
+        upgradeGenericItemTitles(tabId, pageUrl, merged)
+    }
+
+    private fun upgradeGenericItemTitles(tabId: String, pageUrl: String, meta: PageMediaMetadata) {
         val list = tabMediaMap[tabId] ?: return
         var changed = false
         synchronized(list) {
@@ -108,15 +140,19 @@ class MediaExtractorEngine(
                 if (isGenericOrRandomFileName(cur.name) ||
                     (cur.pageUrl.isNotBlank() && cur.name.startsWith(extractReadableTitleFromUrl(cur.pageUrl).take(24), ignoreCase = true))
                 ) {
-                    val renamed = resolveSmartMediaFileName(
-                        mediaUrl = cur.url,
-                        pageUrl = cur.pageUrl.ifBlank { pageUrl },
-                        titleHint = cleaned,
-                        format = cur.format,
-                        quality = cur.resolution
+                    val renamed = MediaMetadataResolver.resolveSmartFileName(
+                        url = cur.url,
+                        metadata = meta,
+                        fallbackExt = formatToExtension(cur.format, cur.category),
+                        resolution = cur.resolution,
+                        language = cur.language
                     )
                     if (renamed != cur.name && !isGenericOrRandomFileName(renamed)) {
-                        list[i] = cur.copy(name = renamed)
+                        list[i] = cur.copy(
+                            name = renamed,
+                            durationSec = if (cur.durationSec <= 0.0 && meta.durationSec > 0.0) meta.durationSec else cur.durationSec,
+                            playerType = cur.playerType.ifBlank { meta.playerType }
+                        )
                         changed = true
                     }
                 }
@@ -150,64 +186,94 @@ class MediaExtractorEngine(
         searchSources: List<SearchSourceItem> = emptyList(),
         subtitlesEnabled: Boolean = true,
         frameUrl: String = "",
-        preferredSubtitleLang: String = "English"
+        preferredSubtitleLang: String = "English",
+        resourceMimeHint: String = "",
+        allowExtensionlessProbe: Boolean = false
     ) {
         if (url.startsWith("data:") || url.startsWith("blob:") || url.length < 10) return
         if (!isCurrentPageForTab(tabId, pageUrl)) return
-        val lower = url.lowercase()
-        val path = lower.substringBefore('?')
+        val lower = url.lowercase(Locale.ROOT)
+        val path = lower.substringBefore('?').substringBefore('#')
 
-        if (subtitlesEnabled && (path.endsWith(".vtt") || path.endsWith(".srt"))) {
-            val subMime = if (path.endsWith(".srt")) "application/x-subrip" else "text/vtt"
+        if (MediaMetadataResolver.isLikelyAdOrTrackingOrThumbnail(url, resourceMimeHint)) return
+
+        if (subtitlesEnabled && (path.endsWith(".vtt") || path.endsWith(".srt") || path.endsWith(".ttml"))) {
+            val subMime = when {
+                path.endsWith(".srt") -> "application/x-subrip"
+                path.endsWith(".ttml") -> "application/ttml+xml"
+                else -> "text/vtt"
+            }
             val name = path.substringAfterLast('/').ifBlank { "Subtitles" }
             addSubtitleForTab(tabId, SubtitleTrack(url = url, label = name, mimeType = subMime))
             return
         }
 
-        // Ignore individual HLS transport chunks if they look like numbered segments
-        if (isLikelyHlsSegment(lower)) return
+        if (MediaMetadataResolver.isStreamSegmentUrl(url, resourceMimeHint)) {
+            return
+        }
 
         val normalizedFrame = normalizeFrameKey(frameUrl)
         val safeHeaders = sanitizeReplayHeaders(headers)
-        val knownTitle = tabPageTitleMap[tabId].orEmpty()
-        val detected = classifyUrl(url, pageUrl, safeHeaders, titleHint = knownTitle)?.copy(frameUrl = normalizedFrame)
+        recordRecentNetworkCandidate(tabId, url, safeHeaders, normalizedFrame)
+
+        val meta = tabMetadataMap[tabId] ?: PageMediaMetadata(pageTitle = tabPageTitleMap[tabId].orEmpty())
+        val detected = classifyUrl(
+            url = url,
+            pageUrl = pageUrl,
+            headers = safeHeaders,
+            mimeHint = resourceMimeHint,
+            titleHint = meta.pageTitle,
+            metadata = meta,
+            detectionSource = DetectionSource.NETWORK_INTERCEPT,
+            tabId = tabId
+        )?.copy(frameUrl = normalizedFrame)
+
         if (detected == null) {
-            // Extensionless or disguised (.txt) stream check when "Direct Media Headers" is enabled.
-            // Tokenized signed playlists are probed safely using HEAD (or Range 0-8191 sniff) so streams aren't missed.
-            if (isSourceEnabled(searchSources, "Direct Media Headers") && isExtensionlessMediaCandidate(lower)) {
-                val probeKey = "$tabId|$url"
+            val shouldProbe = isSourceEnabled(searchSources, "Direct Media Headers") &&
+                (allowExtensionlessProbe || isExtensionlessMediaCandidate(lower))
+            if (shouldProbe) {
+                val probeKey = "$tabId|probe|${MediaMetadataResolver.canonicalizeMediaUrl(url)}"
                 if (probedUrls.putIfAbsent(probeKey, true) == null) {
-                    scope.launch { probeExtensionlessStream(tabId, url, pageUrl, safeHeaders, knownTitle, normalizedFrame) }
+                    launchForTab(tabId) {
+                        probeExtensionlessStream(
+                            tabId = tabId,
+                            url = url,
+                            pageUrl = pageUrl,
+                            headers = safeHeaders,
+                            titleHint = meta.pageTitle,
+                            frameUrl = normalizedFrame,
+                            detectionSource = DetectionSource.RESPONSE_PROBE,
+                            subtitlesEnabled = subtitlesEnabled,
+                            preferredSubtitleLang = preferredSubtitleLang
+                        )
+                    }
                 }
             }
             return
         }
 
-        // Ignore passive UI/decorative webpage images (icons, logos, avatars, sprites, thumbnails)
         if (detected.category == MediaCategory.IMAGE && isLikelyDecorativeImageUrl(lower)) {
             return
         }
-
         if (!isCategoryAndFormatAllowed(detected, searchSources)) return
 
+        val dedupKey = "$tabId|${MediaMetadataResolver.computeDuplicateKey(detected)}"
         if (detected.isHls) {
-            val probeKey = "$tabId|$url"
-            if (probedUrls.putIfAbsent(probeKey, true) == null) {
+            if (probedUrls.putIfAbsent(dedupKey, true) == null) {
                 addOrUpdateItem(tabId, detected)
-                scope.launch { expandHlsPlaylist(tabId, detected, subtitlesEnabled, preferredSubtitleLang) }
+                launchForTab(tabId) { expandHlsPlaylist(tabId, detected, subtitlesEnabled, preferredSubtitleLang) }
             } else if (normalizedFrame.isNotBlank()) {
-                attachFrameUrlIfMissing(tabId, url, normalizedFrame)
+                attachFrameUrlIfMissing(tabId, detected.url, normalizedFrame)
             }
         } else if (detected.isDash) {
-            val probeKey = "$tabId|$url"
-            if (probedUrls.putIfAbsent(probeKey, true) == null) {
+            if (probedUrls.putIfAbsent(dedupKey, true) == null) {
                 addOrUpdateItem(tabId, detected)
+                launchForTab(tabId) { inspectDashManifest(tabId, detected, preferredSubtitleLang) }
             } else if (normalizedFrame.isNotBlank()) {
-                attachFrameUrlIfMissing(tabId, url, normalizedFrame)
+                attachFrameUrlIfMissing(tabId, detected.url, normalizedFrame)
             }
         } else {
-            val probeKey = "$tabId|$url"
-            if (probedUrls.putIfAbsent(probeKey, true) == null) {
+            if (probedUrls.putIfAbsent(dedupKey, true) == null) {
                 addOrUpdateItem(tabId, detected)
                 if (isSourceEnabled(searchSources, "Direct Media Headers") &&
                     !isLikelySingleUseTokenUrl(lower) &&
@@ -215,7 +281,113 @@ class MediaExtractorEngine(
                         detected.category == MediaCategory.AUDIO ||
                         detected.category == MediaCategory.IMAGE)
                 ) {
-                    scope.launch { probeContentLength(tabId, detected) }
+                    launchForTab(tabId) { probeContentLength(tabId, detected) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Called when MediaSource / SourceBuffer / URL.createObjectURL(MediaSource) activity is observed in JS.
+     * Never exposes raw blob: URLs as downloadable targets; instead enriches and probes correlated network requests.
+     */
+    fun onMseMediaActivity(
+        tabId: String,
+        pageUrl: String,
+        frameUrl: String,
+        mimeCodecs: List<String>,
+        recentUrls: List<String>,
+        playerType: String = "",
+        elementTitle: String = "",
+        durationSec: Double = 0.0,
+        headers: Map<String, String> = emptyMap(),
+        searchSources: List<SearchSourceItem> = emptyList(),
+        subtitlesEnabled: Boolean = true,
+        preferredSubtitleLang: String = "English"
+    ) {
+        if (!isCurrentPageForTab(tabId, pageUrl)) return
+        val normalizedFrame = normalizeFrameKey(frameUrl.ifBlank { pageUrl })
+        if (elementTitle.isNotBlank() || playerType.isNotBlank() || durationSec > 0.0) {
+            onPageMetadataUpdated(
+                tabId,
+                pageUrl,
+                PageMediaMetadata(
+                    elementTitle = elementTitle,
+                    playerType = playerType,
+                    durationSec = durationSec,
+                    frameUrl = normalizedFrame
+                )
+            )
+        }
+
+        val parsedVideoCodec = mimeCodecs.firstOrNull { it.contains("video/", true) || it.contains("avc1", true) || it.contains("hvc1", true) || it.contains("vp9", true) || it.contains("av01", true) }
+            ?.substringAfter("codecs=", "")?.trim('"', '\'', ' ') ?: ""
+        val parsedAudioCodec = mimeCodecs.firstOrNull { it.contains("audio/", true) || it.contains("mp4a", true) || it.contains("opus", true) || it.contains("vorbis", true) }
+            ?.substringAfter("codecs=", "")?.trim('"', '\'', ' ') ?: ""
+
+        // Correlate existing detected candidates on this frame/tab
+        val list = tabMediaMap[tabId]
+        var updatedExisting = false
+        if (list != null) {
+            synchronized(list) {
+                for (i in list.indices) {
+                    val cur = list[i]
+                    if (cur.category == MediaCategory.VIDEO || cur.category == MediaCategory.AUDIO) {
+                        val sameFrame = cur.frameUrl.isBlank() || normalizedFrame.isBlank() || cur.frameUrl == normalizedFrame
+                        if (sameFrame && (!cur.mseCorrelated || cur.videoCodec.isBlank())) {
+                            val nextItem = cur.copy(
+                                mseCorrelated = true,
+                                isActiveStream = true,
+                                videoCodec = cur.videoCodec.ifBlank { parsedVideoCodec },
+                                audioCodec = cur.audioCodec.ifBlank { parsedAudioCodec },
+                                playerType = cur.playerType.ifBlank { playerType },
+                                durationSec = if (cur.durationSec <= 0.0) durationSec else cur.durationSec,
+                                confidenceScore = maxOf(cur.confidenceScore, 88)
+                            )
+                            list[i] = nextItem
+                            updatedExisting = true
+                        }
+                    }
+                }
+            }
+        }
+        if (updatedExisting) emitUpdate()
+
+        val recentDeq = recentNetworkByTab[tabId]?.toList().orEmpty()
+        val combinedCandidates = LinkedHashSet<String>()
+        recentUrls.forEach { raw ->
+            val clean = raw.trim()
+            if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) {
+                combinedCandidates.add(clean)
+            }
+        }
+        val nowMs = System.currentTimeMillis()
+        recentDeq.filter { nowMs - it.tsMs <= 10_000L }.forEach { combinedCandidates.add(it.url) }
+
+        val safeHeaders = sanitizeReplayHeaders(headers)
+        for (candUrl in combinedCandidates.take(6)) {
+            if (MediaMetadataResolver.isLikelyAdOrTrackingOrThumbnail(candUrl) ||
+                MediaMetadataResolver.isStreamSegmentUrl(candUrl)
+            ) continue
+            val probeKey = "$tabId|mse|${MediaMetadataResolver.canonicalizeMediaUrl(candUrl)}"
+            if (probedUrls.putIfAbsent(probeKey, true) == null) {
+                launchForTab(tabId) {
+                    probeExtensionlessStream(
+                        tabId = tabId,
+                        url = candUrl,
+                        pageUrl = pageUrl,
+                        headers = safeHeaders,
+                        titleHint = elementTitle,
+                        frameUrl = normalizedFrame,
+                        detectionSource = DetectionSource.MEDIA_SOURCE_MSE,
+                        subtitlesEnabled = subtitlesEnabled,
+                        preferredSubtitleLang = preferredSubtitleLang,
+                        videoCodecHint = parsedVideoCodec,
+                        audioCodecHint = parsedAudioCodec,
+                        playerTypeHint = playerType,
+                        durationHint = durationSec,
+                        mseCorrelated = true
+                    )
                 }
             }
         }
@@ -234,35 +406,92 @@ class MediaExtractorEngine(
         isPlaying: Boolean = false,
         isTopFrame: Boolean = true,
         frameUrl: String = "",
-        preferredSubtitleLang: String = "English"
+        preferredSubtitleLang: String = "English",
+        detectionSource: DetectionSource = if (fromFetchOrXhr) DetectionSource.FETCH_XHR_HOOK else DetectionSource.DOM_MEDIA,
+        playerType: String = "",
+        durationSec: Double = 0.0,
+        dispositionName: String? = null
     ) {
         if (url.isBlank() || url.startsWith("blob:") || url.startsWith("data:")) return
         if (!isCurrentPageForTab(tabId, pageUrl)) return
         if (fromFetchOrXhr && !isSourceEnabled(searchSources, "Fetch & XHR")) return
         if (!fromFetchOrXhr && !isSourceEnabled(searchSources, "DOM Hook")) return
+        if (MediaMetadataResolver.isLikelyAdOrTrackingOrThumbnail(url, mimeHint)) return
 
         val cleanedDomTitle = cleanPageTitle(titleHint)
         if (cleanedDomTitle.isNotBlank()) {
             if (isTopFrame) {
                 tabPageTitleMap[tabId] = cleanedDomTitle
+                tabMetadataMap[tabId] = (tabMetadataMap[tabId] ?: PageMediaMetadata()).copy(pageTitle = cleanedDomTitle)
             } else {
                 tabPageTitleMap.putIfAbsent(tabId, cleanedDomTitle)
             }
         }
-        val effectiveTitle = tabPageTitleMap[tabId].orEmpty().ifBlank { cleanedDomTitle }
+        val meta = tabMetadataMap[tabId] ?: PageMediaMetadata(pageTitle = tabPageTitleMap[tabId].orEmpty().ifBlank { cleanedDomTitle })
 
         val cleanUrl = resolveUrl(pageUrl, url) ?: url
-        val lower = cleanUrl.lowercase().substringBefore('?')
-        if (subtitlesEnabled && (lower.endsWith(".vtt") || lower.endsWith(".srt"))) {
-            val subMime = if (lower.endsWith(".srt")) "application/x-subrip" else "text/vtt"
+        val lower = cleanUrl.lowercase(Locale.ROOT).substringBefore('?').substringBefore('#')
+        if (subtitlesEnabled && (lower.endsWith(".vtt") || lower.endsWith(".srt") || lower.endsWith(".ttml"))) {
+            val subMime = when {
+                lower.endsWith(".srt") -> "application/x-subrip"
+                lower.endsWith(".ttml") -> "application/ttml+xml"
+                else -> "text/vtt"
+            }
             addSubtitleForTab(tabId, SubtitleTrack(url = cleanUrl, label = titleHint.ifBlank { "Subtitles" }, mimeType = subMime))
             return
         }
 
+        if (MediaMetadataResolver.isStreamSegmentUrl(cleanUrl, mimeHint)) return
+
         val normalizedFrame = normalizeFrameKey(frameUrl.ifBlank { if (isTopFrame) pageUrl else "" })
         val safeHeaders = sanitizeReplayHeaders(headers)
-        val item = classifyUrl(cleanUrl, pageUrl, safeHeaders, mimeHint, effectiveTitle)
-            ?.copy(isActiveStream = isPlaying || !fromFetchOrXhr, frameUrl = normalizedFrame) ?: return
+        val effectiveSource = if (!isTopFrame && normalizedFrame.isNotBlank() && normalizedFrame != normalizeFrameKey(pageUrl)) {
+            DetectionSource.IFRAME_EMBED
+        } else {
+            detectionSource
+        }
+
+        val classified = classifyUrl(
+            url = cleanUrl,
+            pageUrl = pageUrl,
+            headers = safeHeaders,
+            mimeHint = mimeHint,
+            titleHint = meta.pageTitle,
+            metadata = meta.copy(responseDispositionName = dispositionName.orEmpty().ifBlank { meta.responseDispositionName }),
+            detectionSource = effectiveSource,
+            tabId = tabId
+        )
+
+        if (classified == null) {
+            if (fromFetchOrXhr && isSourceEnabled(searchSources, "Direct Media Headers")) {
+                val probeKey = "$tabId|probe|${MediaMetadataResolver.canonicalizeMediaUrl(cleanUrl)}"
+                if (probedUrls.putIfAbsent(probeKey, true) == null) {
+                    launchForTab(tabId) {
+                        probeExtensionlessStream(
+                            tabId = tabId,
+                            url = cleanUrl,
+                            pageUrl = pageUrl,
+                            headers = safeHeaders,
+                            titleHint = meta.pageTitle,
+                            frameUrl = normalizedFrame,
+                            detectionSource = effectiveSource,
+                            subtitlesEnabled = subtitlesEnabled,
+                            preferredSubtitleLang = preferredSubtitleLang,
+                            playerTypeHint = playerType,
+                            durationHint = durationSec
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        val item = classified.copy(
+            isActiveStream = isPlaying || !fromFetchOrXhr,
+            frameUrl = normalizedFrame,
+            playerType = playerType.ifBlank { classified.playerType },
+            durationSec = if (durationSec > 0.0) durationSec else classified.durationSec
+        )
         if (!isCategoryAndFormatAllowed(item, searchSources)) return
 
         val itemFamily = item.familyKey.ifBlank { mediaFamilyKey(item.url) }
@@ -271,26 +500,27 @@ class MediaExtractorEngine(
             replaceActiveVideoFamily(tabId, itemFamily, keepUrl = cleanUrl)
         }
 
-        val probeKey = "$tabId|$cleanUrl"
-        if (probedUrls.putIfAbsent(probeKey, true) == null) {
+        val dedupKey = "$tabId|${MediaMetadataResolver.computeDuplicateKey(item)}"
+        if (probedUrls.putIfAbsent(dedupKey, true) == null) {
             addOrUpdateItem(tabId, item.copy(familyKey = itemFamily))
-            if (item.isHls) {
-                scope.launch { expandHlsPlaylist(tabId, item.copy(familyKey = itemFamily), subtitlesEnabled, preferredSubtitleLang) }
-            } else if (isSourceEnabled(searchSources, "Direct Media Headers") &&
-                !isLikelySingleUseTokenUrl(cleanUrl.lowercase()) &&
-                (item.category == MediaCategory.VIDEO || item.category == MediaCategory.AUDIO)
-            ) {
-                scope.launch { probeContentLength(tabId, item.copy(familyKey = itemFamily)) }
+            when {
+                item.isHls -> launchForTab(tabId) {
+                    expandHlsPlaylist(tabId, item.copy(familyKey = itemFamily), subtitlesEnabled, preferredSubtitleLang)
+                }
+                item.isDash -> launchForTab(tabId) {
+                    inspectDashManifest(tabId, item.copy(familyKey = itemFamily), preferredSubtitleLang)
+                }
+                isSourceEnabled(searchSources, "Direct Media Headers") &&
+                    !isLikelySingleUseTokenUrl(cleanUrl.lowercase(Locale.ROOT)) &&
+                    (item.category == MediaCategory.VIDEO || item.category == MediaCategory.AUDIO) -> launchForTab(tabId) {
+                    probeContentLength(tabId, item.copy(familyKey = itemFamily))
+                }
             }
         } else if (isPlaying) {
             promoteActiveStream(tabId, cleanUrl, itemFamily)
         }
     }
 
-    /**
-     * Called when the top page mounts/removes/swaps/hides <iframe> players (e.g. clicking Server 1 -> Server 2).
-     * Immediately drops any detected video belonging to a server iframe that is no longer active/visible.
-     */
     fun onActiveIframesChanged(tabId: String, pageUrl: String, activeIframeUrls: List<String>) {
         if (!isCurrentPageForTab(tabId, pageUrl)) return
         val pageNorm = normalizeFrameKey(pageUrl)
@@ -304,22 +534,21 @@ class MediaExtractorEngine(
 
         val list = tabMediaMap[tabId] ?: return
         var changed = false
-        val removedUrls = mutableListOf<String>()
+        val removedItems = mutableListOf<DetectedMediaItem>()
         synchronized(list) {
             val didRemove = list.removeAll { item ->
                 if (item.category != MediaCategory.VIDEO) return@removeAll false
                 val itemFrame = normalizeFrameKey(item.frameUrl)
                 if (itemFrame.isBlank() || itemFrame == pageNorm) return@removeAll false
-                // Drop if this iframe was explicitly removed OR is absent from the current visible iframe set
                 val noLongerMounted = itemFrame in removedFrames ||
                     (nextSet.isNotEmpty() && itemFrame !in nextSet && !isSameFrameOrigin(itemFrame, nextSet))
-                if (noLongerMounted) removedUrls.add(item.url)
+                if (noLongerMounted) removedItems.add(item)
                 noLongerMounted
             }
             if (didRemove) changed = true
         }
         if (changed) {
-            removedUrls.forEach { probedUrls.remove("$tabId|$it") }
+            removedItems.forEach { probedUrls.remove("$tabId|${MediaMetadataResolver.computeDuplicateKey(it)}") }
             val activeFrame = activeFrameUrlByTab[tabId]
             if (!activeFrame.isNullOrBlank() && activeFrame in removedFrames) {
                 activeFrameUrlByTab.remove(tabId)
@@ -329,10 +558,6 @@ class MediaExtractorEngine(
         }
     }
 
-    /**
-     * Called when playback starts inside ANY frame (even when <video>.src is a blob: URL from HLS.js/JWPlayer).
-     * Clears videos from any previously active server iframe so only the currently playing server shows up.
-     */
     fun onFramePlaybackActive(tabId: String, pageUrl: String, frameUrl: String, titleHint: String = "") {
         if (!isCurrentPageForTab(tabId, pageUrl)) return
         val normalizedFrame = normalizeFrameKey(frameUrl)
@@ -346,20 +571,20 @@ class MediaExtractorEngine(
 
         val list = tabMediaMap[tabId] ?: return
         var changed = false
-        val removedUrls = mutableListOf<String>()
+        val removedItems = mutableListOf<DetectedMediaItem>()
         synchronized(list) {
             val didRemove = list.removeAll { item ->
                 if (item.category != MediaCategory.VIDEO) return@removeAll false
                 val itemFrame = normalizeFrameKey(item.frameUrl)
                 if (itemFrame.isBlank()) return@removeAll false
                 val differentServer = itemFrame != normalizedFrame && !isSameFrameOrigin(itemFrame, setOf(normalizedFrame))
-                if (differentServer) removedUrls.add(item.url)
+                if (differentServer) removedItems.add(item)
                 differentServer
             }
             if (didRemove) changed = true
         }
         if (changed) {
-            removedUrls.forEach { probedUrls.remove("$tabId|$it") }
+            removedItems.forEach { probedUrls.remove("$tabId|${MediaMetadataResolver.computeDuplicateKey(it)}") }
             activeVideoFamilyByTab.remove(tabId)
             emitUpdate()
         }
@@ -413,15 +638,15 @@ class MediaExtractorEngine(
             var changed = false
             synchronized(list) {
                 if (removedDomUrls.isNotEmpty()) {
-                    val removed = mutableListOf<String>()
+                    val removed = mutableListOf<DetectedMediaItem>()
                     val didRemove = list.removeAll { item ->
                         val itemFam = item.familyKey.ifBlank { mediaFamilyKey(item.url) }
                         val sameActiveFamily = !activeFamily.isNullOrBlank() && itemFam == activeFamily
                         val shouldDrop = item.url in removedDomUrls && item.url != resolvedPlaying && !sameActiveFamily
-                        if (shouldDrop) removed.add(item.url)
+                        if (shouldDrop) removed.add(item)
                         shouldDrop
                     }
-                    removed.forEach { probedUrls.remove("$tabId|$it") }
+                    removed.forEach { probedUrls.remove("$tabId|${MediaMetadataResolver.computeDuplicateKey(it)}") }
                     if (didRemove) changed = true
                 }
                 for (i in list.indices) {
@@ -440,25 +665,38 @@ class MediaExtractorEngine(
         }
     }
 
+    private fun recordRecentNetworkCandidate(
+        tabId: String,
+        url: String,
+        headers: Map<String, String>,
+        frameUrl: String
+    ) {
+        val deq = recentNetworkByTab.getOrPut(tabId) { ArrayDeque() }
+        synchronized(deq) {
+            while (deq.size >= 24) deq.removeFirst()
+            deq.addLast(RecentNetworkCandidate(url, headers, frameUrl, System.currentTimeMillis()))
+        }
+    }
+
     private fun replaceActiveVideoFamily(tabId: String, newFamilyKey: String, keepUrl: String = "") {
         if (newFamilyKey.isBlank()) return
         val prevFamily = activeVideoFamilyByTab.put(tabId, newFamilyKey)
         if (prevFamily == newFamilyKey) return
         val list = tabMediaMap[tabId] ?: return
         var changed = false
-        val removedUrls = mutableListOf<String>()
+        val removedItems = mutableListOf<DetectedMediaItem>()
         synchronized(list) {
             val didRemove = list.removeAll { item ->
                 if (item.category != MediaCategory.VIDEO) return@removeAll false
                 if (keepUrl.isNotBlank() && item.url == keepUrl) return@removeAll false
                 val itemFam = item.familyKey.ifBlank { mediaFamilyKey(item.url) }
                 val shouldDrop = itemFam != newFamilyKey
-                if (shouldDrop) removedUrls.add(item.url)
+                if (shouldDrop) removedItems.add(item)
                 shouldDrop
             }
             if (didRemove) changed = true
         }
-        removedUrls.forEach { probedUrls.remove("$tabId|$it") }
+        removedItems.forEach { probedUrls.remove("$tabId|${MediaMetadataResolver.computeDuplicateKey(it)}") }
         if (changed) emitUpdate()
     }
 
@@ -514,11 +752,10 @@ class MediaExtractorEngine(
     }
 
     private fun isExtensionlessMediaCandidate(lowerUrl: String): Boolean {
-        val path = lowerUrl.substringBefore('?')
-        if (path.endsWith(".js") || path.endsWith(".css") || path.endsWith(".html") ||
-            path.endsWith(".json") || path.endsWith(".woff2") || path.endsWith(".svg")
-        ) return false
-        return lowerUrl.contains("videoplayback") ||
+        val path = lowerUrl.substringBefore('?').substringBefore('#')
+        val ext = path.substringAfterLast('/', "").substringAfterLast('.', "")
+        if (ext in STATIC_NON_MEDIA_EXTENSIONS) return false
+        if (lowerUrl.contains("videoplayback") ||
             lowerUrl.contains("mime=video") ||
             lowerUrl.contains("mime=audio") ||
             lowerUrl.contains("/stream") ||
@@ -526,10 +763,22 @@ class MediaExtractorEngine(
             lowerUrl.contains("/playlist") ||
             lowerUrl.contains("/hls/") ||
             lowerUrl.contains("/dash/") ||
+            lowerUrl.contains("/video/") ||
+            lowerUrl.contains("/audio/") ||
+            lowerUrl.contains("/media/") ||
+            lowerUrl.contains("/get_video") ||
+            lowerUrl.contains("/get_file") ||
+            lowerUrl.contains("/download") ||
+            lowerUrl.contains("/dl/") ||
             lowerUrl.contains("master.txt") ||
             lowerUrl.contains("index.txt") ||
             lowerUrl.contains("playlist.txt") ||
             lowerUrl.contains("stream.txt")
+        ) {
+            return true
+        }
+        // True extensionless API endpoints (e.g. https://api.example.com/v2/file/948192?token=...)
+        return ext.isBlank() && path.length > 10 && !path.endsWith("/")
     }
 
     private fun isLikelySingleUseTokenUrl(lowerUrl: String): Boolean {
@@ -545,123 +794,94 @@ class MediaExtractorEngine(
             q.contains("auth=")
     }
 
-    private fun probeExtensionlessStream(
+    private suspend fun probeExtensionlessStream(
         tabId: String,
         url: String,
         pageUrl: String,
         headers: Map<String, String>,
         titleHint: String = "",
-        frameUrl: String = ""
+        frameUrl: String = "",
+        detectionSource: DetectionSource = DetectionSource.RESPONSE_PROBE,
+        subtitlesEnabled: Boolean = true,
+        preferredSubtitleLang: String = "English",
+        videoCodecHint: String = "",
+        audioCodecHint: String = "",
+        playerTypeHint: String = "",
+        durationHint: Double = 0.0,
+        mseCorrelated: Boolean = false
     ) {
         if (!isCurrentPageForTab(tabId, pageUrl)) return
-        val lower = url.lowercase()
-        val disguisedPlaylist = lower.contains("master.txt") || lower.contains("index.txt") ||
-            lower.contains("playlist.txt") || lower.contains("stream.txt")
-        fun emitProbed(ctype: String, dispName: String?, len: Long, sniffedHls: Boolean, sniffedDash: Boolean) {
-            val isHls = sniffedHls || ctype.contains("mpegurl")
-            val isDash = sniffedDash || ctype.contains("dash+xml")
-            if (isHls || isDash || ctype.startsWith("video/") || ctype.startsWith("audio/")) {
-                val cat = if (ctype.startsWith("audio/")) MediaCategory.AUDIO else MediaCategory.VIDEO
-                val fmt = when {
-                    isHls -> "HLS"
-                    isDash -> "DASH"
-                    ctype.contains("webm") -> "WEBM"
-                    ctype.contains("matroska") -> "MKV"
-                    ctype.startsWith("audio/") -> "AUDIO"
-                    else -> "MP4"
-                }
-                val resolvedName = resolveSmartMediaFileName(
-                    mediaUrl = url,
-                    pageUrl = pageUrl,
-                    titleHint = titleHint.ifBlank { tabPageTitleMap[tabId].orEmpty() },
-                    format = fmt,
-                    dispositionName = dispName
-                )
-                val item = DetectedMediaItem(
-                    id = "m_${url.hashCode().toUInt()}",
-                    name = resolvedName,
-                    url = url,
-                    pageUrl = pageUrl,
-                    category = cat,
-                    format = fmt,
-                    sizeBytes = len,
-                    headers = sanitizeReplayHeaders(headers),
-                    isHls = isHls,
-                    isDash = isDash,
-                    subtitles = getSubtitlesForTab(tabId),
-                    familyKey = mediaFamilyKey(url),
-                    frameUrl = frameUrl
-                )
-                addOrUpdateItem(tabId, item)
-                if (isHls) expandHlsPlaylist(tabId, item, true)
-            }
-        }
-        var needRangeSniff = disguisedPlaylist
-        runCatching {
-            val req = Request.Builder().url(url).head().apply {
-                headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
-            }.build()
-            clientProvider().newCall(req).execute().use { resp ->
-                if (!isCurrentPageForTab(tabId, pageUrl)) return@use
-                if (resp.isSuccessful) {
-                    val ctype = resp.header("Content-Type")?.lowercase().orEmpty()
-                    val dispName = parseContentDispositionFileName(resp.header("Content-Disposition"))
-                    val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                    if (ctype.contains("mpegurl") || ctype.contains("dash+xml") ||
-                        ctype.startsWith("video/") || ctype.startsWith("audio/")
-                    ) {
-                        needRangeSniff = false
-                        emitProbed(ctype, dispName, len, false, false)
-                    } else if (ctype.contains("text/plain") || ctype.contains("octet-stream") || ctype.isBlank()) {
-                        needRangeSniff = true
-                    }
-                } else if (resp.code == 403 || resp.code == 405 || resp.code == 501) {
-                    needRangeSniff = true
-                }
-            }
-        }.onFailure {
-            if (disguisedPlaylist) needRangeSniff = true
-        }
-        if (needRangeSniff && isCurrentPageForTab(tabId, pageUrl)) {
-            runCatching {
-                val rangeReq = Request.Builder().url(url).get().apply {
-                    headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
-                    header("Range", "bytes=0-8191")
-                    header("Accept-Encoding", "identity")
-                }.build()
-                clientProvider().newCall(rangeReq).execute().use { resp ->
-                    if (!isCurrentPageForTab(tabId, pageUrl) || (!resp.isSuccessful && resp.code != 206)) return@use
-                    val ctype = resp.header("Content-Type")?.lowercase().orEmpty()
-                    val dispName = parseContentDispositionFileName(resp.header("Content-Disposition"))
-                    val cr = resp.header("Content-Range")
-                    val len = cr?.substringAfter('/')?.toLongOrNull()
-                        ?: resp.header("Content-Length")?.toLongOrNull()
-                        ?: -1L
-                    val bodyHead = if (ctype.startsWith("video/") || ctype.startsWith("audio/")) {
-                        ""
-                    } else {
-                        val bytes = resp.body?.source()?.let { src ->
-                            src.request(8192)
-                            src.buffer.readByteArray(minOf(src.buffer.size, 8192L))
-                        } ?: ByteArray(0)
-                        String(bytes, Charsets.UTF_8)
-                    }
-                    val sniffedHls = bodyHead.trimStart().startsWith("#EXTM3U")
-                    val sniffedDash = bodyHead.contains("<MPD", ignoreCase = true)
-                    emitProbed(ctype, dispName, len, sniffedHls, sniffedDash)
-                }
-            }
-        }
-    }
+        val probe = MediaProber.probeMedia(
+            url = url,
+            rawHeaders = headers,
+            clientProvider = clientProvider,
+            forceSignatureSniff = true
+        ) ?: return
 
-    private fun hasHlsInTab(tabId: String): Boolean =
-        tabMediaMap[tabId]?.any { it.isHls } == true
+        if (!isCurrentPageForTab(tabId, pageUrl)) return
+        if (!probe.isPlayableMedia) return
+        if (probe.isSegmentOnly) return
 
-    private fun isLikelyHlsSegment(lowerUrl: String): Boolean {
-        val path = lowerUrl.substringBefore('?')
-        if (!path.endsWith(".ts") && !path.endsWith(".m4s")) return false
-        return path.contains("seg") || path.contains("chunk") || path.contains("frag") ||
-            HLS_SEG_REGEX.matches(path)
+        val meta = (tabMetadataMap[tabId] ?: PageMediaMetadata()).copy(
+            pageTitle = titleHint.ifBlank { tabPageTitleMap[tabId].orEmpty() },
+            responseDispositionName = probe.suggestedFileName.orEmpty()
+        )
+        val finalUrl = probe.finalUrl.ifBlank { url }
+        val resolvedName = MediaMetadataResolver.resolveSmartFileName(
+            url = finalUrl,
+            metadata = meta,
+            fallbackExt = formatToExtension(probe.format, probe.category)
+        )
+        val safeHeaders = sanitizeReplayHeaders(headers)
+        val referer = safeHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: pageUrl
+        val ua = safeHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value.orEmpty()
+        val score = MediaMetadataResolver.scoreCandidate(
+            url = finalUrl,
+            category = probe.category,
+            isHls = probe.isHls,
+            isDash = probe.isDash,
+            sizeBytes = probe.contentLength,
+            bandwidth = 0L,
+            resolution = "",
+            mseCorrelated = mseCorrelated,
+            detectionSource = detectionSource,
+            mimeType = probe.mimeType,
+            name = resolvedName
+        )
+
+        val item = DetectedMediaItem(
+            id = "m_${finalUrl.hashCode().toUInt()}",
+            name = resolvedName,
+            url = finalUrl,
+            pageUrl = pageUrl,
+            category = probe.category,
+            format = probe.format,
+            sizeBytes = probe.contentLength,
+            headers = safeHeaders,
+            isHls = probe.isHls,
+            isDash = probe.isDash,
+            subtitles = getSubtitlesForTab(tabId),
+            familyKey = mediaFamilyKey(finalUrl),
+            frameUrl = frameUrl,
+            mimeType = probe.mimeType,
+            videoCodec = videoCodecHint,
+            audioCodec = audioCodecHint,
+            durationSec = durationHint,
+            referer = referer,
+            userAgent = ua,
+            playerType = playerTypeHint.ifBlank { meta.playerType },
+            detectionSource = detectionSource,
+            confidenceScore = score,
+            canonicalKey = MediaMetadataResolver.canonicalizeMediaUrl(finalUrl),
+            mseCorrelated = mseCorrelated,
+            tabId = tabId
+        )
+        addOrUpdateItem(tabId, item)
+        if (probe.isHls) {
+            expandHlsPlaylist(tabId, item, subtitlesEnabled, preferredSubtitleLang)
+        } else if (probe.isDash) {
+            inspectDashManifest(tabId, item, preferredSubtitleLang)
+        }
     }
 
     private fun classifyUrl(
@@ -669,11 +889,15 @@ class MediaExtractorEngine(
         pageUrl: String,
         headers: Map<String, String>,
         mimeHint: String = "",
-        titleHint: String = ""
+        titleHint: String = "",
+        metadata: PageMediaMetadata = PageMediaMetadata(),
+        detectionSource: DetectionSource = DetectionSource.NETWORK_INTERCEPT,
+        tabId: String = ""
     ): DetectedMediaItem? {
-        val path = runCatching { URI(url).path?.lowercase() ?: "" }.getOrDefault(url.lowercase().substringBefore('?'))
-        val lower = url.lowercase()
-        val mimeLower = mimeHint.lowercase()
+        val path = runCatching { URI(url).path?.lowercase(Locale.ROOT) ?: "" }
+            .getOrDefault(url.lowercase(Locale.ROOT).substringBefore('?'))
+        val lower = url.lowercase(Locale.ROOT)
+        val mimeLower = mimeHint.lowercase(Locale.ROOT)
 
         val isDisguisedTxtPlaylist = path.endsWith("master.txt") || path.endsWith("index.txt") ||
             path.endsWith("playlist.txt") || path.endsWith("stream.txt")
@@ -690,40 +914,89 @@ class MediaExtractorEngine(
 
         val category: MediaCategory
         val format: String
+        val resolvedMime: String
         when {
             isHls -> {
                 category = MediaCategory.VIDEO
                 format = "HLS"
+                resolvedMime = "application/vnd.apple.mpegurl"
             }
             isDash -> {
                 category = MediaCategory.VIDEO
                 format = "DASH"
+                resolvedMime = "application/dash+xml"
             }
             matchedVideoExt != null || mimeLower.startsWith("video/") || lower.contains("mime=video") -> {
                 category = MediaCategory.VIDEO
-                format = (matchedVideoExt ?: ".mp4").removePrefix(".").uppercase()
+                format = when {
+                    matchedVideoExt != null -> matchedVideoExt.removePrefix(".").uppercase(Locale.ROOT)
+                    mimeLower.contains("webm") -> "WEBM"
+                    mimeLower.contains("matroska") -> "MKV"
+                    mimeLower.contains("quicktime") -> "MOV"
+                    mimeLower.contains("x-m4v") -> "M4V"
+                    else -> "MP4"
+                }
+                resolvedMime = mimeLower.ifBlank { "video/${format.lowercase(Locale.ROOT)}" }
             }
             matchedAudioExt != null || mimeLower.startsWith("audio/") || lower.contains("mime=audio") -> {
                 category = MediaCategory.AUDIO
-                format = (matchedAudioExt ?: ".mp3").removePrefix(".").uppercase()
+                format = when {
+                    matchedAudioExt != null -> matchedAudioExt.removePrefix(".").uppercase(Locale.ROOT)
+                    mimeLower.contains("opus") -> "OPUS"
+                    mimeLower.contains("ogg") -> "OGG"
+                    mimeLower.contains("flac") -> "FLAC"
+                    mimeLower.contains("wav") -> "WAV"
+                    mimeLower.contains("aac") -> "AAC"
+                    mimeLower.contains("mp4") -> "M4A"
+                    else -> "MP3"
+                }
+                resolvedMime = mimeLower.ifBlank { "audio/${format.lowercase(Locale.ROOT)}" }
             }
             matchedImageExt != null || mimeLower.startsWith("image/") -> {
                 category = MediaCategory.IMAGE
-                format = (matchedImageExt ?: ".jpg").removePrefix(".").uppercase()
+                format = (matchedImageExt ?: ".jpg").removePrefix(".").uppercase(Locale.ROOT)
+                resolvedMime = mimeLower.ifBlank { "image/${format.lowercase(Locale.ROOT)}" }
             }
             matchedOtherExt != null -> {
                 category = MediaCategory.OTHER
-                format = matchedOtherExt.removePrefix(".").uppercase()
+                format = matchedOtherExt.removePrefix(".").uppercase(Locale.ROOT)
+                resolvedMime = mimeLower
             }
             else -> return null
         }
 
-        val rawName = resolveSmartMediaFileName(
-            mediaUrl = url,
-            pageUrl = pageUrl,
-            titleHint = titleHint,
-            format = format
+        val effectiveMeta = metadata.copy(pageTitle = metadata.pageTitle.ifBlank { titleHint })
+        val rawName = if (hasAdvancedMetadata(effectiveMeta)) {
+            MediaMetadataResolver.resolveSmartFileName(
+                url = url,
+                metadata = effectiveMeta,
+                fallbackExt = formatToExtension(format, category)
+            )
+        } else {
+            resolveSmartMediaFileName(
+                mediaUrl = url,
+                pageUrl = pageUrl,
+                titleHint = titleHint,
+                format = format
+            )
+        }
+        val cleanHeaders = sanitizeReplayHeaders(headers)
+        val referer = cleanHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: pageUrl
+        val ua = cleanHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value.orEmpty()
+        val score = MediaMetadataResolver.scoreCandidate(
+            url = url,
+            category = category,
+            isHls = isHls,
+            isDash = isDash,
+            sizeBytes = -1L,
+            bandwidth = 0L,
+            resolution = "",
+            mseCorrelated = false,
+            detectionSource = detectionSource,
+            mimeType = resolvedMime,
+            name = rawName
         )
+
         return DetectedMediaItem(
             id = "m_${url.hashCode().toUInt()}",
             name = rawName,
@@ -731,84 +1004,79 @@ class MediaExtractorEngine(
             pageUrl = pageUrl,
             category = category,
             format = format,
-            headers = sanitizeReplayHeaders(headers),
+            headers = cleanHeaders,
             isHls = isHls,
             isDash = isDash,
-            familyKey = mediaFamilyKey(url)
+            familyKey = mediaFamilyKey(url),
+            mimeType = resolvedMime,
+            referer = referer,
+            userAgent = ua,
+            playerType = metadata.playerType,
+            detectionSource = detectionSource,
+            confidenceScore = score,
+            canonicalKey = MediaMetadataResolver.canonicalizeMediaUrl(url),
+            durationSec = metadata.durationSec,
+            tabId = tabId
         )
     }
 
-    private fun extractFileNameFromQuery(url: String): String? = runCatching {
-        val q = URI(url).rawQuery ?: return@runCatching null
-        val keys = setOf("filename", "file", "name", "title", "dl", "response-content-disposition")
-        for (pair in q.split('&')) {
-            val eq = pair.indexOf('=')
-            if (eq <= 0) continue
-            val k = pair.substring(0, eq).lowercase()
-            if (k !in keys) continue
-            val rawVal = java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim()
-            val dispMatch = Regex("filename\\*?=(?:UTF-8''|\"?)([^\";]+)", RegexOption.IGNORE_CASE).find(rawVal)
-            val candidate = (dispMatch?.groupValues?.getOrNull(1) ?: rawVal)
-                .substringAfterLast('/')
-                .trim('"', '\'', ' ')
-            if (candidate.isNotBlank() && candidate.contains('.')) {
-                return@runCatching candidate.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(84)
-            }
+    private fun hasAdvancedMetadata(meta: PageMediaMetadata): Boolean =
+        meta.mediaSpecificTitle.isNotBlank() ||
+            meta.jsonLdTitle.isNotBlank() ||
+            meta.ogTitle.isNotBlank() ||
+            meta.playerConfigTitle.isNotBlank() ||
+            meta.manifestTitle.isNotBlank() ||
+            meta.responseDispositionName.isNotBlank() ||
+            meta.elementTitle.isNotBlank()
+
+    private suspend fun probeContentLength(tabId: String, item: DetectedMediaItem) {
+        val probe = MediaProber.probeMedia(
+            url = item.url,
+            rawHeaders = item.headers,
+            clientProvider = clientProvider,
+            forceSignatureSniff = false
+        ) ?: return
+
+        if (probe.isHtmlOrError || probe.isSegmentOnly) {
+            // Remove false-positive HTML page or raw chunk if misdetected from extension
+            removeCandidateById(tabId, item.id)
+            return
         }
-        null
-    }.getOrNull()
 
-    private fun probeContentLength(tabId: String, item: DetectedMediaItem) {
-        runCatching {
-            var len = -1L
-            var ctype = ""
-            var dispName: String? = null
+        val updatedCategory = if (probe.category != MediaCategory.OTHER) probe.category else item.category
+        val updatedFormat = if (probe.format.isNotBlank() && probe.format != "MEDIA") probe.format else item.format
+        val resolvedDisp = probe.suggestedFileName
+        val upgradedName = if (!resolvedDisp.isNullOrBlank() && !isGenericOrRandomFileName(resolvedDisp)) {
+            resolvedDisp.replace(ILLEGAL_FILENAME_CHARS_REGEX, "_").take(84)
+        } else {
+            item.name
+        }
+        val newScore = MediaMetadataResolver.scoreCandidate(
+            url = item.url,
+            category = updatedCategory,
+            isHls = item.isHls || probe.isHls,
+            isDash = item.isDash || probe.isDash,
+            sizeBytes = probe.contentLength,
+            bandwidth = item.bandwidth,
+            resolution = item.resolution,
+            mseCorrelated = item.mseCorrelated,
+            detectionSource = item.detectionSource,
+            mimeType = probe.mimeType.ifBlank { item.mimeType },
+            name = upgradedName
+        )
 
-            val headReq = Request.Builder().url(item.url).head()
-            sanitizeReplayHeaders(item.headers).forEach { (k, v) -> if (v.isNotBlank()) headReq.header(k, v) }
-            headReq.header("Accept-Encoding", "identity")
-            runCatching {
-                clientProvider().newCall(headReq.build()).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                        ctype = resp.header("Content-Type")?.lowercase() ?: ""
-                        dispName = parseContentDispositionFileName(resp.header("Content-Disposition"))
-                    }
-                }
-            }
-
-            if (len <= 0L) {
-                val rangeReq = Request.Builder().url(item.url)
-                sanitizeReplayHeaders(item.headers).forEach { (k, v) -> if (v.isNotBlank()) rangeReq.header(k, v) }
-                rangeReq.header("Range", "bytes=0-0")
-                rangeReq.header("Accept-Encoding", "identity")
-                runCatching {
-                    clientProvider().newCall(rangeReq.build()).execute().use { resp ->
-                        val cr = resp.header("Content-Range")
-                        val rangeTotal = cr?.substringAfter('/')?.toLongOrNull()
-                        val headerLen = resp.header("Content-Length")?.toLongOrNull()
-                        len = rangeTotal ?: headerLen ?: -1L
-                        if (ctype.isBlank()) ctype = resp.header("Content-Type")?.lowercase() ?: ""
-                        if (dispName.isNullOrBlank()) dispName = parseContentDispositionFileName(resp.header("Content-Disposition"))
-                    }
-                }
-            }
-
-            val updatedCategory = when {
-                ctype.startsWith("video/") -> MediaCategory.VIDEO
-                ctype.startsWith("audio/") -> MediaCategory.AUDIO
-                ctype.startsWith("image/") -> MediaCategory.IMAGE
-                else -> item.category
-            }
-            val resolvedDisp = dispName
-            val upgradedName = if (!resolvedDisp.isNullOrBlank() && !isGenericOrRandomFileName(resolvedDisp)) {
-                resolvedDisp.replace(ILLEGAL_FILENAME_CHARS_REGEX, "_").take(84)
-            } else {
-                item.name
-            }
-            if (len > 0L || updatedCategory != item.category || upgradedName != item.name) {
-                addOrUpdateItem(tabId, item.copy(name = upgradedName, sizeBytes = len, category = updatedCategory))
-            }
+        if (probe.contentLength > 0L || updatedCategory != item.category || upgradedName != item.name || newScore != item.confidenceScore) {
+            addOrUpdateItem(
+                tabId,
+                item.copy(
+                    name = upgradedName,
+                    sizeBytes = if (probe.contentLength > 0L) probe.contentLength else item.sizeBytes,
+                    category = updatedCategory,
+                    format = updatedFormat,
+                    mimeType = probe.mimeType.ifBlank { item.mimeType },
+                    confidenceScore = newScore
+                )
+            )
         }
     }
 
@@ -826,12 +1094,35 @@ class MediaExtractorEngine(
                 if (!resp.isSuccessful) return@runCatching
                 resp.body?.string() ?: return@runCatching
             }
+            if (!body.trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("#EXTM3U")) {
+                Log.d(TAG, "Ignoring non-M3U8 HLS response for ${MediaMetadataResolver.redactSensitiveUrl(master.url)}")
+                return@runCatching
+            }
 
-            if (subtitlesEnabled && body.contains("#EXT-X-MEDIA:") && body.contains("TYPE=SUBTITLES")) {
-                val prefLower = preferredSubtitleLang.trim().lowercase()
+            // Detect DRM-only HLS encryption cleanly without circumventing
+            val isDrmLocked = body.contains("METHOD=SAMPLE-AES", ignoreCase = true) ||
+                body.contains("com.apple.streamingkeydelivery", ignoreCase = true) ||
+                body.contains("urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", ignoreCase = true)
+            if (isDrmLocked) {
+                Log.i(TAG, "Skipping DRM-protected HLS stream: ${MediaMetadataResolver.redactSensitiveUrl(master.url)}")
+                removeCandidateById(tabId, master.id)
+                return@runCatching
+            }
+
+            val parsedAudioLangs = body.lines()
+                .filter { it.trim().startsWith("#EXT-X-MEDIA:") && it.contains("TYPE=AUDIO", ignoreCase = true) }
+                .mapNotNull { line ->
+                    val name = HLS_NAME_ATTR_REGEX.find(line)?.groupValues?.getOrNull(1)
+                    val lang = HLS_LANG_ATTR_REGEX.find(line)?.groupValues?.getOrNull(1)
+                    listOfNotNull(name, lang?.uppercase(Locale.ROOT)).distinct().joinToString(" ").takeIf { it.isNotBlank() }
+                }
+                .distinct()
+
+            if (subtitlesEnabled && body.contains("#EXT-X-MEDIA:") && body.contains("TYPE=SUBTITLES", ignoreCase = true)) {
+                val prefLower = preferredSubtitleLang.trim().lowercase(Locale.ROOT)
                 val prefCode = prefLower.take(2)
                 val parsedSubs = body.lines()
-                    .filter { it.trim().startsWith("#EXT-X-MEDIA:") && it.contains("TYPE=SUBTITLES") }
+                    .filter { it.trim().startsWith("#EXT-X-MEDIA:") && it.contains("TYPE=SUBTITLES", ignoreCase = true) }
                     .mapNotNull { line ->
                         val uri = HLS_URI_ATTR_REGEX.find(line)?.groupValues?.getOrNull(1)
                         if (uri.isNullOrBlank()) return@mapNotNull null
@@ -841,8 +1132,8 @@ class MediaExtractorEngine(
                         SubtitleTrack(subUrl, name, lang, "text/vtt")
                     }
                     .sortedByDescending { track ->
-                        val l = track.language.lowercase()
-                        val n = track.label.lowercase()
+                        val l = track.language.lowercase(Locale.ROOT)
+                        val n = track.label.lowercase(Locale.ROOT)
                         when {
                             prefLower.isNotBlank() && (n.contains(prefLower) || l == prefLower) -> 2
                             prefCode.isNotBlank() && l.startsWith(prefCode) -> 1
@@ -854,6 +1145,8 @@ class MediaExtractorEngine(
 
             if (!isCurrentPageForTab(tabId, master.pageUrl)) return@runCatching
             val knownTitle = tabPageTitleMap[tabId].orEmpty()
+            val meta = tabMetadataMap[tabId] ?: PageMediaMetadata(pageTitle = knownTitle)
+
             if (body.contains("#EXT-X-STREAM-INF")) {
                 val masterFamily = master.familyKey.ifBlank { mediaFamilyKey(master.url) }
                 val lines = body.lines()
@@ -868,16 +1161,52 @@ class MediaExtractorEngine(
                         val res = HLS_RES_ATTR_REGEX.find(pendingInfo)?.groupValues?.getOrNull(1)
                         val height = res?.substringAfter('x')?.let { "${it}p" } ?: ""
                         val bw = HLS_BW_ATTR_REGEX.find(pendingInfo)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                        val codecsAttr = HLS_CODECS_ATTR_REGEX.find(pendingInfo)?.groupValues?.getOrNull(1).orEmpty()
+                        val vCodec = codecsAttr.split(',').map { it.trim() }.firstOrNull {
+                            it.startsWith("avc", true) || it.startsWith("hvc", true) ||
+                                it.startsWith("hev", true) || it.startsWith("vp", true) || it.startsWith("av01", true)
+                        }.orEmpty()
+                        val aCodec = codecsAttr.split(',').map { it.trim() }.firstOrNull {
+                            it.startsWith("mp4a", true) || it.startsWith("ac-3", true) ||
+                                it.startsWith("ec-3", true) || it.startsWith("opus", true)
+                        }.orEmpty()
+
                         val labelRes = height.ifBlank {
                             if (bw > 0) "${bw / 1000}kbps" else "Stream"
                         }
-                        val resolvedVariantName = resolveSmartMediaFileName(
-                            mediaUrl = master.url,
-                            pageUrl = master.pageUrl,
-                            titleHint = knownTitle,
-                            format = "HLS",
-                            quality = height.ifBlank { labelRes },
-                            dispositionName = if (!isGenericOrRandomFileName(master.name)) master.name else null
+                        val resolvedVariantName = if (hasAdvancedMetadata(meta)) {
+                            MediaMetadataResolver.resolveSmartFileName(
+                                url = master.url,
+                                metadata = meta.copy(
+                                    manifestTitle = meta.manifestTitle.ifBlank {
+                                        if (!isGenericOrRandomFileName(master.name)) master.name else ""
+                                    }
+                                ),
+                                fallbackExt = "mp4",
+                                resolution = height.ifBlank { labelRes }
+                            )
+                        } else {
+                            resolveSmartMediaFileName(
+                                mediaUrl = master.url,
+                                pageUrl = master.pageUrl,
+                                titleHint = knownTitle,
+                                format = "HLS",
+                                quality = height.ifBlank { labelRes },
+                                dispositionName = if (!isGenericOrRandomFileName(master.name)) master.name else null
+                            )
+                        }
+                        val vScore = MediaMetadataResolver.scoreCandidate(
+                            url = variantUrl,
+                            category = MediaCategory.VIDEO,
+                            isHls = true,
+                            isDash = false,
+                            sizeBytes = -1L,
+                            bandwidth = bw,
+                            resolution = labelRes,
+                            mseCorrelated = master.mseCorrelated,
+                            detectionSource = DetectionSource.MANIFEST_VARIANT,
+                            mimeType = "application/vnd.apple.mpegurl",
+                            name = resolvedVariantName
                         )
                         variants.add(
                             master.copy(
@@ -888,19 +1217,30 @@ class MediaExtractorEngine(
                                 bandwidth = bw,
                                 format = "HLS $labelRes",
                                 subtitles = getSubtitlesForTab(tabId),
-                                familyKey = masterFamily
+                                familyKey = masterFamily,
+                                videoCodec = vCodec,
+                                audioCodec = aCodec,
+                                hasSeparateAudio = parsedAudioLangs.isNotEmpty(),
+                                audioTracks = parsedAudioLangs,
+                                detectionSource = DetectionSource.MANIFEST_VARIANT,
+                                confidenceScore = vScore,
+                                canonicalKey = MediaMetadataResolver.canonicalizeMediaUrl(variantUrl),
+                                variantsCount = variants.size + 1
                             )
                         )
                         pendingInfo = null
                     }
                 }
                 if (variants.isNotEmpty() && isCurrentPageForTab(tabId, master.pageUrl)) {
+                    val count = variants.size
                     val list = tabMediaMap.getOrPut(tabId) { mutableListOf() }
                     synchronized(list) {
                         list.removeAll { it.id == master.id }
                         variants.forEach { v ->
-                            if (list.none { it.url == v.url }) {
-                                list.add(v)
+                            val canonicalV = MediaMetadataResolver.canonicalizeMediaUrl(v.url)
+                            val updatedV = v.copy(variantsCount = count)
+                            if (list.none { it.url == updatedV.url || MediaMetadataResolver.areDuplicates(it, updatedV) || it.canonicalKey == canonicalV && it.resolution == updatedV.resolution }) {
+                                list.add(updatedV)
                             }
                         }
                     }
@@ -910,15 +1250,107 @@ class MediaExtractorEngine(
                 val totalSec = HLS_EXTINF_REGEX.findAll(body)
                     .mapNotNull { it.groupValues[1].toDoubleOrNull() }
                     .sum()
-                if (totalSec > 0.0 && isCurrentPageForTab(tabId, master.pageUrl)) {
-                    val estimatedBytes = (totalSec * 180_000.0).toLong()
+                val isLive = !body.contains("#EXT-X-ENDLIST", ignoreCase = true)
+                if ((totalSec > 0.0 || isLive) && isCurrentPageForTab(tabId, master.pageUrl)) {
+                    val estimatedBytes = if (totalSec > 0.0 && !isLive) (totalSec * 180_000.0).toLong() else master.sizeBytes
                     val refreshedName = if (isGenericOrRandomFileName(master.name) && knownTitle.isNotBlank()) {
                         resolveSmartMediaFileName(master.url, master.pageUrl, knownTitle, master.format, master.resolution)
                     } else master.name
-                    addOrUpdateItem(tabId, master.copy(name = refreshedName, sizeBytes = estimatedBytes, resolution = "${totalSec.toInt()}s"))
+                    val labelRes = if (isLive) "LIVE" else if (master.resolution.isBlank()) "${totalSec.toInt()}s" else master.resolution
+                    addOrUpdateItem(
+                        tabId,
+                        master.copy(
+                            name = refreshedName,
+                            sizeBytes = estimatedBytes,
+                            resolution = labelRes,
+                            durationSec = totalSec,
+                            isLive = isLive,
+                            hasSeparateAudio = parsedAudioLangs.isNotEmpty(),
+                            audioTracks = parsedAudioLangs
+                        )
+                    )
                 }
             }
         }
+    }
+
+    private fun inspectDashManifest(
+        tabId: String,
+        master: DetectedMediaItem,
+        preferredLanguage: String = "English"
+    ) {
+        runCatching {
+            val reqBuilder = Request.Builder().url(master.url).get()
+            sanitizeReplayHeaders(master.headers).forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+            reqBuilder.header("Accept-Encoding", "identity")
+            val body = clientProvider().newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching
+                resp.body?.string() ?: return@runCatching
+            }
+            if (!body.contains("<MPD", ignoreCase = true)) return@runCatching
+            val parsed = DashManifestParser.parse(master.url, body) ?: return@runCatching
+
+            if (parsed.drmSchemes.isNotEmpty() && parsed.videoReps.all { it.isDrmProtected }) {
+                Log.i(TAG, "Skipping DRM-protected DASH manifest: ${MediaMetadataResolver.redactSensitiveUrl(master.url)}")
+                removeCandidateById(tabId, master.id)
+                return@runCatching
+            }
+
+            if (!isCurrentPageForTab(tabId, master.pageUrl)) return@runCatching
+            val pair = DashManifestParser.selectCompatibleVideoAudioPair(
+                videoReps = parsed.videoReps,
+                audioReps = parsed.audioReps,
+                preferredQuality = "Best",
+                preferredLanguage = preferredLanguage
+            )
+            val bestVideo = pair.first
+            val bestAudio = pair.second
+            val res = bestVideo?.let { if (it.height > 0) "${it.height}p" else "" }.orEmpty()
+            val bw = (bestVideo?.bandwidth ?: 0L) + (bestAudio?.bandwidth ?: 0L)
+            val estSize = if (parsed.durationSeconds > 0.0 && bw > 0L) {
+                ((parsed.durationSeconds * bw) / 8.0).toLong()
+            } else master.sizeBytes
+
+            val audioLabels = parsed.audioReps.mapNotNull { it.language.takeIf(String::isNotBlank) }.distinct()
+            val meta = (tabMetadataMap[tabId] ?: PageMediaMetadata(pageTitle = tabPageTitleMap[tabId].orEmpty()))
+                .copy(manifestTitle = parsed.title)
+            val resolvedName = if (parsed.title.isNotBlank() || hasAdvancedMetadata(meta)) {
+                MediaMetadataResolver.resolveSmartFileName(
+                    url = master.url,
+                    metadata = meta,
+                    fallbackExt = "mp4",
+                    resolution = res
+                )
+            } else master.name
+
+            addOrUpdateItem(
+                tabId,
+                master.copy(
+                    name = resolvedName,
+                    resolution = res.ifBlank { master.resolution },
+                    bandwidth = bw.coerceAtLeast(master.bandwidth),
+                    sizeBytes = estSize,
+                    videoCodec = bestVideo?.codecs.orEmpty(),
+                    audioCodec = bestAudio?.codecs.orEmpty(),
+                    durationSec = parsed.durationSeconds,
+                    hasSeparateAudio = parsed.audioReps.isNotEmpty(),
+                    audioTracks = audioLabels,
+                    isLive = parsed.isDynamic,
+                    variantsCount = parsed.videoReps.size,
+                    detectionSource = DetectionSource.MANIFEST_VARIANT,
+                    confidenceScore = maxOf(master.confidenceScore, 92)
+                )
+            )
+        }
+    }
+
+    private fun removeCandidateById(tabId: String, id: String) {
+        val list = tabMediaMap[tabId] ?: return
+        var removed = false
+        synchronized(list) {
+            removed = list.removeAll { it.id == id }
+        }
+        if (removed) emitUpdate()
     }
 
     private fun addSubtitleForTab(tabId: String, track: SubtitleTrack) {
@@ -946,22 +1378,41 @@ class MediaExtractorEngine(
 
     private fun addOrUpdateItem(tabId: String, item: DetectedMediaItem) {
         if (!isCurrentPageForTab(tabId, item.pageUrl)) return
-        val enrichedBase = if (item.subtitles.isEmpty()) {
-            val subs = getSubtitlesForTab(tabId)
-            if (subs.isNotEmpty()) item.copy(subtitles = subs) else item
-        } else item
+        val itemWithSubAndCanon = item.let { base ->
+            val subs = if (base.subtitles.isEmpty()) getSubtitlesForTab(tabId) else base.subtitles
+            val canon = base.canonicalKey.ifBlank { MediaMetadataResolver.canonicalizeMediaUrl(base.url) }
+            base.copy(subtitles = subs, canonicalKey = canon, tabId = base.tabId.ifBlank { tabId })
+        }
         val list = tabMediaMap.getOrPut(tabId) { mutableListOf() }
         synchronized(list) {
-            val idx = list.indexOfFirst { it.id == enrichedBase.id || it.url == enrichedBase.url }
+            val idx = list.indexOfFirst { existing ->
+                existing.id == itemWithSubAndCanon.id ||
+                    existing.url == itemWithSubAndCanon.url ||
+                    MediaMetadataResolver.areDuplicates(existing, itemWithSubAndCanon)
+            }
             if (idx >= 0) {
                 val prev = list[idx]
-                list[idx] = enrichedBase.copy(
-                    isActiveStream = prev.isActiveStream || enrichedBase.isActiveStream,
-                    familyKey = enrichedBase.familyKey.ifBlank { prev.familyKey },
-                    frameUrl = enrichedBase.frameUrl.ifBlank { prev.frameUrl }
+                list[idx] = itemWithSubAndCanon.copy(
+                    id = prev.id,
+                    name = if (isGenericOrRandomFileName(itemWithSubAndCanon.name) && !isGenericOrRandomFileName(prev.name)) prev.name else itemWithSubAndCanon.name,
+                    sizeBytes = if (itemWithSubAndCanon.sizeBytes > 0L) itemWithSubAndCanon.sizeBytes else prev.sizeBytes,
+                    resolution = itemWithSubAndCanon.resolution.ifBlank { prev.resolution },
+                    bandwidth = maxOf(itemWithSubAndCanon.bandwidth, prev.bandwidth),
+                    isActiveStream = prev.isActiveStream || itemWithSubAndCanon.isActiveStream,
+                    familyKey = itemWithSubAndCanon.familyKey.ifBlank { prev.familyKey },
+                    frameUrl = itemWithSubAndCanon.frameUrl.ifBlank { prev.frameUrl },
+                    videoCodec = itemWithSubAndCanon.videoCodec.ifBlank { prev.videoCodec },
+                    audioCodec = itemWithSubAndCanon.audioCodec.ifBlank { prev.audioCodec },
+                    playerType = itemWithSubAndCanon.playerType.ifBlank { prev.playerType },
+                    confidenceScore = maxOf(prev.confidenceScore, itemWithSubAndCanon.confidenceScore),
+                    mseCorrelated = prev.mseCorrelated || itemWithSubAndCanon.mseCorrelated,
+                    durationSec = if (itemWithSubAndCanon.durationSec > 0.0) itemWithSubAndCanon.durationSec else prev.durationSec,
+                    audioTracks = if (itemWithSubAndCanon.audioTracks.isNotEmpty()) itemWithSubAndCanon.audioTracks else prev.audioTracks,
+                    hasSeparateAudio = prev.hasSeparateAudio || itemWithSubAndCanon.hasSeparateAudio,
+                    variantsCount = maxOf(prev.variantsCount, itemWithSubAndCanon.variantsCount)
                 )
             } else {
-                list.add(0, enrichedBase)
+                list.add(0, itemWithSubAndCanon)
             }
         }
         emitUpdate()
@@ -971,7 +1422,20 @@ class MediaExtractorEngine(
         _mediaByTab.value = tabMediaMap.mapValues { sortDetectedMedia(it.value.toList()) }
     }
 
+    private fun formatToExtension(format: String, category: MediaCategory): String {
+        val clean = format.substringBefore(' ').trim().lowercase(Locale.ROOT)
+        return when {
+            clean == "hls" || clean == "dash" -> "mp4"
+            clean.isNotBlank() && clean != "media" && clean != "audio" -> clean
+            category == MediaCategory.AUDIO -> "mp3"
+            category == MediaCategory.IMAGE -> "jpg"
+            else -> "mp4"
+        }
+    }
+
     companion object {
+        private const val TAG = "MediaExtractorEngine"
+
         private val VIDEO_EXTS = hashSetOf(
             ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".flv", ".3gp",
             ".wmv", ".m2ts", ".ts", ".ogv", ".mpeg", ".mpg"
@@ -979,8 +1443,10 @@ class MediaExtractorEngine(
         private val AUDIO_EXTS = hashSetOf(".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wav", ".wma")
         private val IMAGE_EXTS = hashSetOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
         private val OTHER_EXTS = hashSetOf(".zip", ".rar", ".7z", ".pdf", ".apk")
+        private val STATIC_NON_MEDIA_EXTENSIONS = hashSetOf(
+            "js", "mjs", "css", "html", "htm", "xhtml", "svg", "woff", "woff2", "ttf", "otf", "eot", "ico", "map"
+        )
 
-        private val HLS_SEG_REGEX = Regex(".*[-_/]\\d{1,5}\\.(ts|m4s)$")
         private val ILLEGAL_FILENAME_CHARS_REGEX = Regex("[\\\\/:*?\"<>|]")
         private val DISPOSITION_PARAM_REGEX = Regex("filename\\*?=(?:UTF-8''|\"?)([^\";\\r\\n]+)", RegexOption.IGNORE_CASE)
         private val HLS_URI_ATTR_REGEX = Regex("URI=\"([^\"]+)\"")
@@ -988,6 +1454,7 @@ class MediaExtractorEngine(
         private val HLS_NAME_ATTR_REGEX = Regex("NAME=\"([^\"]+)\"")
         private val HLS_RES_ATTR_REGEX = Regex("RESOLUTION=(\\d+x\\d+)")
         private val HLS_BW_ATTR_REGEX = Regex("BANDWIDTH=(\\d+)")
+        private val HLS_CODECS_ATTR_REGEX = Regex("CODECS=\"([^\"]+)\"")
         private val HLS_EXTINF_REGEX = Regex("#EXTINF:([0-9.]+)")
         private val PLAYLIST_EXT_REGEX = Regex("\\.(m3u8|mpd)$", RegexOption.IGNORE_CASE)
         private val WHITESPACE_REGEX = Regex("\\s+")
@@ -1034,18 +1501,18 @@ class MediaExtractorEngine(
             }
             return runCatching {
                 val uri = URI(clean)
-                val scheme = uri.scheme?.lowercase() ?: ""
-                val host = uri.host?.lowercase() ?: ""
+                val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
+                val host = uri.host?.lowercase(Locale.ROOT) ?: ""
                 val path = (uri.path ?: "").trimEnd('/')
                 "$scheme://$host$path"
-            }.getOrDefault(clean.substringBefore('?').lowercase())
+            }.getOrDefault(clean.substringBefore('?').lowercase(Locale.ROOT))
         }
 
         private fun isSameFrameOrigin(frameKey: String, candidateKeys: Set<String>): Boolean {
-            val host = runCatching { URI(frameKey).host?.lowercase().orEmpty() }.getOrDefault("")
+            val host = runCatching { URI(frameKey).host?.lowercase(Locale.ROOT).orEmpty() }.getOrDefault("")
             if (host.isBlank()) return false
             return candidateKeys.any { cand ->
-                runCatching { URI(cand).host?.lowercase() == host }.getOrDefault(false)
+                runCatching { URI(cand).host?.lowercase(Locale.ROOT) == host }.getOrDefault(false)
             }
         }
 
@@ -1053,7 +1520,7 @@ class MediaExtractorEngine(
             if (raw.isEmpty()) return emptyMap()
             return buildMap {
                 raw.forEach { (k, v) ->
-                    val lower = k.trim().lowercase()
+                    val lower = k.trim().lowercase(Locale.ROOT)
                     if (v.isNotBlank() && lower !in UNSAFE_REPLAY_HEADERS && !lower.startsWith("sec-fetch-")) {
                         put(k.trim(), v.trim())
                     }
@@ -1064,55 +1531,32 @@ class MediaExtractorEngine(
         fun mediaFamilyKey(url: String): String {
             return runCatching {
                 val uri = URI(url)
-                val host = uri.host?.lowercase().orEmpty()
+                val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
                 val rawPath = (uri.path ?: "").trimEnd('/')
-                val lowerPath = rawPath.lowercase()
+                val lowerPath = rawPath.lowercase(Locale.ROOT)
                 val isPlaylist = lowerPath.endsWith(".m3u8") || lowerPath.endsWith(".mpd") ||
-                    url.lowercase().contains(".m3u8?") || url.lowercase().contains(".mpd?")
+                    url.lowercase(Locale.ROOT).contains(".m3u8?") || url.lowercase(Locale.ROOT).contains(".mpd?")
                 val segments = rawPath.split('/').filter { it.isNotBlank() }
                 if (segments.isEmpty()) return@runCatching host
                 if (isPlaylist) {
                     val dirSegments = segments.dropLast(1).filterNot { QUALITY_DIR_SEGMENT_REGEX.matches(it) }
-                    val leafStem = segments.last().substringBeforeLast('.').replace(QUALITY_TAG_SUFFIX_REGEX, "").lowercase()
+                    val leafStem = segments.last().substringBeforeLast('.').replace(QUALITY_TAG_SUFFIX_REGEX, "").lowercase(Locale.ROOT)
                     val isGenericLeaf = GENERIC_STEM_REGEX.matches(leafStem) || leafStem.isBlank()
                     val suffix = if (isGenericLeaf) "" else "/$leafStem"
-                    "$host/${dirSegments.joinToString("/")}$suffix".lowercase()
+                    "$host/${dirSegments.joinToString("/")}$suffix".lowercase(Locale.ROOT)
                 } else {
                     val dirSegments = segments.dropLast(1).filterNot { QUALITY_DIR_SEGMENT_REGEX.matches(it) }
-                    val stem = segments.last().substringBeforeLast('.').replace(QUALITY_TAG_SUFFIX_REGEX, "").lowercase()
-                    "$host/${dirSegments.joinToString("/")}/$stem".lowercase()
+                    val stem = segments.last().substringBeforeLast('.').replace(QUALITY_TAG_SUFFIX_REGEX, "").lowercase(Locale.ROOT)
+                    "$host/${dirSegments.joinToString("/")}/$stem".lowercase(Locale.ROOT)
                 }
-            }.getOrDefault(url.substringBefore('?').lowercase())
+            }.getOrDefault(url.substringBefore('?').lowercase(Locale.ROOT))
         }
 
-        fun parseContentDispositionFileName(headerVal: String?): String? {
-            if (headerVal.isNullOrBlank()) return null
-            val match = DISPOSITION_PARAM_REGEX.find(headerVal) ?: return null
-            val raw = match.groupValues.getOrNull(1)?.trim('"', '\'', ' ') ?: return null
-            val decoded = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
-            return decoded.substringAfterLast('/').trim().takeIf { it.isNotBlank() }
-        }
+        fun parseContentDispositionFileName(headerVal: String?): String? =
+            MediaMetadataResolver.parseContentDispositionFileName(headerVal)
 
-        fun isGenericOrRandomFileName(fileName: String): Boolean {
-            val baseRaw = fileName.trim().substringAfterLast('/').substringBefore('?')
-            if (baseRaw.isBlank()) return true
-            val stemNoExt = baseRaw.substringBeforeLast('.').trim()
-            val coreStem = stemNoExt.replace(QUALITY_TAG_SUFFIX_REGEX, "").trim('_', '-', '.', ' ')
-            if (coreStem.isBlank()) return true
-            if (GENERIC_STEM_REGEX.matches(coreStem)) return true
-            if (PURE_DIGITS_REGEX.matches(coreStem)) return true
-            if (UUID_REGEX.matches(coreStem)) return true
-            if (HEX_HASH_REGEX.matches(coreStem) && coreStem.any { it.isDigit() }) return true
-            // Dense opaque CDN token (12+ chars, no spaces, has digits, mixed case/no clear word boundaries)
-            if (coreStem.length >= 12 && !coreStem.contains(' ') && !coreStem.contains('.') && !coreStem.contains('-')) {
-                val digitCount = coreStem.count { it.isDigit() }
-                val hasUpperAndLower = coreStem.any { it.isUpperCase() } && coreStem.any { it.isLowerCase() }
-                if ((hasUpperAndLower && digitCount >= 3 && !coreStem.contains('_')) || digitCount >= coreStem.length / 2) {
-                    return true
-                }
-            }
-            return false
-        }
+        fun isGenericOrRandomFileName(fileName: String): Boolean =
+            MediaMetadataResolver.isGenericOrRandomFileName(fileName)
 
         fun cleanPageTitle(rawTitle: String): String {
             val trimmed = rawTitle.replace(WHITESPACE_REGEX, " ").trim()
@@ -1128,7 +1572,7 @@ class MediaExtractorEngine(
                 .replace(MULTI_SPACE_REGEX, " ")
                 .trim(' ', '-', '_', '.')
             if (cleaned.length < 3) return ""
-            if (cleaned.lowercase() in GENERIC_PAGE_TITLES) return ""
+            if (cleaned.lowercase(Locale.ROOT) in GENERIC_PAGE_TITLES) return ""
             return cleaned.take(56)
         }
 
@@ -1139,7 +1583,7 @@ class MediaExtractorEngine(
             for (seg in segments.asReversed()) {
                 val decoded = runCatching { java.net.URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
                 val noExt = decoded.replace(PAGE_EXT_REGEX, "").trim()
-                val lower = noExt.lowercase()
+                val lower = noExt.lowercase(Locale.ROOT)
                 if (lower.isBlank() || lower in GENERIC_URL_SEGMENTS || lower.length <= 2) continue
                 if (PURE_DIGITS_REGEX.matches(lower) || HEX_HASH_REGEX.matches(lower)) continue
                 val words = noExt
@@ -1167,9 +1611,9 @@ class MediaExtractorEngine(
             quality: String = "",
             dispositionName: String? = null
         ): String {
-            val ext = when (format.uppercase()) {
+            val ext = when (format.uppercase(Locale.ROOT)) {
                 "HLS", "DASH" -> "mp4"
-                else -> format.substringBefore(' ').lowercase().ifBlank { "mp4" }
+                else -> format.substringBefore(' ').lowercase(Locale.ROOT).ifBlank { "mp4" }
             }
             val cleanQuality = quality.trim().takeIf {
                 it.isNotBlank() && !it.equals("Stream", ignoreCase = true)
@@ -1188,18 +1632,16 @@ class MediaExtractorEngine(
                 return "${withQual.take(76)}.$finalExt"
             }
 
-            // 1. Preserve genuine Content-Disposition filename if present
             if (!dispositionName.isNullOrBlank() && !isGenericOrRandomFileName(dispositionName)) {
                 return withQualityAndSanitize(dispositionName, format == "HLS" || format == "DASH")
             }
 
-            // 2. Check query/path filename from mediaUrl — preserve it when it is genuinely descriptive
             val fromQuery = runCatching {
                 val q = URI(mediaUrl).rawQuery ?: return@runCatching null
                 for (pair in q.split('&')) {
                     val eq = pair.indexOf('=')
                     if (eq <= 0) continue
-                    if (pair.substring(0, eq).lowercase() !in QUERY_FILE_KEYS) continue
+                    if (pair.substring(0, eq).lowercase(Locale.ROOT) !in QUERY_FILE_KEYS) continue
                     val rawVal = java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim()
                     val dispMatch = DISPOSITION_PARAM_REGEX.find(rawVal)
                     val cand = (dispMatch?.groupValues?.getOrNull(1) ?: rawVal).substringAfterLast('/').trim('"', '\'', ' ')
@@ -1219,7 +1661,6 @@ class MediaExtractorEngine(
                 return withQualityAndSanitize(urlFile, format == "HLS" || format == "DASH")
             }
 
-            // 3. Generic/random filename (index, master, playlist, stream1a, hash) -> derive from page URL slug + metadata/title + quality
             val fromPageSlug = extractReadableTitleFromUrl(pageUrl)
             val fromTitle = cleanPageTitle(titleHint)
             val chosenBase = when {
@@ -1252,8 +1693,8 @@ class MediaExtractorEngine(
             }
             return runCatching {
                 val uri = URI(clean)
-                val scheme = uri.scheme?.lowercase() ?: ""
-                val host = uri.host?.lowercase() ?: ""
+                val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: ""
+                val host = uri.host?.lowercase(Locale.ROOT) ?: ""
                 val path = (uri.path ?: "").let { if (it == "/") "" else it }
                 val query = uri.rawQuery?.let { "?$it" } ?: ""
                 "$scheme://$host$path$query"
@@ -1279,6 +1720,9 @@ class MediaExtractorEngine(
                 }
                 if (a.bandwidth != b.bandwidth) {
                     return@sortedWith b.bandwidth.compareTo(a.bandwidth)
+                }
+                if (a.confidenceScore != b.confidenceScore) {
+                    return@sortedWith b.confidenceScore.compareTo(a.confidenceScore)
                 }
                 val cmpKnown = bSize.compareTo(aSize)
                 if (cmpKnown != 0) return@sortedWith cmpKnown

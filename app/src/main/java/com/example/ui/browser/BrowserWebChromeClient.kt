@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
@@ -17,12 +18,14 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import com.example.browser.BlockVerdict
+import com.example.browser.BrowserProtectionPolicy
 import com.example.browser.NavigationInitiation
 import com.example.browser.RedirectAction
 import com.example.browser.RedirectNavigationContext
+import com.example.browser.ShieldBlockCategory
 import com.example.data.preferences.PopupPolicy
 import com.example.data.preferences.ProtectionMode
+import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.UdmSettings
 import com.example.ui.BrowserTab
 import com.example.ui.UdmViewModel
@@ -46,18 +49,30 @@ internal fun createUdmWebChromeClient(
 
     override fun onProgressChanged(view: WebView?, newProgress: Int) {
         viewModel.updateTab(tabId) {
-            it.copy(
-                loadProgress = newProgress,
-                isLoading = newProgress < 100,
-                canGoBack = view?.canGoBack() ?: it.canGoBack,
-                canGoForward = view?.canGoForward() ?: it.canGoForward
-            )
+            if (it.pageError != null) {
+                it.copy(
+                    loadProgress = 0,
+                    isLoading = false,
+                    slowLoading = false,
+                    canGoBack = view?.canGoBack() ?: it.canGoBack,
+                    canGoForward = view?.canGoForward() ?: it.canGoForward
+                )
+            } else {
+                it.copy(
+                    loadProgress = newProgress,
+                    isLoading = newProgress < 100,
+                    slowLoading = if (newProgress >= 90) false else it.slowLoading,
+                    canGoBack = view?.canGoBack() ?: it.canGoBack,
+                    canGoForward = view?.canGoForward() ?: it.canGoForward
+                )
+            }
         }
     }
 
     override fun onReceivedTitle(view: WebView?, title: String?) {
         if (!title.isNullOrBlank()) {
             val t = latestTab()
+            if (t.pageError != null) return
             viewModel.updateTab(tabId) { it.copy(title = title) }
             val mainUrl = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() }
                 ?: t.url
@@ -70,13 +85,44 @@ internal fun createUdmWebChromeClient(
 
     override fun onPermissionRequest(request: PermissionRequest?) {
         if (request == null) return
-        val protectedMedia = request.resources?.filter {
-            it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
-        }.orEmpty()
-        if (protectedMedia.isNotEmpty()) {
-            request.grant(protectedMedia.toTypedArray())
+        val resources = request.resources.orEmpty()
+        val protectedMedia = resources.filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }
+        val needsCam = resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+        val needsMic = resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+        if (!needsCam && !needsMic) {
+            if (protectedMedia.isNotEmpty()) {
+                request.grant(protectedMedia.toTypedArray())
+            } else {
+                request.deny()
+            }
+            return
+        }
+        val origin = request.origin?.toString()?.takeIf { it.isNotBlank() } ?: latestTab().url
+        val cb = latestViewTagOrNull()
+        if (cb != null) {
+            cb.onSitePermissionPrompt(
+                PendingSitePermission.MediaCapture(
+                    origin = origin,
+                    request = request,
+                    needsCamera = needsCam,
+                    needsMic = needsMic
+                )
+            )
         } else {
             request.deny()
+        }
+    }
+
+    override fun onGeolocationPermissionsShowPrompt(
+        origin: String?,
+        callback: GeolocationPermissions.Callback?
+    ) {
+        if (callback == null) return
+        val cb = latestViewTagOrNull()
+        if (cb != null && !origin.isNullOrBlank()) {
+            cb.onSitePermissionPrompt(PendingSitePermission.Geolocation(origin = origin, callback = callback))
+        } else {
+            callback.invoke(origin, false, false)
         }
     }
 
@@ -89,7 +135,9 @@ internal fun createUdmWebChromeClient(
     ): Boolean {
         val t = latestTab()
         val s = latestSettings()
-        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val effective = viewModel.resolveSiteProtection(t)
+        val baseLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val enabledLists = BrowserProtectionPolicy.filterEnabledListsForSite(baseLists, effective)
         val hit = view?.hitTestResult
         val nativeAnchorUrl = if (hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE) {
             hit.extra?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
@@ -98,7 +146,7 @@ internal fun createUdmWebChromeClient(
         fun handleResolvedPopupTarget(target: String) {
             val searchUnwrapped = viewModel.adBlockEngine.unwrapSearchClickUrl(target)
             val baseTarget = searchUnwrapped ?: target
-            val cleanTarget = if (s.adBlocking && !t.disableAdblockOnSite) {
+            val cleanTarget = if (!effective.allProtectionsDisabled && effective.trackerBlocking) {
                 viewModel.adBlockEngine.stripTrackingParams(baseTarget, enabledLists)
             } else {
                 baseTarget
@@ -112,11 +160,11 @@ internal fun createUdmWebChromeClient(
             }
 
             val isFromSearch = viewModel.adBlockEngine.isSearchEngineHost(t.url)
-            val siteExempt = isSiteShieldExempt(viewModel, t.url, s, t)
+            val siteExempt = effective.allProtectionsDisabled || !effective.popupBlocking
             val age = System.currentTimeMillis() - tapTargetState.ts
             val isFreshTap = age in 0..1600L
 
-            val unwrapped = if (!siteExempt) {
+            val unwrapped = if (!siteExempt && effective.redirectBlocking) {
                 viewModel.adBlockEngine.unwrapRedirectTarget(cleanTarget, enabledLists)
             } else null
             val resolvedTarget = unwrapped ?: cleanTarget
@@ -135,22 +183,22 @@ internal fun createUdmWebChromeClient(
                     tapType = if (isFreshTap) tapTargetState.tapType else "",
                     inSearchGrace = isFromSearch || searchUnwrapped != null || viewModel.isWithinSearchGrace(tabId)
                 ),
-                redirectMode = s.redirectProtectionMode,
+                redirectMode = if (effective.redirectBlocking) s.redirectProtectionMode else RedirectProtectionMode.DISABLED,
                 adProtectionMode = s.protectionMode,
-                adBlockingEnabled = s.adBlocking,
-                siteDisabled = t.disableAdblockOnSite,
+                adBlockingEnabled = effective.adBlocking,
+                siteDisabled = siteExempt,
                 allowedSites = s.allowedSites,
                 allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
                 blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
                 allowedRedirectDomains = s.allowedRedirectDomains,
                 blockedRedirectDomains = s.blockedRedirectDomains,
-                popupPolicy = s.popupPolicy,
+                popupPolicy = if (effective.popupBlocking) s.popupPolicy else PopupPolicy.ALWAYS_ALLOW,
                 enabledLists = enabledLists
             )
             when (decision.action) {
                 RedirectAction.BLOCK -> {
                     viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, decision.resolvedUrl)
-                    viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                    viewModel.recordShieldBlock(ShieldBlockCategory.POPUP, tabId, t.url, decision.resolvedUrl)
                 }
                 RedirectAction.CONFIRM -> {
                     viewModel.requestRedirectPermission(
@@ -189,8 +237,8 @@ internal fun createUdmWebChromeClient(
             )
         if (transport != null && allowTransportProbe) {
             val probeWebView = WebView(wrappedContext).apply {
+                visibility = View.GONE
                 setWillNotDraw(true)
-                setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                 this.settings.javaScriptEnabled = isFromSearch || isUserGesture
                 this.settings.javaScriptCanOpenWindowsAutomatically = false
                 this.settings.domStorageEnabled = false
@@ -286,7 +334,7 @@ internal fun createUdmWebChromeClient(
             return true
         }
 
-        viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+        viewModel.recordShieldBlock(ShieldBlockCategory.POPUP, tabId, t.url, null)
         return true
     }
 

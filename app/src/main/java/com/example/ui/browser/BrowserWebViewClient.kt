@@ -3,6 +3,8 @@ package com.example.ui.browser
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.http.SslError
 import android.webkit.CookieManager
@@ -16,15 +18,21 @@ import android.webkit.WebViewClient
 import androidx.webkit.WebViewFeature
 import com.example.browser.AdBlockEngine
 import com.example.browser.BlockVerdict
+import com.example.browser.BrowserPageError
+import com.example.browser.BrowserProtectionPolicy
 import com.example.browser.MediaExtractorEngine
 import com.example.browser.NavigationInitiation
 import com.example.browser.RedirectAction
 import com.example.browser.RedirectNavigationContext
 import com.example.browser.ResourceType
+import com.example.browser.ShieldBlockCategory
+import com.example.data.preferences.PopupPolicy
+import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.UdmSettings
 import com.example.ui.BrowserTab
 import com.example.ui.UdmViewModel
 import java.io.ByteArrayInputStream
+import java.text.DateFormat
 
 private val EMPTY_BYTES = ByteArray(0)
 private val EMPTY_JS_BYTES = "/* */".toByteArray(Charsets.UTF_8)
@@ -116,40 +124,90 @@ internal fun createUdmWebViewClient(
             viewModel.adBlockEngine.isCompatProtectedUrl(url) ||
             viewModel.adBlockEngine.isSearchEngineHost(url)
 
+    private fun isDeviceOffline(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return true
+        val caps = cm.getNetworkCapabilities(network) ?: return true
+        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun classifyWebError(url: String, errorCode: Int, description: String): BrowserPageError {
+        val offline = isDeviceOffline()
+        return when {
+            offline -> BrowserPageError.NoInternet(url = url, errorCode = errorCode)
+            errorCode == ERROR_HOST_LOOKUP -> BrowserPageError.DnsFailure(url = url, errorCode = errorCode)
+            errorCode == ERROR_TIMEOUT -> BrowserPageError.Timeout(url = url, errorCode = errorCode)
+            errorCode == ERROR_UNSUPPORTED_SCHEME ||
+                errorCode == ERROR_BAD_URL ||
+                errorCode == ERROR_FILE_NOT_FOUND -> BrowserPageError.InvalidUrl(url = url, errorCode = errorCode)
+            else -> BrowserPageError.ConnectionFailed(
+                url = url,
+                errorCode = errorCode,
+                detail = description.takeIf { it.isNotBlank() }.orEmpty()
+            )
+        }
+    }
+
+    private fun mapSslErrorReason(primaryError: Int): String = when (primaryError) {
+        SslError.SSL_EXPIRED -> "The site's security certificate has expired."
+        SslError.SSL_NOTYETVALID -> "The site's security certificate is not yet valid."
+        SslError.SSL_IDMISMATCH -> "The certificate does not match the website address."
+        SslError.SSL_UNTRUSTED -> "The certificate authority that issued this certificate is not trusted."
+        SslError.SSL_DATE_INVALID -> "The certificate validity dates are invalid."
+        else -> "The site failed SSL/TLS certificate verification."
+    }
+
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
         val safeUrl = url ?: return
+        if (safeUrl.startsWith("chrome-error://", ignoreCase = true) || safeUrl == "about:blank") return
         val cb = view?.tag as? WebViewUiCallbacks
         cb?.currentMainUrl = safeUrl
         cb?.lastLegacyInjectedUrl = ""
+        cb?.lastCosmeticInjectedKey = ""
+        cb?.lastAntiAdblockCheckKey = ""
         viewModel.mediaExtractor.onPageNavigated(tabId, safeUrl)
         if (System.currentTimeMillis() - tapTargetState.ts > 1600L) {
             tapTargetState.clear()
         }
         val t = latestTab()
         val s = latestSettings()
-        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        if (t.incognito) {
+            viewModel.recordIncognitoOrigin(safeUrl)
+        }
+        val effective = viewModel.resolveSiteProtection(t, safeUrl)
+        view?.let { wv ->
+            runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !t.incognito && effective.thirdPartyCookies) }
+        }
+        val baseLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val enabledLists = BrowserProtectionPolicy.filterEnabledListsForSite(baseLists, effective)
         if (viewModel.adBlockEngine.isSearchClickRedirect(safeUrl)) {
             viewModel.markSearchTransitionGrace(tabId, 10_000L)
         }
+        val pinnedHost = BrowserProtectionPolicy.normalizeHost(safeUrl)
+        val desktopForSite = s.perSiteDesktopMode[pinnedHost] ?: t.desktopSite
         viewModel.updateTab(tabId) {
             it.copy(
                 url = safeUrl,
                 subtitle = safeUrl,
+                desktopSite = desktopForSite,
                 isLoading = true,
+                pageError = null,
+                slowLoading = false,
+                antiAdblockMessage = null,
                 canGoBack = view?.canGoBack() ?: false,
                 canGoForward = view?.canGoForward() ?: false
             )
         }
         if (!hasDocStartScript) {
-            if (!shouldSkipRuntimeShield(safeUrl, s, t)) {
-                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
-                    enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+            if (!shouldSkipRuntimeShield(safeUrl, s, t) && !effective.allProtectionsDisabled) {
+                if (effective.adBlocking && (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                        enabledLists.contains(AdBlockEngine.LIST_EASYLIST))
                 ) {
                     view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
                 }
-                if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
-                    enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
+                if (effective.trackerBlocking && (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
+                        enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY))
                 ) {
                     view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
                 }
@@ -165,21 +223,31 @@ internal fun createUdmWebViewClient(
     override fun onPageCommitVisible(view: WebView?, url: String?) {
         super.onPageCommitVisible(view, url)
         val cb = view?.tag as? WebViewUiCallbacks
-        if (!url.isNullOrBlank()) {
+        if (!url.isNullOrBlank() && !url.startsWith("chrome-error://", true)) {
             cb?.currentMainUrl = url
         }
-        val safeUrl = url ?: cb?.currentMainUrl ?: latestTab().url
+        val safeUrl = url?.takeIf { !it.startsWith("chrome-error://", true) } ?: cb?.currentMainUrl ?: latestTab().url
         val t = latestTab()
+        if (t.pageError != null) return
         val s = latestSettings()
-        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
-        if (!shouldSkipRuntimeShield(safeUrl, s, t) && safeUrl.isNotBlank()) {
+        val effective = viewModel.resolveSiteProtection(t, safeUrl)
+        val baseLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val enabledLists = BrowserProtectionPolicy.filterEnabledListsForSite(baseLists, effective)
+        if (!shouldSkipRuntimeShield(safeUrl, s, t) && !effective.allProtectionsDisabled && safeUrl.isNotBlank()) {
             val pageHost = viewModel.adBlockEngine.extractHost(safeUrl)
-            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
-                enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+            if (effective.adBlocking && !hasDocStartScript &&
+                (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) || enabledLists.contains(AdBlockEngine.LIST_EASYLIST))
             ) {
-                if (!hasDocStartScript) {
-                    view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
-                }
+                view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
+            }
+            val cosmeticKey = "$safeUrl|${effective.cosmeticFiltering}|${effective.isTemporarilyAllowed}"
+            if (effective.cosmeticFiltering &&
+                cb?.lastCosmeticInjectedKey != cosmeticKey &&
+                (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                    enabledLists.contains(AdBlockEngine.LIST_EASYLIST) ||
+                    enabledLists.contains(AdBlockEngine.LIST_ADGUARD_MOBILE))
+            ) {
+                cb?.lastCosmeticInjectedKey = cosmeticKey
                 view?.evaluateJavascript(
                     viewModel.adBlockEngine.buildCosmeticScript(pageHost, enabledLists, s.protectionMode),
                     null
@@ -203,13 +271,28 @@ internal fun createUdmWebViewClient(
         val cb = view?.tag as? WebViewUiCallbacks
         cb?.onLoadFinished?.invoke()
         val safeUrl = url ?: return
+        if (safeUrl.startsWith("chrome-error://", true) || safeUrl == "about:blank") return
+        val t = latestTab()
+        if (t.pageError != null && (t.pageError.url.isBlank() || t.pageError.url == safeUrl)) {
+            viewModel.updateTab(tabId) {
+                it.copy(
+                    isLoading = false,
+                    loadProgress = 0,
+                    slowLoading = false,
+                    canGoBack = view?.canGoBack() ?: it.canGoBack,
+                    canGoForward = view?.canGoForward() ?: it.canGoForward
+                )
+            }
+            return
+        }
         cb?.currentMainUrl = safeUrl
         viewModel.mediaExtractor.onPageNavigated(tabId, safeUrl)
         val pageTitle = view?.title?.takeIf { it.isNotBlank() } ?: safeUrl
         viewModel.mediaExtractor.onPageTitleUpdated(tabId, safeUrl, pageTitle)
-        val t = latestTab()
         val s = latestSettings()
-        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val effective = viewModel.resolveSiteProtection(t, safeUrl)
+        val baseLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val enabledLists = BrowserProtectionPolicy.filterEnabledListsForSite(baseLists, effective)
         viewModel.updateTab(tabId) {
             it.copy(
                 url = safeUrl,
@@ -217,6 +300,7 @@ internal fun createUdmWebViewClient(
                 subtitle = safeUrl,
                 isLoading = false,
                 loadProgress = 100,
+                slowLoading = false,
                 canGoBack = view?.canGoBack() ?: false,
                 canGoForward = view?.canGoForward() ?: false
             )
@@ -228,12 +312,17 @@ internal fun createUdmWebViewClient(
             viewModel.clearSearchTransitionGrace(tabId)
         }
 
-        val skipRuntimeShield = shouldSkipRuntimeShield(safeUrl, s, t)
-        if (!skipRuntimeShield) {
+        val skipRuntimeShield = shouldSkipRuntimeShield(safeUrl, s, t) || effective.allProtectionsDisabled
+        if (!skipRuntimeShield && effective.cosmeticFiltering) {
             val pageHost = viewModel.adBlockEngine.extractHost(safeUrl)
-            if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
-                enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+            val cosmeticKey = "$safeUrl|${effective.cosmeticFiltering}|${effective.isTemporarilyAllowed}"
+            if (cb?.lastCosmeticInjectedKey == cosmeticKey) {
+                view?.evaluateJavascript("window.__udmSweepAdSpaces && window.__udmSweepAdSpaces();", null)
+            } else if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                enabledLists.contains(AdBlockEngine.LIST_EASYLIST) ||
+                enabledLists.contains(AdBlockEngine.LIST_ADGUARD_MOBILE)
             ) {
+                cb?.lastCosmeticInjectedKey = cosmeticKey
                 view?.evaluateJavascript(
                     viewModel.adBlockEngine.buildCosmeticScript(pageHost, enabledLists, s.protectionMode),
                     null
@@ -248,13 +337,13 @@ internal fun createUdmWebViewClient(
         if (!hasDocStartScript && cb?.lastLegacyInjectedUrl != safeUrl) {
             cb?.lastLegacyInjectedUrl = safeUrl
             if (!skipRuntimeShield) {
-                if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
-                    enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
+                if (effective.adBlocking && (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
+                        enabledLists.contains(AdBlockEngine.LIST_EASYLIST))
                 ) {
                     view?.evaluateJavascript(AdBlockEngine.EARLY_SHIELD_JS, null)
                 }
-                if (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
-                    enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
+                if (effective.trackerBlocking && (enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) ||
+                        enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY))
                 ) {
                     view?.evaluateJavascript(AdBlockEngine.PRIVACY_SHIELD_JS, null)
                 }
@@ -264,6 +353,16 @@ internal fun createUdmWebViewClient(
             }
             view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
             view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
+        }
+        if (!skipRuntimeShield && effective.adBlocking && !effective.isTemporarilyAllowed &&
+            cb?.lastAntiAdblockCheckKey != safeUrl
+        ) {
+            cb?.lastAntiAdblockCheckKey = safeUrl
+            view?.postDelayed({
+                if (view.url == safeUrl) {
+                    view.evaluateJavascript(AdBlockEngine.ANTI_ADBLOCK_DETECT_JS, null)
+                }
+            }, 650L)
         }
     }
 
@@ -283,15 +382,17 @@ internal fun createUdmWebViewClient(
             else -> liveMainUrl
         }
         val pageHost = viewModel.adBlockEngine.extractHost(pageUrl)
-        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val effective = viewModel.resolveSiteProtection(t, pageUrl)
+        val baseLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val enabledLists = BrowserProtectionPolicy.filterEnabledListsForSite(baseLists, effective)
         val resType = AdBlockEngine.inferResourceType(reqUrl, request.requestHeaders, request.isForMainFrame)
 
         if (!request.isForMainFrame) {
             val verdict = viewModel.adBlockEngine.evaluateRequest(
                 requestUrl = reqUrl,
                 pageHost = pageHost,
-                adBlockingEnabled = s.adBlocking,
-                siteDisabled = t.disableAdblockOnSite,
+                adBlockingEnabled = effective.adBlocking || effective.trackerBlocking,
+                siteDisabled = effective.allProtectionsDisabled,
                 allowedSites = s.allowedSites,
                 enabledLists = enabledLists,
                 isMainFrame = false,
@@ -299,7 +400,7 @@ internal fun createUdmWebViewClient(
                 protectionMode = s.protectionMode
             )
             if (verdict != BlockVerdict.ALLOW) {
-                viewModel.recordShieldBlock(verdict)
+                viewModel.recordShieldVerdict(verdict, tabId, pageUrl, reqUrl)
                 val lowerReq = reqUrl.lowercase()
                 if (lowerReq.contains("imasdk.googleapis.com") || lowerReq.contains("ima3.js")) {
                     return WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(IMA_STUB_BYTES))
@@ -328,7 +429,7 @@ internal fun createUdmWebViewClient(
             }
         }
 
-        if (isMediaOrStreamUrlForCookies(reqUrl)) {
+        if (isCandidateApiOrMediaRequest(reqUrl, request.requestHeaders, resType)) {
             val reqReferer = request.requestHeaders?.entries
                 ?.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
                 ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
@@ -341,6 +442,19 @@ internal fun createUdmWebViewClient(
                 },
                 fallbackReferer = effectiveRef
             )
+            val acceptMime = request.requestHeaders?.entries
+                ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value?.lowercase().orEmpty()
+            val hasExplicitMediaSignal = resType == ResourceType.MEDIA ||
+                request.requestHeaders?.keys?.any { it.equals("Range", ignoreCase = true) } == true ||
+                acceptMime.contains("video/") ||
+                acceptMime.contains("audio/") ||
+                acceptMime.contains("mpegurl") ||
+                acceptMime.contains("dash+xml")
+            val mimeHint = when {
+                acceptMime.startsWith("video/") -> acceptMime.substringBefore(',').substringBefore(';').trim()
+                acceptMime.startsWith("audio/") -> acceptMime.substringBefore(',').substringBefore(';').trim()
+                else -> ""
+            }
             viewModel.mediaExtractor.inspectNetworkRequest(
                 tabId = tabId,
                 url = reqUrl,
@@ -349,7 +463,9 @@ internal fun createUdmWebViewClient(
                 searchSources = s.searchSources,
                 subtitlesEnabled = s.subtitlesEnabled,
                 frameUrl = reqReferer.orEmpty(),
-                preferredSubtitleLang = s.subtitlesLanguage
+                preferredSubtitleLang = s.subtitlesLanguage,
+                resourceMimeHint = mimeHint,
+                allowExtensionlessProbe = hasExplicitMediaSignal
             )
         }
         return super.shouldInterceptRequest(view, request)
@@ -405,15 +521,19 @@ internal fun createUdmWebViewClient(
         val alreadyAllowed = (navLoopGuard.lastAllowedMainUrl == newUrl ||
             (dstBase.isNotBlank() && navLoopGuard.lastAllowedBase == dstBase)) &&
             (now - navLoopGuard.lastAllowedTs) < 12_000L
+        val effective = viewModel.resolveSiteProtection(t, prevUrl)
         val isCrossDomainChange = srcHost != null && dstHost != null &&
             viewModel.adBlockEngine.extractBaseDomain(srcHost) != dstBase
         if (isCrossDomainChange &&
+            effective.redirectBlocking &&
+            !effective.allProtectionsDisabled &&
             !alreadyAllowed &&
             !viewModel.isWithinSearchGrace(tabId) &&
             !viewModel.isWithinUserHistoryNav(tabId) &&
             !viewModel.redirectProtectionEngine.consumeOneTimeApproval(tabId, newUrl)
         ) {
-            val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+            val baseLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+            val enabledLists = BrowserProtectionPolicy.filterEnabledListsForSite(baseLists, effective)
             val decision = viewModel.redirectProtectionEngine.evaluate(
                 context = RedirectNavigationContext(
                     tabId = tabId,
@@ -429,19 +549,19 @@ internal fun createUdmWebViewClient(
                 ),
                 redirectMode = s.redirectProtectionMode,
                 adProtectionMode = s.protectionMode,
-                adBlockingEnabled = s.adBlocking,
-                siteDisabled = t.disableAdblockOnSite,
+                adBlockingEnabled = effective.adBlocking,
+                siteDisabled = effective.allProtectionsDisabled,
                 allowedSites = s.allowedSites,
                 allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
                 blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
                 allowedRedirectDomains = s.allowedRedirectDomains,
                 blockedRedirectDomains = s.blockedRedirectDomains,
-                popupPolicy = s.popupPolicy,
+                popupPolicy = if (effective.popupBlocking) s.popupPolicy else PopupPolicy.ALWAYS_ALLOW,
                 enabledLists = enabledLists
             )
             if (decision.action == RedirectAction.BLOCK) {
                 viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, decision.resolvedUrl)
-                viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                viewModel.recordShieldBlock(ShieldBlockCategory.REDIRECT, tabId, prevUrl, decision.resolvedUrl)
                 if (view?.canGoBack() == true) {
                     viewModel.markUserInitiatedHistoryNav(tabId)
                     view.goBack()
@@ -471,6 +591,7 @@ internal fun createUdmWebViewClient(
             it.copy(
                 url = newUrl,
                 subtitle = newUrl,
+                pageError = null,
                 canGoBack = view?.canGoBack() ?: it.canGoBack,
                 canGoForward = view?.canGoForward() ?: it.canGoForward
             )
@@ -519,14 +640,16 @@ internal fun createUdmWebViewClient(
             }
             return true
         }
-        val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val effective = viewModel.resolveSiteProtection(t)
+        val baseLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+        val enabledLists = BrowserProtectionPolicy.filterEnabledListsForSite(baseLists, effective)
 
         if (!request.isForMainFrame) {
             val subVerdict = viewModel.adBlockEngine.evaluateRequest(
                 requestUrl = targetUrl,
                 pageHost = viewModel.adBlockEngine.extractHost(t.url),
-                adBlockingEnabled = s.adBlocking,
-                siteDisabled = t.disableAdblockOnSite,
+                adBlockingEnabled = effective.adBlocking || effective.trackerBlocking,
+                siteDisabled = effective.allProtectionsDisabled,
                 allowedSites = s.allowedSites,
                 enabledLists = enabledLists,
                 isMainFrame = false,
@@ -534,7 +657,7 @@ internal fun createUdmWebViewClient(
                 protectionMode = s.protectionMode
             )
             if (subVerdict != BlockVerdict.ALLOW) {
-                viewModel.recordShieldBlock(subVerdict)
+                viewModel.recordShieldVerdict(subVerdict, tabId, t.url, targetUrl)
                 return true
             }
             return false
@@ -554,7 +677,7 @@ internal fun createUdmWebViewClient(
         if (searchUnwrapped != null) {
             tapTargetState.clear()
             viewModel.markSearchTransitionGrace(tabId, 10_000L)
-            val cleanedSearchTarget = if (s.adBlocking && !t.disableAdblockOnSite) {
+            val cleanedSearchTarget = if (!effective.allProtectionsDisabled && effective.trackerBlocking) {
                 viewModel.adBlockEngine.stripTrackingParams(searchUnwrapped, enabledLists)
             } else {
                 searchUnwrapped
@@ -574,22 +697,22 @@ internal fun createUdmWebViewClient(
                     inSearchGrace = true,
                     timestampMs = nowMs
                 ),
-                redirectMode = s.redirectProtectionMode,
+                redirectMode = if (effective.redirectBlocking) s.redirectProtectionMode else RedirectProtectionMode.DISABLED,
                 adProtectionMode = s.protectionMode,
-                adBlockingEnabled = s.adBlocking,
-                siteDisabled = t.disableAdblockOnSite,
+                adBlockingEnabled = effective.adBlocking,
+                siteDisabled = effective.allProtectionsDisabled,
                 allowedSites = s.allowedSites,
                 allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
                 blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
                 allowedRedirectDomains = s.allowedRedirectDomains,
                 blockedRedirectDomains = s.blockedRedirectDomains,
-                popupPolicy = s.popupPolicy,
+                popupPolicy = if (effective.popupBlocking) s.popupPolicy else PopupPolicy.ALWAYS_ALLOW,
                 enabledLists = enabledLists
             )
             when (decision.action) {
                 RedirectAction.BLOCK -> {
                     viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, decision.resolvedUrl)
-                    viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                    viewModel.recordShieldBlock(ShieldBlockCategory.REDIRECT, tabId, t.url, decision.resolvedUrl)
                 }
                 RedirectAction.CONFIRM -> {
                     viewModel.requestRedirectPermission(
@@ -617,7 +740,7 @@ internal fun createUdmWebViewClient(
             return true
         }
 
-        val cleanedUrl = if (s.adBlocking && !t.disableAdblockOnSite) {
+        val cleanedUrl = if (!effective.allProtectionsDisabled && effective.trackerBlocking) {
             viewModel.adBlockEngine.stripTrackingParams(targetUrl, enabledLists)
         } else {
             targetUrl
@@ -645,13 +768,13 @@ internal fun createUdmWebViewClient(
         val tappedHref = tapTargetState.href
         val tapAgeMs = nowMs - tapTargetState.ts
         val isFreshTap = tapAgeMs in 0..1600L
-        val cleanTappedHref = if (isFreshTap && tappedHref.isNotBlank() && s.adBlocking && !t.disableAdblockOnSite) {
+        val cleanTappedHref = if (isFreshTap && tappedHref.isNotBlank() && !effective.allProtectionsDisabled && effective.trackerBlocking) {
             viewModel.adBlockEngine.stripTrackingParams(tappedHref, enabledLists)
         } else if (isFreshTap) {
             tappedHref
         } else ""
 
-        val siteExempt = isSiteShieldExempt(viewModel, t.url, s, t)
+        val siteExempt = effective.allProtectionsDisabled || !effective.redirectBlocking
         val unwrappedTarget = if (!siteExempt) {
             viewModel.adBlockEngine.unwrapRedirectTarget(cleanedUrl, enabledLists)
         } else null
@@ -688,23 +811,23 @@ internal fun createUdmWebViewClient(
                 inSearchGrace = inSearchGrace,
                 timestampMs = nowMs
             ),
-            redirectMode = s.redirectProtectionMode,
+            redirectMode = if (effective.redirectBlocking) s.redirectProtectionMode else RedirectProtectionMode.DISABLED,
             adProtectionMode = s.protectionMode,
-            adBlockingEnabled = s.adBlocking,
-            siteDisabled = t.disableAdblockOnSite,
+            adBlockingEnabled = effective.adBlocking,
+            siteDisabled = siteExempt,
             allowedSites = s.allowedSites,
             allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
             blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
             allowedRedirectDomains = s.allowedRedirectDomains,
             blockedRedirectDomains = s.blockedRedirectDomains,
-            popupPolicy = s.popupPolicy,
+            popupPolicy = if (effective.popupBlocking) s.popupPolicy else PopupPolicy.ALWAYS_ALLOW,
             enabledLists = enabledLists
         )
 
         return when (decision.action) {
             RedirectAction.BLOCK -> {
                 viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, decision.resolvedUrl)
-                viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                viewModel.recordShieldBlock(ShieldBlockCategory.REDIRECT, tabId, t.url, decision.resolvedUrl)
                 true
             }
             RedirectAction.CONFIRM -> {
@@ -729,7 +852,7 @@ internal fun createUdmWebViewClient(
                     viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, decision.resolvedUrl, nowMs)
                     navLoopGuard.lastEvaluatedMainUrl = decision.resolvedUrl
                     navLoopGuard.lastEvaluatedMainTs = nowMs
-                    viewModel.recordShieldBlock(BlockVerdict.BLOCK_TRACKER)
+                    viewModel.recordShieldBlock(ShieldBlockCategory.TRACKER, tabId, t.url, decision.resolvedUrl)
                     view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl) }
                     true
                 } else if (decision.resolvedUrl != targetUrl && decision.resolvedUrl != t.url) {
@@ -754,7 +877,7 @@ internal fun createUdmWebViewClient(
         if (request?.isForMainFrame != true) return
         val failingUrl = request.url?.toString().orEmpty()
         val s = latestSettings()
-        val code = error?.errorCode
+        val code = error?.errorCode ?: ERROR_UNKNOWN
         if (s.tryHttpsFirst &&
             failingUrl.startsWith("https://", ignoreCase = true) &&
             (code == ERROR_CONNECT || code == ERROR_FAILED_SSL_HANDSHAKE || code == ERROR_TIMEOUT) &&
@@ -765,8 +888,18 @@ internal fun createUdmWebViewClient(
             return
         }
         (view?.tag as? WebViewUiCallbacks)?.onLoadFinished?.invoke()
+        val mapped = classifyWebError(
+            url = failingUrl.ifBlank { latestTab().url },
+            errorCode = code,
+            description = error?.description?.toString().orEmpty()
+        )
         viewModel.updateTab(tabId) {
-            it.copy(isLoading = false, loadProgress = 100)
+            it.copy(
+                isLoading = false,
+                loadProgress = 0,
+                slowLoading = false,
+                pageError = mapped
+            )
         }
     }
 
@@ -775,6 +908,7 @@ internal fun createUdmWebViewClient(
         handler: SslErrorHandler?,
         error: SslError?
     ) {
+        // STRICT SECURITY POLICY: Never bypass invalid SSL certificates automatically.
         handler?.cancel()
         val errUrl = error?.url.orEmpty()
         val currentMain = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: latestTab().url
@@ -786,14 +920,30 @@ internal fun createUdmWebViewClient(
             ) == true
         if (!isMainFrameSsl) return
         (view?.tag as? WebViewUiCallbacks)?.onLoadFinished?.invoke()
-        viewModel.showToast("Blocked insecure connection (invalid SSL certificate)")
+        val primary = error?.primaryError ?: SslError.SSL_INVALID
+        val cert = error?.certificate
+        val validUntilStr = cert?.validNotAfterDate?.let {
+            runCatching { DateFormat.getDateInstance(DateFormat.MEDIUM).format(it) }.getOrNull()
+        }.orEmpty()
         viewModel.updateTab(tabId) {
-            it.copy(isLoading = false, loadProgress = 100)
+            it.copy(
+                isLoading = false,
+                loadProgress = 0,
+                slowLoading = false,
+                pageError = BrowserPageError.SslCertificateError(
+                    url = errUrl.ifBlank { currentMain },
+                    primaryError = primary,
+                    reason = mapSslErrorReason(primary),
+                    issuedTo = cert?.issuedTo?.cName.orEmpty(),
+                    issuedBy = cert?.issuedBy?.cName.orEmpty(),
+                    validUntil = validUntilStr
+                )
+            )
         }
     }
 
     override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-        viewModel.onWebViewRendererCrashed(tabId)
+        viewModel.onWebViewRendererCrashed(tabId, didCrash = detail?.didCrash() ?: true)
         return true
     }
 }

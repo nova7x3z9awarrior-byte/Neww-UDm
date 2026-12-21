@@ -61,7 +61,10 @@ class HlsMuxer(
         val byteRangeHeader: String? = null,
         val keyUrl: String? = null,
         val keyIv: ByteArray? = null,
-        val durationSec: Double = 0.0
+        val durationSec: Double = 0.0,
+        val initMapUrl: String? = null,
+        val initMapRangeHeader: String? = null,
+        val discontinuityBefore: Boolean = false
     )
 
     suspend fun downloadAndMuxToMp4(
@@ -183,17 +186,26 @@ class HlsMuxer(
         } else null
 
         val keyCache = HashMap<String, ByteArray>()
-        val pendingSegments = (videoSegments + audioSegments).filter { seg ->
-            val prefix = if (videoSegments.contains(seg)) "vseg" else "aseg"
-            val f = File(workDir, "${prefix}_%05d.bin".format(seg.index))
-            !(f.exists() && f.length() > 0L)
+        val pendingKeyUrls = LinkedHashSet<String>()
+        videoSegments.forEach { seg ->
+            val k = seg.keyUrl ?: return@forEach
+            val f = File(workDir, "vseg_%05d.bin".format(seg.index))
+            if (!(f.exists() && f.length() > 0L)) pendingKeyUrls.add(k)
         }
-        pendingSegments.mapNotNull { it.keyUrl }.distinct().forEach { kUrl ->
+        audioSegments.forEach { seg ->
+            val k = seg.keyUrl ?: return@forEach
+            val f = File(workDir, "aseg_%05d.bin".format(seg.index))
+            if (!(f.exists() && f.length() > 0L)) pendingKeyUrls.add(k)
+        }
+        pendingKeyUrls.forEach { kUrl ->
             if (DownloadHelpers.isDisallowedPlaylistSubUrl(kUrl, playlistUrl)) {
                 throw IllegalStateException("Blocked unsafe HLS key URL")
             }
             val key = fetchBytes(kUrl, cleanHeaders, httpClient)
                 ?: throw IllegalStateException("Failed to fetch HLS encryption key")
+            if (key.size != 16) {
+                throw IllegalStateException("Invalid HLS AES-128 key length (${key.size} bytes)")
+            }
             keyCache[kUrl] = key
         }
 
@@ -393,6 +405,9 @@ class HlsMuxer(
                 if (!keyCache.containsKey(kUrl)) {
                     val key = fetchBytes(kUrl, headers, httpClient)
                         ?: throw IllegalStateException("Failed to fetch live HLS encryption key")
+                    if (key.size != 16) {
+                        throw IllegalStateException("Invalid live HLS AES-128 key length (${key.size} bytes)")
+                    }
                     keyCache[kUrl] = key
                 }
             }
@@ -663,6 +678,9 @@ class HlsMuxer(
     ): ResolvedPlaylists {
         val text = fetchText(playlistUrl, headers, httpClient)
             ?: throw IllegalStateException("Failed to fetch HLS playlist")
+        if (!isValidM3u8Playlist(text)) {
+            throw IllegalStateException("Server did not return a valid #EXTM3U HLS playlist")
+        }
         if (!text.contains("#EXT-X-STREAM-INF")) {
             return ResolvedPlaylists(videoPlaylistUrl = playlistUrl, videoPlaylistText = text)
         }
@@ -726,6 +744,9 @@ class HlsMuxer(
 
         val mediaText = fetchText(selected.url, headers, httpClient)
             ?: throw IllegalStateException("Failed to fetch HLS variant playlist")
+        if (!isValidM3u8Playlist(mediaText)) {
+            throw IllegalStateException("Server returned invalid #EXTM3U variant playlist")
+        }
 
         return ResolvedPlaylists(
             videoPlaylistUrl = selected.url,
@@ -738,6 +759,9 @@ class HlsMuxer(
         val result = mutableListOf<SegmentTask>()
         var currentKeyUrl: String? = null
         var currentIv: ByteArray? = null
+        var currentInitMapUrl: String? = null
+        var currentInitMapRange: String? = null
+        var discontinuityPending = false
         var pendingByteRange: String? = null
         var nextByteOffset = 0L
         var index = 0
@@ -751,6 +775,15 @@ class HlsMuxer(
             when {
                 line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
                     mediaSeq = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                }
+                line.startsWith("#EXT-X-DISCONTINUITY") -> {
+                    discontinuityPending = true
+                }
+                line.startsWith("#EXT-X-MAP:") -> {
+                    val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
+                    currentInitMapUrl = uri?.let { resolveUrl(baseUrl, it) ?: it }
+                    val rangeMatch = Regex("BYTERANGE=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
+                    currentInitMapRange = rangeMatch?.let { parseByteRangeHeader(it, 0L)?.first }
                 }
                 line.startsWith("#EXTINF:") -> {
                     pendingDurationSec = line.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: 0.0
@@ -791,16 +824,38 @@ class HlsMuxer(
                             byteRangeHeader = pendingByteRange,
                             keyUrl = currentKeyUrl,
                             keyIv = if (currentKeyUrl != null) seqIv else null,
-                            durationSec = pendingDurationSec
+                            durationSec = pendingDurationSec,
+                            initMapUrl = currentInitMapUrl,
+                            initMapRangeHeader = currentInitMapRange,
+                            discontinuityBefore = discontinuityPending
                         )
                     )
                     pendingByteRange = null
                     pendingDurationSec = 0.0
+                    discontinuityPending = false
                     index++
                 }
             }
         }
         return result
+    }
+
+    private fun isValidM3u8Playlist(text: String): Boolean {
+        val clean = text.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        return clean.startsWith("#EXTM3U")
+    }
+
+    private fun looksLikeHtmlResponse(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        if (length <= 0) return false
+        val sample = String(bytes, 0, minOf(length, 512), Charsets.UTF_8)
+            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            .lowercase()
+        return sample.startsWith("<!doctype html") ||
+            sample.startsWith("<html") ||
+            sample.startsWith("<head") ||
+            sample.startsWith("<body") ||
+            sample.startsWith("<title") ||
+            sample.contains("<html") && sample.contains("</html>")
     }
 
     private fun parseByteRangeHeader(spec: String, defaultOffset: Long): Pair<String, Long>? {
@@ -896,6 +951,10 @@ class HlsMuxer(
                     val retryAfterMs = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)?.times(1000L)
                     return@use SegmentAttemptResult(null, retryable = transient, retryAfterMs = retryAfterMs)
                 }
+                val respContentType = resp.header("Content-Type")?.lowercase().orEmpty()
+                if (respContentType.contains("text/html")) {
+                    return@use SegmentAttemptResult(null, retryable = false)
+                }
                 val rawStream = resp.body?.byteStream() ?: return@use SegmentAttemptResult(null, retryable = true)
                 val inputStream: InputStream = if (aesKey != null && aesIv != null) {
                     val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
@@ -909,6 +968,7 @@ class HlsMuxer(
                 } else -1L
                 var totalWritten = 0L
                 val buf = ByteArray(64 * 1024)
+                var checkedFirstChunk = false
                 FileOutputStream(destTmp).use { out ->
                     try {
                         inputStream.use { input ->
@@ -916,6 +976,13 @@ class HlsMuxer(
                                 if (parentJob?.isActive == false) throw CancellationException("HLS segment cancelled")
                                 val read = input.read(buf)
                                 if (read == -1) break
+                                if (!checkedFirstChunk) {
+                                    checkedFirstChunk = true
+                                    if (looksLikeHtmlResponse(buf, read)) {
+                                        runCatching { destTmp.delete() }
+                                        return@use SegmentAttemptResult(null, retryable = false)
+                                    }
+                                }
                                 out.write(buf, 0, read)
                                 totalWritten += read
                             }
@@ -959,7 +1026,13 @@ class HlsMuxer(
                 b.header("Accept-Encoding", "identity")
                 if (!byteRangeHeader.isNullOrBlank()) b.header("Range", byteRangeHeader)
                 httpClient.newCall(b.build()).execute().use { resp ->
-                    if (resp.isSuccessful || resp.code == 206) return resp.body?.bytes()
+                    if (resp.isSuccessful || resp.code == 206) {
+                        val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                        if (ct.contains("text/html")) return null
+                        val bytes = resp.body?.bytes() ?: return null
+                        if (looksLikeHtmlResponse(bytes)) return null
+                        return bytes
+                    }
                     val transient = resp.code == 408 || resp.code == 429 || resp.code in 500..504
                     if (!transient) return null
                     retryDelayMs = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)?.times(1000L)

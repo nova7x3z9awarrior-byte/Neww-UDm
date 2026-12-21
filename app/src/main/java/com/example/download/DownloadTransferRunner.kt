@@ -130,14 +130,24 @@ internal class DownloadTransferRunner(
                 if (existingChunks.isNotEmpty()) downloadDao.deleteChunks(downloadId)
                 reconciled
             } else {
+                val anyManifest = DownloadPartStore.loadManifest(partsDir, downloadId, -1L)
                 val existingBinBytes = partsDir.listFiles()
                     ?.filter { it.isFile && it.name.endsWith(".bin") }
                     ?.sumOf { it.length().coerceAtLeast(0L) } ?: 0L
                 if (existingBinBytes > 0L) {
+                    if (anyManifest != null) {
+                        val oldTotal = anyManifest.maxOfOrNull { it.endByte }?.plus(1L) ?: -1L
+                        if (oldTotal > 0L && oldTotal != totalBytes) {
+                            throw IllegalStateException(
+                                "File size changed on server (${oldTotal / 1024} KB -> ${totalBytes / 1024} KB; ${existingBinBytes / 1024} KB preserved). Tap Redownload to restart."
+                            )
+                        }
+                    }
                     throw IllegalStateException(
                         "Saved part metadata mismatch (${existingBinBytes / 1024} KB preserved on disk). Tap Redownload to restart."
                     )
                 }
+                if (existingChunks.isNotEmpty()) downloadDao.deleteChunks(downloadId)
                 DownloadPartStore.deletePartsDir(activeDir, downloadId)
                 partsDir.mkdirs()
                 DownloadPartStore.createInitialChunks(downloadId, totalBytes, partsCount)
@@ -506,9 +516,15 @@ internal class DownloadTransferRunner(
                         } else {
                             throw RangeNotSupportedException()
                         }
+                        val respContentType = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+                        val expectHtml = DownloadHelpers.isHtmlExpectedFileName(url.substringBefore('?'))
+                        if (!expectHtml && (respContentType == "text/html" || respContentType == "application/xhtml+xml")) {
+                            throw IllegalStateException("Server returned an HTML error/login page instead of the file (HTTP ${resp.code}).")
+                        }
                         val stream = resp.body?.byteStream() ?: throw IllegalStateException("Empty body")
                         var throttleWindowStart = System.currentTimeMillis()
                         var throttleBytes = 0L
+                        var checkedOffsetZeroHtml = cursor != 0L || expectHtml
 
                         FileOutputStream(partFile, partFile.exists() && partFile.length() > 0L).use { out ->
                             try {
@@ -522,6 +538,13 @@ internal class DownloadTransferRunner(
                                         val maxRead = minOf(buf.size.toLong(), remaining).toInt()
                                         val read = input.read(buf, 0, maxRead)
                                         if (read == -1) break
+
+                                        if (!checkedOffsetZeroHtml) {
+                                            checkedOffsetZeroHtml = true
+                                            if (DownloadHelpers.isLikelyHtmlResponse(buf, read)) {
+                                                throw IllegalStateException("Server returned an HTML page instead of the requested file.")
+                                            }
+                                        }
 
                                         val postReadEnd = endByteRef.get()
                                         val allowedWrite = minOf(read.toLong(), (postReadEnd - cursor + 1L).coerceAtLeast(0L)).toInt()
@@ -585,7 +608,8 @@ internal class DownloadTransferRunner(
                     msg.contains("File size changed on server") ||
                     msg.contains("invalid Content-Range") ||
                     msg.contains("inverted Content-Range") ||
-                    msg.contains("Range not satisfiable")
+                    msg.contains("Range not satisfiable") ||
+                    msg.contains("Server returned an HTML")
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
                 delay(retryDelayMs ?: (600L * attempt).coerceAtMost(4_000L))
             }
@@ -715,12 +739,18 @@ internal class DownloadTransferRunner(
                             bodyLen > 0L -> bodyLen
                             else -> knownTotal
                         }
+                        val respContentType = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+                        val expectHtml = DownloadHelpers.isHtmlExpectedFileName(url.substringBefore('?'))
+                        if (!expectHtml && (respContentType == "text/html" || respContentType == "application/xhtml+xml")) {
+                            throw IllegalStateException("Server returned an HTML error/login page instead of the file (HTTP ${resp.code}).")
+                        }
                         val input = resp.body?.byteStream() ?: throw IllegalStateException("Empty stream")
                         var lastTick = System.currentTimeMillis()
                         var lastGuardCheck = System.currentTimeMillis()
                         var window = 0L
                         var throttleWindowStart = System.currentTimeMillis()
                         var throttleBytes = 0L
+                        var checkedOffsetZeroHtml = isResumingAppend || expectHtml
                         var speedLimit = DownloadHelpers.effectiveSpeedLimitBytes(
                             settingsRepository.getCurrent().speedLimitBytesPerSec,
                             downloadDao.getPerItemSpeedLimit(downloadId) ?: 0L
@@ -733,6 +763,12 @@ internal class DownloadTransferRunner(
                                         coroutineContext.ensureActive()
                                         val read = stream.read(buf)
                                         if (read == -1) break
+                                        if (!checkedOffsetZeroHtml) {
+                                            checkedOffsetZeroHtml = true
+                                            if (DownloadHelpers.isLikelyHtmlResponse(buf, read)) {
+                                                throw IllegalStateException("Server returned an HTML page instead of the requested file.")
+                                            }
+                                        }
                                         out.write(buf, 0, read)
                                         downloaded += read
                                         window += read
@@ -812,7 +848,8 @@ internal class DownloadTransferRunner(
                     msg.contains("Server does not support resume") ||
                     msg.contains("Unexpected Content-Range") ||
                     msg.contains("Inverted Content-Range") ||
-                    msg.contains("HTTP 416")
+                    msg.contains("HTTP 416") ||
+                    msg.contains("Server returned an HTML")
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
                 delay(retryDelayMs ?: (600L * attempt).coerceAtMost(4_000L))
             }

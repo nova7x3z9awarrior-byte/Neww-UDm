@@ -11,6 +11,8 @@ import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
@@ -22,13 +24,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.pullToRefresh
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,6 +51,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.browser.AdBlockEngine
+import com.example.browser.BrowserPageError
+import com.example.browser.BrowserProtectionPolicy
 import com.example.browser.DetectedMediaItem
 import com.example.browser.MediaCategory
 import com.example.browser.MediaExtractorEngine
@@ -52,6 +60,7 @@ import com.example.data.local.BookmarkEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.local.SavedCredentialEntity
 import com.example.data.preferences.ProtectionMode
+import com.example.data.preferences.SiteProtectionConfig
 import com.example.data.preferences.UdmSettings
 import com.example.ui.BrowserTab
 import com.example.ui.ShieldsStats
@@ -81,6 +90,9 @@ fun BrowserScreen(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val addressSuggestions by viewModel.addressSuggestions.collectAsStateWithLifecycle()
+    val bookmarkFolders by viewModel.bookmarkFolders.collectAsStateWithLifecycle()
+    val protectionStats by viewModel.protectionStats.collectAsStateWithLifecycle()
+    val tempAllowGrants by viewModel.tempAllowGrants.collectAsStateWithLifecycle()
 
     var addressValue by remember(activeTab.id) { mutableStateOf(TextFieldValue(activeTab.url)) }
     var isAddressFocused by remember { mutableStateOf(false) }
@@ -120,19 +132,65 @@ fun BrowserScreen(
     var filesDialogCategoryOverride by remember { mutableStateOf<String?>(null) }
     var showHistoryDialog by remember { mutableStateOf(false) }
     var showPasswordDialog by remember { mutableStateOf(false) }
+    var showSiteShieldSheet by remember { mutableStateOf(false) }
+    var showBookmarkManager by remember { mutableStateOf(false) }
     var showFindBar by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var findMatchSummary by remember { mutableStateOf("0/0") }
     var fullscreenCustomView by remember { mutableStateOf<View?>(null) }
     var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var isPullRefreshing by remember { mutableStateOf(false) }
+    var webScrollY by remember(activeTab.id) { mutableIntStateOf(activeTab.scrollY) }
     var longPressTarget by remember { mutableStateOf<BrowserLongPressTarget?>(null) }
     var selectedHistoryMenuEntry by remember { mutableStateOf<HistoryEntity?>(null) }
+
+    val activeTempAllowGrant = tempAllowGrants[activeTab.id]?.takeIf { !it.isExpired() }
+    var tempAllowRemainingSec by remember(activeTab.id, activeTempAllowGrant) {
+        mutableLongStateOf(
+            activeTempAllowGrant?.let { ((it.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L) } ?: 0L
+        )
+    }
+    LaunchedEffect(activeTab.id, activeTempAllowGrant?.expiresAtMs) {
+        val g = activeTempAllowGrant
+        if (g == null) {
+            tempAllowRemainingSec = 0L
+        } else {
+            while (true) {
+                val rem = ((g.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                tempAllowRemainingSec = rem
+                if (rem <= 0L) break
+                delay(1000L)
+            }
+        }
+    }
+
+    val effectiveSite = remember(activeTab.id, activeTab.url, activeTab.disableAdblockOnSite, settings, activeTempAllowGrant) {
+        viewModel.resolveSiteProtection(activeTab)
+    }
+
+    LaunchedEffect(activeTab.id) {
+        isPullRefreshing = false
+        showFindBar = false
+        findQuery = ""
+        findMatchSummary = "0/0"
+    }
 
     LaunchedEffect(isPullRefreshing) {
         if (isPullRefreshing) {
             delay(8000L)
             isPullRefreshing = false
+        }
+    }
+
+    LaunchedEffect(activeTab.id, activeTab.isLoading, activeTab.url, activeTab.loadProgress) {
+        if (activeTab.url.isNotBlank() && activeTab.isLoading && activeTab.pageError == null && activeTab.loadProgress < 80) {
+            delay(12_000L)
+            val cur = viewModel.getActiveTab()
+            if (cur.id == activeTab.id && cur.isLoading && cur.loadProgress < 85 && cur.pageError == null) {
+                viewModel.updateTab(activeTab.id) { it.copy(slowLoading = true) }
+            }
+        } else if (!activeTab.isLoading && activeTab.slowLoading) {
+            viewModel.updateTab(activeTab.id) { it.copy(slowLoading = false) }
         }
     }
 
@@ -182,7 +240,7 @@ fun BrowserScreen(
         addressValue = TextFieldValue(activeTab.url)
     }
 
-    BackHandler(enabled = fullscreenCustomView != null || isAddressFocused || showTabsDrawer || showMenuDrawer || showFindBar || hasPage || tabs.size > 1) {
+    BackHandler(enabled = fullscreenCustomView != null || isAddressFocused || showTabsDrawer || showMenuDrawer || showFindBar || hasPage || activeTab.pageError != null || tabs.size > 1) {
         when {
             fullscreenCustomView != null -> {
                 fullscreenCallback?.onCustomViewHidden()
@@ -195,6 +253,7 @@ fun BrowserScreen(
             showFindBar -> {
                 showFindBar = false
                 findQuery = ""
+                findMatchSummary = "0/0"
                 viewModel.getWebView(activeTab.id)?.clearMatches()
             }
             else -> viewModel.handleBrowserBack()
@@ -268,15 +327,44 @@ fun BrowserScreen(
                     filesDialogCategoryOverride = null
                     showFilesDialog = true
                 },
-                onOpenMenu = { showMenuDrawer = true }
+                onOpenMenu = { showMenuDrawer = true },
+                hasActiveTempAllow = effectiveSite.isTemporarilyAllowed,
+                hasError = activeTab.pageError != null,
+                onOpenSiteShield = { showSiteShieldSheet = true }
             )
 
             if (refreshTargetDownloadId != null) {
                 BrowserRefreshLinkBanner(onCancel = { viewModel.cancelRefreshLinkFlow() })
             }
 
+            TempAllowStatusBanner(
+                grant = activeTempAllowGrant,
+                remainingSeconds = tempAllowRemainingSec,
+                onRestoreNow = { viewModel.revokeTemporaryAllow(activeTab.id) }
+            )
+
+            AntiAdblockBanner(
+                message = activeTab.antiAdblockMessage,
+                onAllowTemporarily = { viewModel.grantTemporaryAllow(activeTab.id, activeTab.url) },
+                onDismiss = { viewModel.dismissAntiAdblockNotice(activeTab.id) }
+            )
+
+            SlowLoadingBanner(
+                visible = hasPage && activeTab.isLoading && activeTab.slowLoading && activeTab.pageError == null,
+                onStop = {
+                    viewModel.getWebView(activeTab.id)?.stopLoading()
+                    isPullRefreshing = false
+                    viewModel.updateTab(activeTab.id) { it.copy(isLoading = false, slowLoading = false) }
+                },
+                onRetry = {
+                    viewModel.markUserInitiatedHistoryNav(activeTab.id)
+                    viewModel.updateTab(activeTab.id) { it.copy(slowLoading = false, pageError = null, isLoading = true, loadProgress = 10) }
+                    viewModel.getWebView(activeTab.id)?.reload()
+                }
+            )
+
             BrowserFindInPageBar(
-                visible = showFindBar && hasPage,
+                visible = showFindBar && hasPage && activeTab.pageError == null,
                 findQuery = findQuery,
                 findMatchSummary = findMatchSummary,
                 onQueryChange = { q ->
@@ -291,21 +379,33 @@ fun BrowserScreen(
                 },
                 onPrevMatch = { viewModel.getWebView(activeTab.id)?.findNext(false) },
                 onNextMatch = { viewModel.getWebView(activeTab.id)?.findNext(true) },
+                onRescanMatches = {
+                    if (findQuery.isNotBlank()) {
+                        viewModel.getWebView(activeTab.id)?.findAllAsync(findQuery)
+                    }
+                },
                 onClose = {
                     showFindBar = false
                     findQuery = ""
+                    findMatchSummary = "0/0"
                     viewModel.getWebView(activeTab.id)?.clearMatches()
                 }
             )
 
-            if (hasPage && activeTab.isLoading) {
+            val showProgress = hasPage && activeTab.isLoading && activeTab.pageError == null && activeTab.loadProgress in 1..99
+            val animatedProgress by animateFloatAsState(
+                targetValue = (activeTab.loadProgress / 100f).coerceIn(0.04f, 0.99f),
+                animationSpec = tween(durationMillis = 160),
+                label = "pageLoadProgress"
+            )
+            if (showProgress) {
                 LinearProgressIndicator(
-                    progress = { (activeTab.loadProgress / 100f).coerceIn(0.05f, 1f) },
+                    progress = { animatedProgress },
                     color = p.accent,
                     trackColor = p.surface2,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(2.dp)
+                        .height(2.5.dp)
                 )
             }
 
@@ -314,7 +414,8 @@ fun BrowserScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                if (!hasPage) {
+                val pageError = activeTab.pageError
+                if (!hasPage && pageError == null) {
                     StartPageContent(
                         startPageMode = settings.startPageMode,
                         bookmarks = bookmarks,
@@ -324,59 +425,109 @@ fun BrowserScreen(
                             viewModel.openUrlInActiveOrNewTab(url)
                         },
                         onDeleteBookmark = { bm -> viewModel.deleteBookmark(bm.id) },
+                        onManageBookmarks = { showBookmarkManager = true },
                         onSwipeRightToTabs = { showTabsDrawer = true },
                         onTapBlank = { if (isAddressFocused) dismissAddressEdit() }
                     )
                 } else {
-                    val webContent: @Composable () -> Unit = {
-                        key(activeTab.id) {
-                            UdmWebViewContainer(
-                                tab = activeTab,
-                                settings = settings,
-                                viewModel = viewModel,
-                                onFindMatches = { activeIdx, total ->
-                                    findMatchSummary = if (total > 0) "${activeIdx + 1}/$total" else "0/0"
-                                },
-                                onFullscreenShow = { view, cb ->
-                                    val prevView = fullscreenCustomView
-                                    val prevCb = fullscreenCallback
-                                    if (prevView != null && prevView !== view) {
-                                        runCatching { (prevView.parent as? ViewGroup)?.removeView(prevView) }
+                    val ptrState = rememberPullToRefreshState()
+                    val ptrEnabled = settings.pullToRefresh &&
+                        hasPage &&
+                        pageError == null &&
+                        webScrollY <= 2 &&
+                        !activeTab.isLoading &&
+                        !isPullRefreshing
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pullToRefresh(
+                                isRefreshing = isPullRefreshing,
+                                state = ptrState,
+                                enabled = ptrEnabled,
+                                onRefresh = {
+                                    if (!isPullRefreshing && !activeTab.isLoading) {
+                                        isPullRefreshing = true
+                                        viewModel.markUserInitiatedHistoryNav(activeTab.id)
+                                        viewModel.updateTab(activeTab.id) {
+                                            it.copy(isLoading = true, loadProgress = 10, slowLoading = false, pageError = null)
+                                        }
+                                        viewModel.getWebView(activeTab.id)?.reload()
                                     }
-                                    if (prevCb != null && prevCb !== cb) {
-                                        runCatching { prevCb.onCustomViewHidden() }
+                                }
+                            )
+                    ) {
+                        if (hasPage && pageError !is BrowserPageError.RendererCrash) {
+                            key(activeTab.id) {
+                                UdmWebViewContainer(
+                                    tab = activeTab,
+                                    settings = settings,
+                                    viewModel = viewModel,
+                                    onFindMatches = { activeIdx, total ->
+                                        findMatchSummary = if (total > 0) "${activeIdx + 1}/$total" else "0/0"
+                                    },
+                                    onFullscreenShow = { view, cb ->
+                                        val prevView = fullscreenCustomView
+                                        val prevCb = fullscreenCallback
+                                        if (prevView != null && prevView !== view) {
+                                            runCatching { (prevView.parent as? ViewGroup)?.removeView(prevView) }
+                                        }
+                                        if (prevCb != null && prevCb !== cb) {
+                                            runCatching { prevCb.onCustomViewHidden() }
+                                        }
+                                        fullscreenCustomView = view
+                                        fullscreenCallback = cb
+                                    },
+                                    onFullscreenHide = {
+                                        fullscreenCustomView?.let { v ->
+                                            runCatching { (v.parent as? ViewGroup)?.removeView(v) }
+                                        }
+                                        fullscreenCustomView = null
+                                        fullscreenCallback = null
+                                    },
+                                    onLoadFinished = {
+                                        isPullRefreshing = false
+                                        if (showFindBar && findQuery.isNotBlank()) {
+                                            viewModel.getWebView(activeTab.id)?.findAllAsync(findQuery)
+                                        }
+                                    },
+                                    onLongPressTarget = { target -> longPressTarget = target },
+                                    onScrollYChanged = { y -> webScrollY = y }
+                                )
+                            }
+                        }
+
+                        if (pageError != null) {
+                            BrowserPageErrorOverlay(
+                                error = pageError,
+                                canGoBack = activeTab.canGoBack || (viewModel.getWebView(activeTab.id)?.canGoBack() == true),
+                                onRetry = {
+                                    if (pageError is BrowserPageError.RendererCrash) {
+                                        viewModel.retryCrashedTab(activeTab.id)
+                                    } else {
+                                        val targetUrl = pageError.url.ifBlank { activeTab.url }
+                                        viewModel.markUserInitiatedHistoryNav(activeTab.id)
+                                        viewModel.updateTab(activeTab.id) {
+                                            it.copy(pageError = null, slowLoading = false, isLoading = true, loadProgress = 10)
+                                        }
+                                        val wv = viewModel.getWebView(activeTab.id)
+                                        if (wv != null && targetUrl.isNotBlank()) {
+                                            wv.loadUrl(targetUrl)
+                                        } else {
+                                            wv?.reload()
+                                        }
                                     }
-                                    fullscreenCustomView = view
-                                    fullscreenCallback = cb
                                 },
-                                onFullscreenHide = {
-                                    fullscreenCustomView?.let { v ->
-                                        runCatching { (v.parent as? ViewGroup)?.removeView(v) }
-                                    }
-                                    fullscreenCustomView = null
-                                    fullscreenCallback = null
-                                },
-                                onLoadFinished = { isPullRefreshing = false },
-                                onLongPressTarget = { target -> longPressTarget = target }
+                                onGoBack = { viewModel.handleBrowserBack() },
+                                onOpenStartPage = { viewModel.returnTabToStartPage(activeTab.id) }
                             )
                         }
-                    }
 
-                    if (settings.pullToRefresh) {
-                        PullToRefreshBox(
+                        PullToRefreshDefaults.Indicator(
+                            state = ptrState,
                             isRefreshing = isPullRefreshing,
-                            onRefresh = {
-                                isPullRefreshing = true
-                                viewModel.markUserInitiatedHistoryNav(activeTab.id)
-                                viewModel.updateTab(activeTab.id) { it.copy(isLoading = true) }
-                                viewModel.getWebView(activeTab.id)?.reload()
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            webContent()
-                        }
-                    } else {
-                        webContent()
+                            modifier = Modifier.align(Alignment.TopCenter)
+                        )
                     }
 
                     var edgeDrag by remember { mutableFloatStateOf(0f) }
@@ -462,7 +613,7 @@ fun BrowserScreen(
             },
             onNewTab = { viewModel.addBrowserTab(incognito = false) },
             onNewIncognitoTab = { viewModel.addBrowserTab(incognito = true) },
-            onShowBookmarks = { viewModel.returnTabToStartPage(activeTab.id) },
+            onShowBookmarks = { showBookmarkManager = true },
             onShowHistory = { showHistoryDialog = true },
             onToggleCloudflareDns = {
                 val next = !settings.cloudflareDns
@@ -500,16 +651,10 @@ fun BrowserScreen(
                 }
             },
             onFindInPage = {
-                if (hasPage) showFindBar = true else viewModel.showToast("Open a webpage first")
+                if (hasPage && activeTab.pageError == null) showFindBar = true else viewModel.showToast("Open a webpage first")
             },
             onToggleDesktopSite = {
-                val nextDesktop = !activeTab.desktopSite
-                viewModel.updateTab(activeTab.id) { it.copy(desktopSite = nextDesktop) }
-                viewModel.getWebView(activeTab.id)?.apply {
-                    this.settings.userAgentString = if (nextDesktop) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
-                    reload()
-                }
-                viewModel.showToast("Desktop Site ${if (nextDesktop) "on" else "off"}")
+                viewModel.toggleTabDesktopMode(activeTab.id)
             },
             onCopyLink = {
                 val url = activeTab.url.ifBlank { "https://start.udm.app" }
@@ -534,7 +679,9 @@ fun BrowserScreen(
                 viewModel.selectMainTab(MainNavTab.TRANSFERS)
                 viewModel.showToast("Exited Browser")
                 (context as? Activity)?.finish()
-            }
+            },
+            effectiveSiteProtection = effectiveSite,
+            onOpenSiteShields = { showSiteShieldSheet = true }
         )
 
         LaunchedEffect(activeTab.id) {
@@ -710,6 +857,52 @@ fun BrowserScreen(
             credentials = credentials,
             viewModel = viewModel,
             onDismiss = { showPasswordDialog = false }
+        )
+    }
+
+    if (showSiteShieldSheet) {
+        val siteHost = BrowserProtectionPolicy.normalizeHost(activeTab.url)
+        BrowserSiteProtectionSheet(
+            tabId = activeTab.id,
+            host = siteHost,
+            globalMode = settings.protectionMode,
+            effective = effectiveSite,
+            statsSnapshot = protectionStats,
+            tempAllowRemainingSec = tempAllowRemainingSec,
+            onGrantTempAllow = { viewModel.grantTemporaryAllow(activeTab.id, activeTab.url) },
+            onRevokeTempAllow = { viewModel.revokeTemporaryAllow(activeTab.id) },
+            onUpdateSiteConfig = { ad, tracker, cosmetic, popup, redirect, cookies ->
+                viewModel.updateSiteProtectionConfig(siteHost) { cur: SiteProtectionConfig ->
+                    cur.copy(
+                        adBlocking = ad ?: cur.adBlocking,
+                        trackerBlocking = tracker ?: cur.trackerBlocking,
+                        cosmeticFiltering = cosmetic ?: cur.cosmeticFiltering,
+                        popupBlocking = popup ?: cur.popupBlocking,
+                        redirectBlocking = redirect ?: cur.redirectBlocking,
+                        thirdPartyCookies = cookies ?: cur.thirdPartyCookies
+                    )
+                }
+            },
+            onResetSiteDefaults = { viewModel.resetSiteProtection(siteHost, activeTab.id) },
+            onDismiss = { showSiteShieldSheet = false }
+        )
+    }
+
+    if (showBookmarkManager) {
+        BrowserBookmarkManagerDialog(
+            bookmarks = bookmarks,
+            folders = bookmarkFolders,
+            activePageTitle = if (hasPage) activeTab.title else "",
+            activePageUrl = if (hasPage) activeTab.url else "",
+            onOpenUrl = { url -> viewModel.openUrlInActiveOrNewTab(url) },
+            onSaveBookmark = { id, title, url, folderId ->
+                viewModel.saveOrUpdateBookmark(id, title, url, folderId)
+            },
+            onDeleteBookmark = { id -> viewModel.deleteBookmark(id) },
+            onCreateFolder = { name -> viewModel.createBookmarkFolder(name) },
+            onRenameFolder = { id, name -> viewModel.renameBookmarkFolder(id, name) },
+            onDeleteFolder = { id -> viewModel.deleteBookmarkFolder(id) },
+            onDismiss = { showBookmarkManager = false }
         )
     }
 }

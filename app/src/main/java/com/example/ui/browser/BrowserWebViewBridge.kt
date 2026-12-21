@@ -4,18 +4,25 @@ import android.content.Context
 import android.net.Uri
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import com.example.browser.AdBlockEngine
 import com.example.browser.BlockVerdict
+import com.example.browser.BrowserProtectionPolicy
 import com.example.browser.NavigationInitiation
+import com.example.browser.PageMediaMetadata
 import com.example.browser.RedirectAction
 import com.example.browser.RedirectNavigationContext
+import com.example.browser.ResourceType
+import com.example.browser.ShieldBlockCategory
 import com.example.data.preferences.ProtectionMode
 import com.example.data.preferences.UdmSettings
 import com.example.ui.BrowserTab
 import com.example.ui.UdmViewModel
+import org.json.JSONObject
 
 private val IGNORED_COOKIE_ASSET_EXTS = hashSetOf(
     "css", "js", "mjs", "png", "jpg", "jpeg", "webp", "gif", "svg", "woff", "woff2", "ico"
@@ -49,6 +56,59 @@ internal fun isMediaOrStreamUrlForCookies(url: String): Boolean {
     return false
 }
 
+internal fun isCandidateApiOrMediaRequest(
+    url: String,
+    requestHeaders: Map<String, String>?,
+    resType: ResourceType
+): Boolean {
+    if (isMediaOrStreamUrlForCookies(url)) return true
+    if (resType == ResourceType.MEDIA) return true
+    if (resType == ResourceType.SCRIPT || resType == ResourceType.STYLESHEET ||
+        resType == ResourceType.FONT || resType == ResourceType.IMAGE
+    ) {
+        return false
+    }
+    val lower = url.lowercase()
+    val path = lower.substringBefore('?').substringBefore('#')
+    val lastSlash = path.lastIndexOf('/')
+    val lastDot = path.lastIndexOf('.')
+    if (lastDot > lastSlash && lastDot + 1 < path.length) {
+        val ext = path.substring(lastDot + 1)
+        if (IGNORED_COOKIE_ASSET_EXTS.contains(ext) || ext == "html" || ext == "htm" || ext == "xml") {
+            return false
+        }
+    }
+    val hasRange = requestHeaders?.keys?.any { it.equals("Range", ignoreCase = true) } == true
+    val accept = requestHeaders?.entries?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+        ?.value?.lowercase().orEmpty()
+    val secDest = requestHeaders?.entries?.firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
+        ?.value?.lowercase().orEmpty()
+    return hasRange ||
+        secDest == "video" ||
+        secDest == "audio" ||
+        accept.contains("video/") ||
+        accept.contains("audio/") ||
+        accept.contains("mpegurl") ||
+        accept.contains("dash+xml") ||
+        resType == ResourceType.XHR
+}
+
+internal sealed class PendingSitePermission {
+    abstract val origin: String
+
+    data class MediaCapture(
+        override val origin: String,
+        val request: PermissionRequest,
+        val needsCamera: Boolean,
+        val needsMic: Boolean
+    ) : PendingSitePermission()
+
+    data class Geolocation(
+        override val origin: String,
+        val callback: GeolocationPermissions.Callback
+    ) : PendingSitePermission()
+}
+
 internal class WebViewUiCallbacks(
     var onFindMatches: (Int, Int) -> Unit,
     var onFullscreenShow: (View, WebChromeClient.CustomViewCallback) -> Unit,
@@ -56,8 +116,12 @@ internal class WebViewUiCallbacks(
     var onLoadFinished: () -> Unit,
     var onLongPressTarget: (BrowserLongPressTarget) -> Unit,
     var isDarkTheme: Boolean,
+    var onSitePermissionPrompt: (PendingSitePermission) -> Unit = {},
+    var onScrollYChanged: (Int) -> Unit = {},
     @Volatile var currentMainUrl: String = "",
-    @Volatile var lastLegacyInjectedUrl: String = ""
+    @Volatile var lastLegacyInjectedUrl: String = "",
+    @Volatile var lastCosmeticInjectedKey: String = "",
+    @Volatile var lastAntiAdblockCheckKey: String = ""
 )
 
 internal class TapTargetState {
@@ -101,11 +165,7 @@ internal fun isSiteShieldExempt(
     t: BrowserTab
 ): Boolean {
     if (s.protectionMode == ProtectionMode.DISABLED || !s.adBlocking || t.disableAdblockOnSite) return true
-    val ph = viewModel.adBlockEngine.extractHost(pageUrl.orEmpty()) ?: return false
-    return s.allowedSites.any { allowed ->
-        val clean = allowed.lowercase().removePrefix("www.")
-        ph == clean || ph.endsWith(".$clean")
-    }
+    return viewModel.resolveSiteProtection(t, pageUrl).allProtectionsDisabled
 }
 
 internal class UdmJsBridge(
@@ -126,6 +186,54 @@ internal class UdmJsBridge(
         if (newUrl.startsWith("http://", true) || newUrl.startsWith("https://", true)) {
             (webView.tag as? WebViewUiCallbacks)?.currentMainUrl = newUrl
             viewModel.mediaExtractor.onPageNavigated(tabId, newUrl)
+            webView.post {
+                val t = latestTab()
+                if (t.incognito) viewModel.recordIncognitoOrigin(newUrl)
+                viewModel.updateTab(tabId) {
+                    it.copy(
+                        url = newUrl,
+                        subtitle = newUrl,
+                        canGoBack = webView.canGoBack(),
+                        canGoForward = webView.canGoForward(),
+                        pageError = null
+                    )
+                }
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun onSpaHistoryChanged(newUrl: String) {
+        if (!newUrl.startsWith("http://", true) && !newUrl.startsWith("https://", true)) return
+        val t = latestTab()
+        val curHost = viewModel.adBlockEngine.extractHost(t.url)
+        val newHost = viewModel.adBlockEngine.extractHost(newUrl)
+        if (curHost != null && newHost != null &&
+            viewModel.adBlockEngine.extractBaseDomain(curHost) == viewModel.adBlockEngine.extractBaseDomain(newHost)
+        ) {
+            viewModel.markUserInitiatedHistoryNav(tabId, 1500L)
+        }
+        (webView.tag as? WebViewUiCallbacks)?.currentMainUrl = newUrl
+        viewModel.mediaExtractor.onPageNavigated(tabId, newUrl)
+        webView.post {
+            if (t.incognito) viewModel.recordIncognitoOrigin(newUrl)
+            viewModel.updateTab(tabId) {
+                it.copy(
+                    url = newUrl,
+                    subtitle = newUrl,
+                    canGoBack = webView.canGoBack(),
+                    canGoForward = webView.canGoForward(),
+                    pageError = null,
+                    antiAdblockMessage = null
+                )
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun onAntiAdblockDetected(reason: String) {
+        webView.post {
+            viewModel.onAntiAdblockDetected(tabId, reason)
         }
     }
 
@@ -245,6 +353,85 @@ internal class UdmJsBridge(
     }
 
     @JavascriptInterface
+    fun onPageMetadataExtractedJson(json: String) {
+        val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        val t = latestTab()
+        val page = (webView.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+        val meta = PageMediaMetadata(
+            jsonLdTitle = obj.optString("jsonLdTitle"),
+            ogTitle = obj.optString("ogTitle"),
+            playerConfigTitle = obj.optString("playerConfigTitle"),
+            elementTitle = obj.optString("elementTitle"),
+            pageTitle = obj.optString("pageTitle"),
+            durationSec = obj.optDouble("durationSec", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            playerType = obj.optString("playerType"),
+            frameUrl = obj.optString("frameUrl")
+        )
+        viewModel.mediaExtractor.onPageMetadataUpdated(tabId, page, meta)
+    }
+
+    @JavascriptInterface
+    fun onMseActivityJson(json: String) {
+        val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        val t = latestTab()
+        val s = latestSettings()
+        val page = (webView.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+        val frameUrl = obj.optString("frameUrl").takeIf {
+            it.startsWith("http://", true) || it.startsWith("https://", true)
+        } ?: page
+        val codecsArr = obj.optJSONArray("mimeCodecs")
+        val codecs = buildList {
+            if (codecsArr != null) {
+                for (i in 0 until codecsArr.length()) {
+                    val v = codecsArr.optString(i)
+                    if (v.isNotBlank()) add(v)
+                }
+            }
+        }
+        val urlsArr = obj.optJSONArray("recentUrls")
+        val pageHost = runCatching { Uri.parse(page).host?.lowercase()?.removePrefix("[")?.removeSuffix("]") }.getOrNull()
+        val recentUrls = buildList {
+            if (urlsArr != null) {
+                for (i in 0 until urlsArr.length()) {
+                    val raw = urlsArr.optString(i).trim()
+                    val u = runCatching { Uri.parse(raw) }.getOrNull() ?: continue
+                    val sch = u.scheme?.lowercase()
+                    if (sch != "http" && sch != "https") continue
+                    val h = u.host?.lowercase()?.removePrefix("[")?.removeSuffix("]") ?: continue
+                    if (isPrivateOrLoopbackHost(h) && h != pageHost) continue
+                    add(raw)
+                }
+            }
+        }
+        val cookie = runCatching {
+            CookieManager.getInstance().getCookie(frameUrl) ?: CookieManager.getInstance().getCookie(page)
+        }.getOrNull().orEmpty()
+        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+        val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+            buildMap {
+                if (frameUrl.isNotBlank()) put("Referer", frameUrl)
+                if (cookie.isNotBlank()) put("Cookie", cookie)
+                put("User-Agent", ua)
+            },
+            fallbackReferer = frameUrl
+        )
+        viewModel.mediaExtractor.onMseMediaActivity(
+            tabId = tabId,
+            pageUrl = page,
+            frameUrl = frameUrl,
+            mimeCodecs = codecs,
+            recentUrls = recentUrls,
+            playerType = obj.optString("playerType"),
+            elementTitle = obj.optString("elementTitle"),
+            durationSec = obj.optDouble("durationSec", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            headers = headers,
+            searchSources = s.searchSources,
+            subtitlesEnabled = s.subtitlesEnabled,
+            preferredSubtitleLang = s.subtitlesLanguage
+        )
+    }
+
+    @JavascriptInterface
     fun onTapClassified(tapType: String, url: String) {
         tapTargetState.tapType = tapType
         tapTargetState.href = if ((tapType == "link" || tapType == "download") &&
@@ -273,16 +460,18 @@ internal class UdmJsBridge(
         webView.post {
             val t = latestTab()
             val s = latestSettings()
-            val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+            val effective = viewModel.resolveSiteProtection(t)
+            val baseLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
+            val enabledLists = BrowserProtectionPolicy.filterEnabledListsForSite(baseLists, effective)
             val searchUnwrapped = viewModel.adBlockEngine.unwrapSearchClickUrl(url)
             val searchTarget = searchUnwrapped ?: url
-            val cleanUrl = if (s.adBlocking && !t.disableAdblockOnSite) {
+            val cleanUrl = if (!effective.allProtectionsDisabled && effective.trackerBlocking) {
                 viewModel.adBlockEngine.stripTrackingParams(searchTarget, enabledLists)
             } else {
                 searchTarget
             }
             if (!cleanUrl.startsWith("http", true)) {
-                viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                viewModel.recordShieldBlock(ShieldBlockCategory.POPUP, tabId, t.url, url)
                 return@post
             }
 
@@ -293,12 +482,16 @@ internal class UdmJsBridge(
                 viewModel.addBrowserTab(cleanUrl, t.incognito)
                 return@post
             }
+            if (!effective.popupBlocking && !effective.adBlocking) {
+                viewModel.addBrowserTab(cleanUrl, t.incognito)
+                return@post
+            }
 
             val isFromSearch = viewModel.adBlockEngine.isSearchEngineHost(t.url)
-            val siteExempt = isSiteShieldExempt(viewModel, t.url, s, t)
+            val siteExempt = effective.allProtectionsDisabled || !effective.popupBlocking
             val age = System.currentTimeMillis() - tapTargetState.ts
             val isFreshTap = age in 0..1600L
-            val unwrapped = if (!siteExempt) {
+            val unwrapped = if (!siteExempt && effective.redirectBlocking) {
                 viewModel.adBlockEngine.unwrapRedirectTarget(cleanUrl, enabledLists)
             } else null
             val finalUrl = unwrapped ?: cleanUrl
@@ -318,22 +511,22 @@ internal class UdmJsBridge(
                     tapType = if (isFreshTap) tapTargetState.tapType else "",
                     inSearchGrace = isFromSearch || searchUnwrapped != null || viewModel.isWithinSearchGrace(tabId)
                 ),
-                redirectMode = s.redirectProtectionMode,
+                redirectMode = if (effective.redirectBlocking) s.redirectProtectionMode else com.example.data.preferences.RedirectProtectionMode.DISABLED,
                 adProtectionMode = s.protectionMode,
-                adBlockingEnabled = s.adBlocking,
-                siteDisabled = t.disableAdblockOnSite,
+                adBlockingEnabled = effective.adBlocking,
+                siteDisabled = siteExempt,
                 allowedSites = s.allowedSites,
                 allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
                 blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
                 allowedRedirectDomains = s.allowedRedirectDomains,
                 blockedRedirectDomains = s.blockedRedirectDomains,
-                popupPolicy = s.popupPolicy,
+                popupPolicy = if (effective.popupBlocking) s.popupPolicy else com.example.data.preferences.PopupPolicy.ALWAYS_ALLOW,
                 enabledLists = enabledLists
             )
             when (decision.action) {
                 RedirectAction.BLOCK -> {
                     viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, decision.resolvedUrl)
-                    viewModel.recordShieldBlock(BlockVerdict.BLOCK_POPUP)
+                    viewModel.recordShieldBlock(ShieldBlockCategory.POPUP, tabId, t.url, decision.resolvedUrl)
                 }
                 RedirectAction.CONFIRM -> {
                     viewModel.requestRedirectPermission(
@@ -361,26 +554,25 @@ internal class UdmJsBridge(
     fun isShieldActiveForUrl(url: String): Boolean {
         val t = latestTab()
         val s = latestSettings()
-        if (!s.adBlocking || s.protectionMode == ProtectionMode.DISABLED || t.disableAdblockOnSite) {
-            return false
-        }
+        val mainUrl = t.url
+        val targetUrl = url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: mainUrl
+        val effective = viewModel.resolveSiteProtection(t, targetUrl)
+        if (!effective.adBlocking && !effective.cosmeticFiltering) return false
         val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
         if (!enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) &&
             !enabledLists.contains(AdBlockEngine.LIST_EASYLIST)
         ) {
             return false
         }
-        val mainUrl = t.url
-        val targetUrl = url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: mainUrl
         if (targetUrl.isNotBlank() && (
-                isSiteShieldExempt(viewModel, targetUrl, s, t) ||
+                effective.allProtectionsDisabled ||
                     viewModel.adBlockEngine.isCompatProtectedUrl(targetUrl) ||
                     viewModel.adBlockEngine.isSearchEngineHost(targetUrl)
                 )
         ) {
             return false
         }
-        if (mainUrl.isNotBlank() && isSiteShieldExempt(viewModel, mainUrl, s, t)) {
+        if (mainUrl.isNotBlank() && viewModel.resolveSiteProtection(t, mainUrl).allProtectionsDisabled) {
             return false
         }
         return true
@@ -390,19 +582,17 @@ internal class UdmJsBridge(
     fun isPrivacyActiveForUrl(url: String): Boolean {
         val t = latestTab()
         val s = latestSettings()
-        if (!s.adBlocking || s.protectionMode == ProtectionMode.DISABLED || t.disableAdblockOnSite) {
-            return false
-        }
+        val targetUrl = url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: t.url
+        val effective = viewModel.resolveSiteProtection(t, targetUrl)
+        if (!effective.trackerBlocking || effective.allProtectionsDisabled) return false
         val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
         if (!enabledLists.contains(AdBlockEngine.LIST_EASYPRIVACY) &&
             !enabledLists.contains(AdBlockEngine.LIST_UBLOCK_PRIVACY)
         ) {
             return false
         }
-        val targetUrl = url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: t.url
         return targetUrl.isBlank() || (
-            !isSiteShieldExempt(viewModel, targetUrl, s, t) &&
-                !viewModel.adBlockEngine.isCompatProtectedUrl(targetUrl) &&
+            !viewModel.adBlockEngine.isCompatProtectedUrl(targetUrl) &&
                 !viewModel.adBlockEngine.isSearchEngineHost(targetUrl)
             )
     }
@@ -411,17 +601,15 @@ internal class UdmJsBridge(
     fun isQuickFixesActiveForUrl(url: String): Boolean {
         val t = latestTab()
         val s = latestSettings()
-        if (!s.adBlocking || s.protectionMode == ProtectionMode.DISABLED || t.disableAdblockOnSite) {
-            return false
-        }
+        val targetUrl = url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: t.url
+        val effective = viewModel.resolveSiteProtection(t, targetUrl)
+        if (effective.allProtectionsDisabled) return false
         val enabledLists = viewModel.adBlockEngine.enabledSet(s.filterLists)
         if (!enabledLists.contains(AdBlockEngine.LIST_UBLOCK_QUICKFIXES)) {
             return false
         }
-        val targetUrl = url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: t.url
         return targetUrl.isBlank() || (
-            !isSiteShieldExempt(viewModel, targetUrl, s, t) &&
-                !viewModel.adBlockEngine.isCompatProtectedUrl(targetUrl) &&
+            !viewModel.adBlockEngine.isCompatProtectedUrl(targetUrl) &&
                 !viewModel.adBlockEngine.isSearchEngineHost(targetUrl)
             )
     }

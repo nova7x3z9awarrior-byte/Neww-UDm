@@ -72,12 +72,20 @@ data class DownloadChunkEntity(
     val retryCount: Int = 0
 )
 
+@Entity(tableName = "bookmark_folders")
+data class BookmarkFolderEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val name: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 @Entity(tableName = "bookmarks")
 data class BookmarkEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val title: String,
     val url: String,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val folderId: Long = 0L
 )
 
 @Entity(tableName = "history")

@@ -51,8 +51,16 @@ object DashManifestParser {
         val minUpdatePeriodSec: Double,
         val timeShiftBufferDepthSec: Double,
         val videoRepresentations: List<DashRepresentation>,
-        val audioRepresentations: List<DashRepresentation>
+        val audioRepresentations: List<DashRepresentation>,
+        val title: String = "",
+        val locationUrl: String = "",
+        val drmSchemes: List<String> = emptyList()
     ) {
+        val isDynamic: Boolean get() = isLive
+        val durationSeconds: Double get() = durationSec
+        val videoReps: List<DashRepresentation> get() = videoRepresentations
+        val audioReps: List<DashRepresentation> get() = audioRepresentations
+
         val estimatedTotalBytes: Long
             get() {
                 if (isLive || durationSec <= 0.0) return -1L
@@ -63,6 +71,12 @@ object DashManifestParser {
                 return (durationSec * (totalBw / 8.0)).toLong().coerceAtLeast(1024L)
             }
     }
+
+    private data class ParsedPeriod(
+        val durationSec: Double,
+        val videoReps: List<DashRepresentation>,
+        val audioReps: List<DashRepresentation>
+    )
 
     private data class TimelineEntry(val startTime: Long?, val duration: Long, val repeat: Int)
 
@@ -123,12 +137,16 @@ object DashManifestParser {
         parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
         parser.setInput(StringReader(xmlText))
 
+        var seenMpd = false
         var isLive = false
         var mpdDurationSec = 0.0
         var minUpdateSec = 4.0
         var timeShiftSec = 30.0
         var availabilityStartMs = 0L
         var mpdBaseUrl = mpdUrl
+        var mpdTitle = ""
+        var mpdLocationUrl = ""
+        val drmSchemes = LinkedHashSet<String>()
 
         var currentPeriodBase = mpdBaseUrl
         var periodDurationSec = 0.0
@@ -136,8 +154,7 @@ object DashManifestParser {
         var periodList: SegmentListSpec? = null
         var periodBase: SegmentBaseSpec? = null
 
-        val allVideo = mutableListOf<DashRepresentation>()
-        val allAudio = mutableListOf<DashRepresentation>()
+        val collectedPeriods = mutableListOf<ParsedPeriod>()
 
         var inPeriod = false
         var inAdaptation = false
@@ -146,9 +163,13 @@ object DashManifestParser {
         var inSegmentTimeline = false
         var inSegmentList = false
         var inSegmentBase = false
+        var inProgramInfo = false
+        var collectingTitle = false
+        var collectingLocation = false
         var collectingBaseUrl = false
         var baseUrlTarget = ""
         val baseUrlBuf = StringBuilder()
+        val textBuf = StringBuilder()
 
         var currentAdaptation: RawAdaptationSet? = null
         var currentRep: RawRepresentation? = null
@@ -174,6 +195,8 @@ object DashManifestParser {
 
         fun finalizePeriodAdaptations(adaptations: List<RawAdaptationSet>) {
             val effectiveDuration = if (periodDurationSec > 0.0) periodDurationSec else mpdDurationSec
+            val periodVideo = mutableListOf<DashRepresentation>()
+            val periodAudio = mutableListOf<DashRepresentation>()
             for (asSet in adaptations) {
                 val effectiveType = inferContentType(asSet.contentType, asSet.mimeType, asSet.representations.firstOrNull()?.mimeType.orEmpty())
                 if (effectiveType != "video" && effectiveType != "audio") continue
@@ -213,36 +236,50 @@ object DashManifestParser {
                         initRangeHeader = resolved.initRangeHeader,
                         segments = resolved.segments
                     )
-                    if (effectiveType == "video") allVideo.add(parsedRep) else allAudio.add(parsedRep)
+                    if (effectiveType == "video") periodVideo.add(parsedRep) else periodAudio.add(parsedRep)
                 }
+            }
+            if (periodVideo.isNotEmpty() || periodAudio.isNotEmpty()) {
+                collectedPeriods.add(ParsedPeriod(periodDurationSec, periodVideo, periodAudio))
             }
         }
 
         val periodAdaptations = mutableListOf<RawAdaptationSet>()
-        var event = parser.eventType
-        while (event != XmlPullParser.END_DOCUMENT) {
-            val tag = parser.name?.substringAfter(':') ?: ""
-            when (event) {
-                XmlPullParser.START_TAG -> {
-                    when (tag) {
-                        "MPD" -> {
-                            isLive = parser.getAttributeValue(null, "type").equals("dynamic", ignoreCase = true)
-                            mpdDurationSec = parseIsoDurationSec(parser.getAttributeValue(null, "mediaPresentationDuration"))
-                            minUpdateSec = parseIsoDurationSec(parser.getAttributeValue(null, "minimumUpdatePeriod"))
-                                .takeIf { it > 0.0 } ?: 4.0
-                            timeShiftSec = parseIsoDurationSec(parser.getAttributeValue(null, "timeShiftBufferDepth"))
-                                .takeIf { it > 0.0 } ?: 30.0
-                            availabilityStartMs = parseIsoDateTimeMs(parser.getAttributeValue(null, "availabilityStartTime"))
-                        }
-                        "Period" -> {
-                            inPeriod = true
-                            currentPeriodBase = mpdBaseUrl
-                            periodDurationSec = parseIsoDurationSec(parser.getAttributeValue(null, "duration"))
-                            periodTemplate = null
-                            periodList = null
-                            periodBase = null
-                            periodAdaptations.clear()
-                        }
+        try {
+            var event = parser.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                val tag = parser.name?.substringAfter(':') ?: ""
+                when (event) {
+                    XmlPullParser.START_TAG -> {
+                        when (tag) {
+                            "MPD" -> {
+                                seenMpd = true
+                                isLive = parser.getAttributeValue(null, "type").equals("dynamic", ignoreCase = true)
+                                mpdDurationSec = parseIsoDurationSec(parser.getAttributeValue(null, "mediaPresentationDuration"))
+                                minUpdateSec = parseIsoDurationSec(parser.getAttributeValue(null, "minimumUpdatePeriod"))
+                                    .takeIf { it > 0.0 } ?: 4.0
+                                timeShiftSec = parseIsoDurationSec(parser.getAttributeValue(null, "timeShiftBufferDepth"))
+                                    .takeIf { it > 0.0 } ?: 30.0
+                                availabilityStartMs = parseIsoDateTimeMs(parser.getAttributeValue(null, "availabilityStartTime"))
+                            }
+                            "ProgramInformation" -> inProgramInfo = true
+                            "Title" -> if (inProgramInfo) {
+                                collectingTitle = true
+                                textBuf.setLength(0)
+                            }
+                            "Location" -> if (!inPeriod) {
+                                collectingLocation = true
+                                textBuf.setLength(0)
+                            }
+                            "Period" -> {
+                                inPeriod = true
+                                currentPeriodBase = mpdBaseUrl
+                                periodDurationSec = parseIsoDurationSec(parser.getAttributeValue(null, "duration"))
+                                periodTemplate = null
+                                periodList = null
+                                periodBase = null
+                                periodAdaptations.clear()
+                            }
                         "AdaptationSet" -> {
                             inAdaptation = true
                             currentAdaptation = RawAdaptationSet(
@@ -274,13 +311,16 @@ object DashManifestParser {
                             )
                         }
                         "ContentProtection" -> {
-                            val scheme = parser.getAttributeValue(null, "schemeIdUri").orEmpty().lowercase()
+                            val scheme = parser.getAttributeValue(null, "schemeIdUri").orEmpty().trim()
+                            val schemeLower = scheme.lowercase()
                             // Clear DRM schemes that require Widevine/PlayReady/CENC decryption keys
-                            val isEncrypted = scheme.contains("mp4protection") ||
-                                scheme.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") || // Widevine
-                                scheme.contains("9a04f079-9840-4286-ab92-e65be0885f95") || // PlayReady
-                                scheme.contains("94ce86fb-07ff-4f43-adb8-93d2fa968ca2")    // FairPlay
+                            val isEncrypted = schemeLower.contains("mp4protection") ||
+                                schemeLower.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") || // Widevine
+                                schemeLower.contains("9a04f079-9840-4286-ab92-e65be0885f95") || // PlayReady
+                                schemeLower.contains("94ce86fb-07ff-4f43-adb8-93d2fa968ca2") || // FairPlay
+                                schemeLower.contains("1077efec-c0b2-4d02-ace3-3c1e52e2fb4b")    // ClearKey CENC
                             if (isEncrypted) {
+                                if (scheme.isNotBlank()) drmSchemes.add(scheme)
                                 if (inRepresentation) currentRep = currentRep?.copy(isDrm = true)
                                 else if (inAdaptation) currentAdaptation = currentAdaptation?.copy(isDrm = true)
                             }
@@ -349,9 +389,21 @@ object DashManifestParser {
                 }
                 XmlPullParser.TEXT -> {
                     if (collectingBaseUrl) baseUrlBuf.append(parser.text.orEmpty())
+                    if (collectingTitle || collectingLocation) textBuf.append(parser.text.orEmpty())
                 }
                 XmlPullParser.END_TAG -> {
                     when (tag) {
+                        "Title" -> if (collectingTitle) {
+                            collectingTitle = false
+                            val t = textBuf.toString().trim()
+                            if (t.isNotBlank() && mpdTitle.isBlank()) mpdTitle = t
+                        }
+                        "ProgramInformation" -> inProgramInfo = false
+                        "Location" -> if (collectingLocation) {
+                            collectingLocation = false
+                            val loc = textBuf.toString().trim()
+                            if (loc.isNotBlank()) mpdLocationUrl = resolveUrl(mpdUrl, loc)
+                        }
                         "BaseURL" -> {
                             collectingBaseUrl = false
                             applyBaseUrl(baseUrlBuf.toString())
@@ -398,11 +450,7 @@ object DashManifestParser {
                         }
                         "Period" -> {
                             inPeriod = false
-                            // Only collect representations from the first period that contains media if VOD has ads,
-                            // or accumulate cleanly when previous periods had no streams.
-                            if (allVideo.isEmpty() && allAudio.isEmpty()) {
-                                finalizePeriodAdaptations(periodAdaptations)
-                            }
+                            finalizePeriodAdaptations(periodAdaptations)
                             periodAdaptations.clear()
                         }
                     }
@@ -410,14 +458,39 @@ object DashManifestParser {
             }
             event = parser.next()
         }
+        } catch (e: Exception) {
+            throw IllegalStateException("Malformed DASH MPD manifest: ${e.message ?: "parse error"}", e)
+        }
+
+        if (!seenMpd) {
+            throw IllegalStateException("Invalid DASH MPD manifest (missing <MPD> root element)")
+        }
+
+        val chosenPeriod = when {
+            collectedPeriods.size <= 1 -> collectedPeriods.firstOrNull()
+            isLive -> collectedPeriods.firstOrNull()
+            else -> {
+                // Skip short ad pre-rolls (<= 30s) when a longer main content period is present
+                collectedPeriods
+                    .filter { it.durationSec > 30.0 }
+                    .maxByOrNull { it.durationSec }
+                    ?: collectedPeriods.firstOrNull { it.durationSec <= 0.0 }
+                    ?: collectedPeriods.maxByOrNull { it.durationSec }
+                    ?: collectedPeriods.firstOrNull()
+            }
+        }
+        val effectiveMpdDuration = if (mpdDurationSec > 0.0) mpdDurationSec else (chosenPeriod?.durationSec ?: 0.0)
 
         return ParsedMpd(
             isLive = isLive,
-            durationSec = mpdDurationSec,
+            durationSec = effectiveMpdDuration,
             minUpdatePeriodSec = minUpdateSec.coerceIn(1.5, 15.0),
             timeShiftBufferDepthSec = timeShiftSec.coerceIn(6.0, 3600.0),
-            videoRepresentations = allVideo,
-            audioRepresentations = allAudio
+            videoRepresentations = chosenPeriod?.videoReps ?: emptyList(),
+            audioRepresentations = chosenPeriod?.audioReps ?: emptyList(),
+            title = mpdTitle,
+            locationUrl = mpdLocationUrl,
+            drmSchemes = drmSchemes.toList()
         )
     }
 
@@ -447,6 +520,40 @@ object DashManifestParser {
         }
         val pool = langMatch.ifEmpty { usable }
         return pool.maxByOrNull { it.bandwidth } ?: pool.first()
+    }
+
+    /**
+     * Pairs video and audio representations ensuring matching container/codec compatibility
+     * (MP4+AAC/AC-3 with MP4 video; WebM+Opus/Vorbis with WebM/VP9 video) while honoring quality & language.
+     */
+    fun selectCompatibleVideoAudioPair(
+        videoReps: List<DashRepresentation>,
+        audioReps: List<DashRepresentation>,
+        preferredQuality: String = "Best",
+        preferredLanguage: String = "English"
+    ): Pair<DashRepresentation?, DashRepresentation?> {
+        val video = selectVideoRepresentation(videoReps, preferredQuality)
+        if (audioReps.isEmpty()) return video to null
+        val usableAudio = audioReps.filter { !it.isDrmProtected }.ifEmpty { audioReps }
+        val langAudio = usableAudio.filter {
+            StreamContainerMuxer.languageMatches(it.language, null, preferredLanguage)
+        }.ifEmpty { usableAudio }
+
+        if (video == null) {
+            return null to (langAudio.maxByOrNull { it.bandwidth } ?: langAudio.firstOrNull())
+        }
+        val isVideoWebm = video.mimeType.contains("webm", ignoreCase = true) ||
+            video.codecs.startsWith("vp", ignoreCase = true)
+        val containerMatched = langAudio.filter { audio ->
+            val isAudioWebm = audio.mimeType.contains("webm", ignoreCase = true) ||
+                audio.codecs.contains("opus", ignoreCase = true) ||
+                audio.codecs.contains("vorbis", ignoreCase = true)
+            isAudioWebm == isVideoWebm
+        }
+        val bestAudio = containerMatched.maxByOrNull { it.bandwidth }
+            ?: langAudio.maxByOrNull { it.bandwidth }
+            ?: langAudio.firstOrNull()
+        return video to bestAudio
     }
 
     private data class ResolvedSegments(

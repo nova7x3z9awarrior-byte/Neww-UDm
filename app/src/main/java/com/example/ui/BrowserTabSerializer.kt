@@ -1,12 +1,19 @@
 package com.example.ui
 
+import android.os.Bundle
+import android.os.Parcel
 import com.example.data.preferences.CustomSearchEngine
 import com.example.data.preferences.UdmSettings
+import java.io.File
 import java.net.URLEncoder
 import org.json.JSONArray
 import org.json.JSONObject
 
 internal object BrowserTabSerializer {
+
+    private const val TAB_STATE_DIR = "tab_states"
+    private const val MAX_BUNDLE_BYTES = 1_572_864 // 1.5 MB cap per tab for low-RAM devices
+    private const val MAX_RESTORED_TABS = 30
 
     data class RestoredTabs(
         val tabs: List<BrowserTab>,
@@ -19,23 +26,31 @@ internal object BrowserTabSerializer {
             val root = JSONObject(raw)
             val arr = root.optJSONArray("tabs")
             val savedActiveId = root.optString("activeTabId", "")
+            val seenIds = hashSetOf<String>()
             val restored = buildList {
                 if (arr != null) {
-                    for (i in 0 until arr.length()) {
+                    val cap = minOf(arr.length(), MAX_RESTORED_TABS)
+                    for (i in 0 until cap) {
                         val o = arr.optJSONObject(i) ?: continue
-                        val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
-                        val url = o.optString("url", "")
+                        val id = o.optString("id").trim().takeIf { it.isNotBlank() && seenIds.add(it) } ?: continue
+                        val rawUrl = o.optString("url", "").trim()
+                        val url = if (rawUrl.isBlank() ||
+                            rawUrl.startsWith("http://", true) ||
+                            rawUrl.startsWith("https://", true)
+                        ) rawUrl else ""
                         val title = o.optString("title").ifBlank { if (url.isBlank()) "New Tab" else url }
                         val subtitle = o.optString("subtitle").ifBlank { if (url.isBlank()) "Start Page" else url }
                         val desktopSite = o.optBoolean("desktopSite", false)
+                        val scrollY = o.optInt("scrollY", 0).coerceAtLeast(0)
                         add(
                             BrowserTab(
                                 id = id,
-                                title = title,
-                                subtitle = subtitle,
-                                url = url,
+                                title = title.take(200),
+                                subtitle = subtitle.take(300),
+                                url = url.take(2048),
                                 incognito = false,
-                                desktopSite = desktopSite
+                                desktopSite = desktopSite,
+                                scrollY = scrollY
                             )
                         )
                     }
@@ -48,7 +63,8 @@ internal object BrowserTabSerializer {
     fun encodeTabsJson(tabs: List<BrowserTab>, activeTabId: String): String? {
         return runCatching {
             val arr = JSONArray()
-            for (t in tabs) {
+            for (t in tabs.take(MAX_RESTORED_TABS)) {
+                if (t.incognito) continue
                 arr.put(
                     JSONObject().apply {
                         put("id", t.id)
@@ -56,6 +72,7 @@ internal object BrowserTabSerializer {
                         put("subtitle", t.subtitle)
                         put("url", t.url)
                         put("desktopSite", t.desktopSite)
+                        put("scrollY", t.scrollY.coerceAtLeast(0))
                     }
                 )
             }
@@ -64,6 +81,78 @@ internal object BrowserTabSerializer {
                 put("tabs", arr)
             }.toString()
         }.getOrNull()
+    }
+
+    private fun tabStateFile(filesDir: File, tabId: String): File {
+        val safeId = tabId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        return File(File(filesDir, TAB_STATE_DIR), "$safeId.bin")
+    }
+
+    fun saveWebViewStateToFile(filesDir: File, tabId: String, state: Bundle): Boolean {
+        if (state.isEmpty) return false
+        return runCatching {
+            val parcel = Parcel.obtain()
+            val bytes = try {
+                state.writeToParcel(parcel, 0)
+                parcel.marshall()
+            } finally {
+                parcel.recycle()
+            }
+            if (bytes.isEmpty() || bytes.size > MAX_BUNDLE_BYTES) return@runCatching false
+            val target = tabStateFile(filesDir, tabId)
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    fun loadWebViewStateFromFile(filesDir: File, tabId: String): Bundle? {
+        val file = tabStateFile(filesDir, tabId)
+        if (!file.exists() || !file.isFile || file.length() <= 0L || file.length() > MAX_BUNDLE_BYTES) {
+            return null
+        }
+        return runCatching {
+            val bytes = file.readBytes()
+            val parcel = Parcel.obtain()
+            try {
+                parcel.unmarshall(bytes, 0, bytes.size)
+                parcel.setDataPosition(0)
+                val restored = Bundle.CREATOR.createFromParcel(parcel)
+                if (restored != null) {
+                    // Force eager unparceling of internal ArrayMap to detect corrupt bytes immediately
+                    val count = restored.size()
+                    if (count > 0) restored else null
+                } else null
+            } finally {
+                parcel.recycle()
+            }
+        }.onFailure {
+            runCatching { file.delete() }
+        }.getOrNull()
+    }
+
+    fun deleteWebViewStateFile(filesDir: File, tabId: String) {
+        runCatching { tabStateFile(filesDir, tabId).delete() }
+    }
+
+    fun pruneOrphanTabStateFiles(filesDir: File, activeTabIds: Set<String>) {
+        runCatching {
+            val dir = File(filesDir, TAB_STATE_DIR)
+            if (!dir.exists() || !dir.isDirectory) return
+            val validNames = activeTabIds.mapTo(hashSetOf()) {
+                it.replace(Regex("[^a-zA-Z0-9_-]"), "_") + ".bin"
+            }
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name !in validNames) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
     }
 
     fun buildAddressOrSearchUrl(input: String, currentSettings: UdmSettings): String {

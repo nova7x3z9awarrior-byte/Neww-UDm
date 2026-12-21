@@ -26,7 +26,9 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,14 +50,31 @@ import com.example.ui.components.HairlineDivider
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
 
+internal fun isDownloadableHttpUrl(url: String?): Boolean {
+    val clean = url?.trim().orEmpty()
+    return clean.startsWith("http://", ignoreCase = true) ||
+        clean.startsWith("https://", ignoreCase = true)
+}
+
 data class BrowserLongPressTarget(
     val linkUrl: String? = null,
-    val imageUrl: String? = null
+    val imageUrl: String? = null,
+    val videoUrl: String? = null,
+    val posterUrl: String? = null,
+    val title: String? = null,
+    val hasBlobVideo: Boolean = false
 ) {
     val primaryUrl: String
-        get() = linkUrl?.takeIf { it.isNotBlank() } ?: imageUrl.orEmpty()
-    val hasLink: Boolean get() = !linkUrl.isNullOrBlank()
-    val hasImage: Boolean get() = !imageUrl.isNullOrBlank()
+        get() = videoUrl?.takeIf(::isDownloadableHttpUrl)
+            ?: linkUrl?.takeIf(::isDownloadableHttpUrl)
+            ?: imageUrl?.takeIf(::isDownloadableHttpUrl)
+            ?: posterUrl?.takeIf(::isDownloadableHttpUrl)
+            ?: ""
+    val hasLink: Boolean get() = isDownloadableHttpUrl(linkUrl)
+    val hasImage: Boolean get() = isDownloadableHttpUrl(imageUrl)
+    val hasDownloadableVideo: Boolean get() = isDownloadableHttpUrl(videoUrl)
+    val hasVideo: Boolean get() = hasDownloadableVideo || hasBlobVideo
+    val hasAnyTarget: Boolean get() = hasLink || hasImage || hasVideo
 }
 
 @Composable
@@ -74,11 +93,17 @@ fun BrowserLinkContextSheet(
         Uri.parse(primaryUrl).host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
     }.getOrNull()
     val headerBadgeText = when {
+        target.hasVideo && target.hasLink -> "VIDEO & LINK"
+        target.hasVideo -> "VIDEO OPTIONS"
         target.hasLink && target.hasImage -> "LINK & IMAGE"
         target.hasImage -> "IMAGE OPTIONS"
         else -> "LINK OPTIONS"
     }
-    val headerIcon = if (!target.hasLink && target.hasImage) Icons.Rounded.Image else Icons.Rounded.Link
+    val headerIcon = when {
+        target.hasVideo -> Icons.Rounded.Videocam
+        !target.hasLink && target.hasImage -> Icons.Rounded.Image
+        else -> Icons.Rounded.Link
+    }
     val outerInteraction = remember { MutableInteractionSource() }
     val innerInteraction = remember { MutableInteractionSource() }
 
@@ -118,7 +143,6 @@ fun BrowserLinkContextSheet(
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
                 ) {
-                    // Header with icon, type badge, and compact URL preview
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -155,7 +179,9 @@ fun BrowserLinkContextSheet(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = primaryUrl,
+                                text = primaryUrl.ifBlank {
+                                    target.title?.takeIf { it.isNotBlank() } ?: "Streaming / Blob Video"
+                                },
                                 style = UdmMonoTextStyle,
                                 color = p.textPrimary,
                                 fontSize = 13.sp,
@@ -168,13 +194,84 @@ fun BrowserLinkContextSheet(
 
                     HairlineDivider()
 
-                    // Action rows inside centered popup
+                    if (target.hasDownloadableVideo) {
+                        val vid = target.videoUrl.orEmpty()
+                        ContextMenuActionRow(
+                            icon = Icons.Rounded.PlayArrow,
+                            label = "Open video in new tab",
+                            accented = true,
+                            testTag = "context_open_video_new_tab",
+                            onClick = {
+                                onDismiss()
+                                onOpenInNewTab(vid)
+                            }
+                        )
+                        HairlineDivider()
+                        ContextMenuActionRow(
+                            icon = Icons.Rounded.Download,
+                            label = "Download video",
+                            accented = true,
+                            testTag = "context_download_video",
+                            onClick = {
+                                onDismiss()
+                                onDownloadLink(vid)
+                            }
+                        )
+                        HairlineDivider()
+                        ContextMenuActionRow(
+                            icon = Icons.Rounded.ContentCopy,
+                            label = "Copy video link",
+                            testTag = "context_copy_video_link",
+                            onClick = {
+                                onDismiss()
+                                onCopyLink(vid)
+                            }
+                        )
+                        HairlineDivider()
+                        ContextMenuActionRow(
+                            icon = Icons.Rounded.Share,
+                            label = "Share video link",
+                            testTag = "context_share_video",
+                            onClick = {
+                                onDismiss()
+                                onShareLink(vid)
+                            }
+                        )
+                        if (target.hasLink || target.hasImage) {
+                            HairlineDivider()
+                        }
+                    } else if (target.hasBlobVideo) {
+                        Text(
+                            text = "This player uses a temporary blob stream. Use the detected media badge in the toolbar to download the underlying stream.",
+                            color = p.textSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+                        )
+                        val poster = target.posterUrl
+                        if (isDownloadableHttpUrl(poster) && poster != null) {
+                            HairlineDivider()
+                            ContextMenuActionRow(
+                                icon = Icons.Rounded.Download,
+                                label = "Download video poster",
+                                testTag = "context_download_poster",
+                                onClick = {
+                                    onDismiss()
+                                    onDownloadLink(poster)
+                                }
+                            )
+                        }
+                        if (target.hasLink || target.hasImage) {
+                            HairlineDivider()
+                        }
+                    }
+
                     if (target.hasLink) {
                         val link = target.linkUrl.orEmpty()
                         ContextMenuActionRow(
                             icon = Icons.Rounded.Add,
                             label = "Open in new tab",
-                            accented = true,
+                            accented = !target.hasDownloadableVideo,
                             testTag = "context_open_new_tab",
                             onClick = {
                                 onDismiss()
@@ -205,7 +302,7 @@ fun BrowserLinkContextSheet(
                         ContextMenuActionRow(
                             icon = Icons.Rounded.Download,
                             label = "Download link",
-                            accented = true,
+                            accented = !target.hasDownloadableVideo,
                             testTag = "context_download_link",
                             onClick = {
                                 onDismiss()
@@ -251,7 +348,7 @@ fun BrowserLinkContextSheet(
                         ContextMenuActionRow(
                             icon = Icons.Rounded.Image,
                             label = "Open image in new tab",
-                            accented = true,
+                            accented = !target.hasDownloadableVideo,
                             testTag = "context_open_image_new_tab",
                             onClick = {
                                 onDismiss()
@@ -282,7 +379,7 @@ fun BrowserLinkContextSheet(
                         ContextMenuActionRow(
                             icon = Icons.Rounded.Download,
                             label = "Download image",
-                            accented = true,
+                            accented = !target.hasDownloadableVideo,
                             testTag = "context_download_image",
                             onClick = {
                                 onDismiss()

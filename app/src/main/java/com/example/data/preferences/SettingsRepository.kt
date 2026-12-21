@@ -103,6 +103,15 @@ val DEFAULT_FILTER_LISTS = listOf(
     FilterListConfig("hagezi_pro", "HaGeZi Pro: trackers and telemetry", "Tracking, telemetry and ad servers that DNS blockers catch.", true)
 )
 
+data class SiteProtectionConfig(
+    val adBlocking: Boolean = true,
+    val trackerBlocking: Boolean = true,
+    val cosmeticFiltering: Boolean = true,
+    val popupBlocking: Boolean = true,
+    val redirectBlocking: Boolean = true,
+    val thirdPartyCookies: Boolean = false
+)
+
 data class UdmSettings(
     // App
     val appVersion: String = BuildConfig.VERSION_NAME,
@@ -131,6 +140,7 @@ data class UdmSettings(
     val textSizePct: Int = 100,
     val darkPages: Boolean = true,
     val desktopSiteByDefault: Boolean = false,
+    val perSiteDesktopMode: Map<String, Boolean> = emptyMap(),
     val startPageMode: String = "Often visited sites · Bookmarks",
 
     // Browser -> Privacy & Ads
@@ -142,6 +152,7 @@ data class UdmSettings(
     val filterListsCount: Int = DEFAULT_FILTER_LISTS.size,
     val filterLists: List<FilterListConfig> = DEFAULT_FILTER_LISTS,
     val allowedSites: List<String> = emptyList(),
+    val siteProtections: Map<String, SiteProtectionConfig> = emptyMap(),
     val allowedRedirectPairs: Map<String, Set<String>> = emptyMap(),
     val blockedRedirectPairs: Map<String, Set<String>> = emptyMap(),
     val allowedRedirectDomains: List<String> = emptyList(),
@@ -333,6 +344,9 @@ class SettingsRepository(private val context: Context) {
         obj.put("textSizePct", s.textSizePct)
         obj.put("darkPages", s.darkPages)
         obj.put("desktopSiteByDefault", s.desktopSiteByDefault)
+        obj.put("perSiteDesktopMode", JSONObject().apply {
+            s.perSiteDesktopMode.forEach { (host, desktop) -> put(host, desktop) }
+        })
         obj.put("startPageMode", s.startPageMode)
         obj.put("privateBrowsingDefault", s.privateBrowsingDefault)
         obj.put("saveHistory", s.saveHistory)
@@ -346,6 +360,20 @@ class SettingsRepository(private val context: Context) {
             }
         })
         obj.put("allowedSites", JSONArray(s.allowedSites))
+        obj.put("siteProtections", JSONObject().apply {
+            s.siteProtections.forEach { (host, cfg) ->
+                put(
+                    host,
+                    JSONObject()
+                        .put("adBlocking", cfg.adBlocking)
+                        .put("trackerBlocking", cfg.trackerBlocking)
+                        .put("cosmeticFiltering", cfg.cosmeticFiltering)
+                        .put("popupBlocking", cfg.popupBlocking)
+                        .put("redirectBlocking", cfg.redirectBlocking)
+                        .put("thirdPartyCookies", cfg.thirdPartyCookies)
+                )
+            }
+        })
         obj.put("allowedRedirectPairs", JSONObject().apply {
             s.allowedRedirectPairs.forEach { (src, targets) ->
                 put(src, JSONArray(targets.toList()))
@@ -494,6 +522,39 @@ class SettingsRepository(private val context: Context) {
             val decodedBlockedRedirectPairs = decodeRedirectPairsMap("blockedRedirectPairs")
             val decodedAllowedRedirectDomains = decodeStringList("allowedRedirectDomains")
             val decodedBlockedRedirectDomains = decodeStringList("blockedRedirectDomains")
+            val decodedPerSiteDesktop = buildMap<String, Boolean> {
+                val mapObj = o.optJSONObject("perSiteDesktopMode")
+                if (mapObj != null) {
+                    val keys = mapObj.keys()
+                    while (keys.hasNext()) {
+                        val h = keys.next().trim().lowercase()
+                        if (h.isNotEmpty()) put(h, mapObj.optBoolean(h, false))
+                    }
+                }
+            }
+            val decodedSiteProtections = buildMap<String, SiteProtectionConfig> {
+                val mapObj = o.optJSONObject("siteProtections")
+                if (mapObj != null) {
+                    val keys = mapObj.keys()
+                    while (keys.hasNext()) {
+                        val h = keys.next().trim().lowercase()
+                        val cfgObj = mapObj.optJSONObject(h) ?: continue
+                        if (h.isNotEmpty()) {
+                            put(
+                                h,
+                                SiteProtectionConfig(
+                                    adBlocking = cfgObj.optBoolean("adBlocking", true),
+                                    trackerBlocking = cfgObj.optBoolean("trackerBlocking", true),
+                                    cosmeticFiltering = cfgObj.optBoolean("cosmeticFiltering", true),
+                                    popupBlocking = cfgObj.optBoolean("popupBlocking", true),
+                                    redirectBlocking = cfgObj.optBoolean("redirectBlocking", true),
+                                    thirdPartyCookies = cfgObj.optBoolean("thirdPartyCookies", false)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
 
             d.copy(
                 updateFrequency = o.optString("updateFrequency", d.updateFrequency),
@@ -514,6 +575,7 @@ class SettingsRepository(private val context: Context) {
                 textSizePct = o.optInt("textSizePct", d.textSizePct).coerceIn(80, 200),
                 darkPages = o.optBoolean("darkPages", d.darkPages),
                 desktopSiteByDefault = o.optBoolean("desktopSiteByDefault", d.desktopSiteByDefault),
+                perSiteDesktopMode = decodedPerSiteDesktop,
                 startPageMode = o.optString("startPageMode", d.startPageMode),
                 privateBrowsingDefault = o.optBoolean("privateBrowsingDefault", d.privateBrowsingDefault),
                 saveHistory = o.optBoolean("saveHistory", d.saveHistory),
@@ -527,6 +589,7 @@ class SettingsRepository(private val context: Context) {
                 filterListsCount = decodedFilterLists.count { it.enabled },
                 filterLists = decodedFilterLists,
                 allowedSites = allowed,
+                siteProtections = decodedSiteProtections,
                 allowedRedirectPairs = decodedRedirectPairs,
                 blockedRedirectPairs = decodedBlockedRedirectPairs,
                 allowedRedirectDomains = decodedAllowedRedirectDomains,

@@ -635,8 +635,22 @@ object AdBlockScripts {
                     var adHostRe = /(doubleclick\.net|googlesyndication|googleadservices|adnxs\.com|pubmatic|rubiconproject|openx\.net|criteo|taboola|outbrain|mgid|adsterra|highperformanceformat|profitabledisplaynetwork|topcreativeformat|effectivegatecpm|exoclick|exosrv|popads|popcash|propellerads|onclkds|admaven|trafficjunky|juicyads|hilltopads|clickadu|monetag|alwingulla|acscdn|onclicka|tsyndicate|realsrv|magsrv|pemsrv|galaksion|richads|adcash|clickaine|evadav|rollerads|mondiad)/i;
                     var adClassRe = /(^|[-_\s])(ad|ads|advert|advertisement|adslot|adbox|adunit|adwrapper|banner-ad|sponsor|sponsored|taboola|outbrain|popunder|adsterra)([-_\s]|$)/i;
 
+                    var protectedPlayerRe = /(jwplayer|video-js|vjs-|plyr|shaka|dplayer|artplayer|flowplayer|clappr|hlsjs|mediaelement|bitmovin|theoplayer|player-container|video-player|video-wrapper|player-controls)/i;
+
+                    function isProtectedUiElement(el) {
+                        if (!el || el === document.body || el === document.documentElement) return true;
+                        var tag = el.tagName;
+                        if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'MAIN' || tag === 'FORM' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return true;
+                        if (tag === 'A' && el.hasAttribute && el.hasAttribute('download')) return true;
+                        var idCls = String(el.id || '') + ' ' + String(el.className || '');
+                        if (protectedPlayerRe.test(idCls)) return true;
+                        if (el.closest && el.closest('.jwplayer, .video-js, .plyr, .shaka-video-container, .dplayer, .artplayer-app, video, audio, form, nav')) return true;
+                        if (el.querySelector && el.querySelector('video, audio, input, textarea, select, form, a[download], .jwplayer, .video-js, .plyr, .shaka-video-container, .dplayer, .artplayer-app')) return true;
+                        return false;
+                    }
+
                     function collapseNode(el) {
-                        if (!el || el === document.body || el === document.documentElement) return;
+                        if (isProtectedUiElement(el)) return;
                         el.classList.add('udm-collapsed-ad');
                         el.style.setProperty('display', 'none', 'important');
                         el.style.setProperty('height', '0px', 'important');
@@ -648,7 +662,7 @@ object AdBlockScripts {
 
                     function hasRealMediaOrText(el) {
                         if (!el) return false;
-                        if (el.querySelector('video, audio, input, textarea, button, form, select')) return true;
+                        if (el.querySelector('video, audio, input, textarea, button, form, select, a[download]')) return true;
                         var imgs = el.querySelectorAll('img');
                         for (var i = 0; i < imgs.length && i < 8; i++) {
                             if (imgs[i].naturalWidth > 20) return true;
@@ -661,8 +675,8 @@ object AdBlockScripts {
                     function collapseEmptyParents(startEl) {
                         var cur = startEl ? startEl.parentElement : null;
                         for (var depth = 0; depth < 3 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
-                            if (cur.tagName === 'MAIN' || cur.tagName === 'ARTICLE' || cur.tagName === 'HEADER' || cur.tagName === 'NAV' || cur.tagName === 'SECTION') break;
-                            if (!hasRealMediaOrText(cur)) {
+                            if (cur.tagName === 'MAIN' || cur.tagName === 'ARTICLE' || cur.tagName === 'HEADER' || cur.tagName === 'NAV' || cur.tagName === 'SECTION' || cur.tagName === 'FORM') break;
+                            if (!hasRealMediaOrText(cur) && !isProtectedUiElement(cur)) {
                                 var nextParent = cur.parentElement;
                                 collapseNode(cur);
                                 cur = nextParent;
@@ -726,14 +740,14 @@ object AdBlockScripts {
                             var explicitPush = document.querySelectorAll(pushSelectors);
                             for (var pIdx = 0; pIdx < explicitPush.length; pIdx++) {
                                 var pe = explicitPush[pIdx];
-                                if (!pe.querySelector('video, audio, input, form')) {
+                                if (!isProtectedUiElement(pe)) {
                                     collapseNode(pe);
                                     collapseEmptyParents(pe);
                                 }
                             }
 
                             var offerRe = /(a special offer for you|today.?s best deal|tap to see today|tap to claim|claim your reward|enable push notifications|allow notifications to continue|special offer.{0,30}get started|use vpn|vpn to watch|watch anything|streaming\s*&\s*video|install vpn|free vpn|fast vpn|recommended vpn|download vpn|turbo download|you have \d+ (new )?message|unread message|system warning|browser update required|clean your phone|tap to watch|unlock hd|exclusive deal|install our app|download faster)/i;
-                            var consentRe = /(cookie|consent|gdpr|privacy preference|manage cookies|accept all)/i;
+                            var consentRe = /(cookie|consent|gdpr|privacy preference|manage cookies|accept all|sign in|log in|checkout|password)/i;
 
                             function hasCloseTrigger(root) {
                                 try {
@@ -753,8 +767,7 @@ object AdBlockScripts {
 
                             function checkOfferContainer(el, textSource) {
                                 if (!el || (el.classList && el.classList.contains('udm-collapsed-ad'))) return false;
-                                if (el.tagName === 'HEADER' || el.tagName === 'NAV' || el.tagName === 'FOOTER' || el.tagName === 'MAIN' || el.tagName === 'FORM') return false;
-                                if (el.querySelector && el.querySelector('video, audio, input, textarea, select, form')) return false;
+                                if (isProtectedUiElement(el)) return false;
                                 var txt = (textSource || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
                                 if (txt.length < 6 || txt.length > 320 || consentRe.test(txt)) return false;
                                 if (offerRe.test(txt)) return true;
@@ -777,7 +790,7 @@ object AdBlockScripts {
                             var maxCheck = Math.min(promoNodes.length, 360);
                             for (var m = 0; m < maxCheck; m++) {
                                 var el = promoNodes[m];
-                                if (el.classList.contains('udm-collapsed-ad')) continue;
+                                if (el.classList.contains('udm-collapsed-ad') || isProtectedUiElement(el)) continue;
                                 var st = getComputedStyle(el);
                                 if (st.position !== 'fixed' && st.position !== 'sticky') continue;
                                 var z = parseInt(st.zIndex, 10);
@@ -808,10 +821,10 @@ object AdBlockScripts {
                                 var pair = checkedShadows[sh];
                                 if (!pair || !pair.host || !pair.shadow) continue;
                                 var hostEl = pair.host;
-                                if (hostEl.classList && hostEl.classList.contains('udm-collapsed-ad')) continue;
+                                if ((hostEl.classList && hostEl.classList.contains('udm-collapsed-ad')) || isProtectedUiElement(hostEl)) continue;
                                 var shTxt = (pair.shadow.textContent || '').replace(/\s+/g, ' ').trim();
                                 if (!shTxt || shTxt.length > 340 || consentRe.test(shTxt)) continue;
-                                if (pair.shadow.querySelector && pair.shadow.querySelector('video, audio, input, form')) continue;
+                                if (pair.shadow.querySelector && pair.shadow.querySelector('video, audio, input, form, a[download]')) continue;
                                 var shMatches = offerRe.test(shTxt);
                                 if (!shMatches && hasCloseTrigger(pair.shadow)) {
                                     var hostRect = hostEl.getBoundingClientRect();
@@ -841,6 +854,7 @@ object AdBlockScripts {
 
                     function sweepAdSpaces() {
                         try {
+                            if (document.hidden || window.__udmTabActive === false) return;
                             if (isPureVideoPlayerDoc()) {
                                 sweepClickHijackOverlays();
                                 return;
@@ -850,6 +864,7 @@ object AdBlockScripts {
                                 var f = iframes[i];
                                 if (f.classList.contains('udm-collapsed-ad')) continue;
                                 var src = f.getAttribute('src') || '';
+                                if (/player|embed|youtube|vimeo|dailymotion|twitch|stream|video/i.test(src) && !adHostRe.test(src)) continue;
                                 var idCls = (f.id || '') + ' ' + (f.className || '');
                                 var blockedEmpty = false;
                                 try {
@@ -875,6 +890,7 @@ object AdBlockScripts {
                     }
 
                     window.__udmSweepAdSpaces = sweepAdSpaces;
+                    if (window.__udmTabActive === undefined) window.__udmTabActive = true;
                     sweepAdSpaces();
 
                     if (!window.__udmCosmeticApplied) {
@@ -884,19 +900,203 @@ object AdBlockScripts {
                         setTimeout(sweepAdSpaces, 2400);
                         var sweepTimer = null;
                         var obs = new MutationObserver(function(muts) {
+                            if (document.hidden || window.__udmTabActive === false) return;
                             if (sweepTimer || !muts || muts.length === 0) return;
                             sweepTimer = setTimeout(function() {
                                 sweepTimer = null;
                                 sweepAdSpaces();
                             }, 550);
                         });
-                        if (document.documentElement) {
-                            obs.observe(document.documentElement, { childList: true, subtree: true });
+                        window.__udmCosmeticObs = obs;
+                        function attachObs() {
+                            if (document.documentElement && !document.hidden && window.__udmTabActive !== false) {
+                                try { obs.observe(document.documentElement, { childList: true, subtree: true }); } catch (oe) {}
+                            }
+                        }
+                        attachObs();
+                        function pauseActiveVideos() {
+                            try {
+                                var vids = document.querySelectorAll('video');
+                                for (var vi = 0; vi < vids.length; vi++) {
+                                    var v = vids[vi];
+                                    if (v && !v.paused) {
+                                        v.pause();
+                                    }
+                                }
+                            } catch (ve) {}
+                        }
+                        window.__udmSetTabActive = function(active) {
+                            window.__udmTabActive = !!active;
+                            if (!active) {
+                                if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+                                try { obs.disconnect(); } catch (de) {}
+                                pauseActiveVideos();
+                            } else {
+                                attachObs();
+                                sweepAdSpaces();
+                            }
+                        };
+                        document.addEventListener('visibilitychange', function() {
+                            if (document.hidden) {
+                                if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
+                                try { obs.disconnect(); } catch (de) {}
+                                pauseActiveVideos();
+                            } else if (window.__udmTabActive !== false) {
+                                attachObs();
+                                sweepAdSpaces();
+                            }
+                        });
+                    }
+                } catch (e) {}
+            })();
+        """
+
+    const val ANTI_ADBLOCK_DETECT_JS = """
+            (function() {
+                try {
+                    var curUrl = String(window.location.href || '');
+                    if (!curUrl || !/^https?:/i.test(curUrl)) return;
+                    if (window.__udmAntiAdblockReportedUrl === curUrl) return;
+                    var excludeRe = /(cookie|gdpr|privacy preference|manage cookies|accept all|reject all|verify your age|are you 18|are you 21|sign in|log in|create account|two-factor|2fa|captcha|verify you are human)/i;
+                    var detectRe = /(ad\s*blocker\s*(detected|enabled|on)|disable\s*(your\s*)?ad\s*block(er|ing)?|turn\s*off\s*(your\s*)?ad\s*block(er|ing)?|please\s*whitelist|whitelist\s*(this|our)\s*(site|domain)|using\s*an\s*ad\s*block(er|ing)|ads\s*keep\s*(this|our)\s*site\s*free|we\s*noticed\s*you.?re\s*using\s*an\s*ad)/i;
+                    var vw = window.innerWidth || 360;
+                    var vh = window.innerHeight || 640;
+                    var candidates = document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog, [class*="adblock"], [id*="adblock"], [class*="anti-ad"], [id*="anti-ad"], div, section, aside');
+                    var limit = Math.min(candidates.length, 220);
+                    for (var i = 0; i < limit; i++) {
+                        var el = candidates[i];
+                        if (!el || el === document.body || el === document.documentElement) continue;
+                        if (el.querySelector && el.querySelector('video, audio')) continue;
+                        var st = getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.08) continue;
+                        var isOverlay = st.position === 'fixed' || st.position === 'sticky' ||
+                            el.getAttribute('role') === 'dialog' || el.getAttribute('aria-modal') === 'true' ||
+                            el.tagName === 'DIALOG' || /adblock|anti-ad/i.test((el.id || '') + ' ' + (el.className || ''));
+                        if (!isOverlay) continue;
+                        var rect = el.getBoundingClientRect();
+                        if (rect.width < Math.min(200, vw * 0.55) || rect.height < 64) continue;
+                        var txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (txt.length < 18 || txt.length > 900) continue;
+                        if (excludeRe.test(txt)) continue;
+                        if (detectRe.test(txt)) {
+                            window.__udmAntiAdblockReportedUrl = curUrl;
+                            if (window.UDMBridge && window.UDMBridge.onAntiAdblockDetected) {
+                                window.UDMBridge.onAntiAdblockDetected(txt.slice(0, 140));
+                            }
+                            return;
                         }
                     }
                 } catch (e) {}
             })();
         """
+
+    fun buildLongPressInspectJs(cssX: Float, cssY: Float): String = """
+            (function() {
+                try {
+                    var x = $cssX;
+                    var y = $cssY;
+                    var isHttp = function(u) {
+                        return !!u && /^https?:\/\//i.test(String(u).trim());
+                    };
+                    var cleanUrl = function(u) {
+                        if (!u) return '';
+                        var s = String(u).trim();
+                        if (!s || /^javascript:|^about:|^data:|^blob:/i.test(s)) return '';
+                        try {
+                            var abs = new URL(s, location.href).href;
+                            return isHttp(abs) ? abs : '';
+                        } catch (e) {
+                            return isHttp(s) ? s : '';
+                        }
+                    };
+                    var extractBgUrl = function(el) {
+                        try {
+                            var bg = getComputedStyle(el).backgroundImage || '';
+                            var m = bg.match(/url\(\s*["']?([^"')]+)["']?\s*\)/i);
+                            return m && m[1] ? cleanUrl(m[1]) : '';
+                        } catch (e) { return ''; }
+                    };
+                    var stack = (x >= 0 && y >= 0 && document.elementsFromPoint)
+                        ? (document.elementsFromPoint(x, y) || [])
+                        : (x >= 0 && y >= 0 && document.elementFromPoint ? [document.elementFromPoint(x, y)] : []);
+                    var linkUrl = '';
+                    var imageUrl = '';
+                    var videoUrl = '';
+                    var posterUrl = '';
+                    var title = '';
+                    var hasBlobVideo = false;
+
+                    for (var i = 0; i < stack.length; i++) {
+                        var el = stack[i];
+                        if (!el || el.nodeType !== 1) continue;
+                        if (!title) {
+                            var alt = el.getAttribute ? (el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('aria-label') || '') : '';
+                            if (alt && alt.trim()) title = alt.trim().slice(0, 100);
+                        }
+                        if (!linkUrl) {
+                            var anchor = el.tagName === 'A' ? el : (el.closest ? el.closest('a[href]') : null);
+                            if (anchor) {
+                                var lu = cleanUrl(anchor.href || anchor.getAttribute('href') || '');
+                                if (lu) {
+                                    linkUrl = lu;
+                                    if (!title) {
+                                        var atxt = (anchor.textContent || anchor.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+                                        if (atxt) title = atxt.slice(0, 100);
+                                    }
+                                }
+                            }
+                        }
+                        if (!videoUrl) {
+                            var vid = el.tagName === 'VIDEO' ? el : (el.closest ? el.closest('video') : null);
+                            if (!vid && el.querySelector) {
+                                var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                                if (!r || (r.width <= (window.innerWidth || 400) * 0.98 && r.height <= (window.innerHeight || 800) * 0.7)) {
+                                    vid = el.querySelector('video');
+                                }
+                            }
+                            if (vid) {
+                                var rawV = vid.currentSrc || vid.getAttribute('src') || '';
+                                if (/^blob:/i.test(rawV)) hasBlobVideo = true;
+                                var cv = cleanUrl(rawV);
+                                if (!cv && vid.querySelectorAll) {
+                                    var srcs = vid.querySelectorAll('source');
+                                    for (var s = 0; s < srcs.length; s++) {
+                                        var sv = srcs[s].getAttribute('src') || '';
+                                        if (/^blob:/i.test(sv)) hasBlobVideo = true;
+                                        cv = cleanUrl(sv);
+                                        if (cv) break;
+                                    }
+                                }
+                                if (cv) videoUrl = cv;
+                                if (!posterUrl && vid.poster) posterUrl = cleanUrl(vid.poster);
+                            }
+                        }
+                        if (!imageUrl) {
+                            if (el.tagName === 'IMG') {
+                                imageUrl = cleanUrl(el.currentSrc || el.getAttribute('src') || el.getAttribute('data-src') || '');
+                            } else if (el.tagName === 'PICTURE' && el.querySelector) {
+                                var picImg = el.querySelector('img');
+                                if (picImg) imageUrl = cleanUrl(picImg.currentSrc || picImg.getAttribute('src') || '');
+                            } else {
+                                var bgUrl = extractBgUrl(el);
+                                if (bgUrl) imageUrl = bgUrl;
+                            }
+                        }
+                        if (linkUrl && (imageUrl || videoUrl)) break;
+                    }
+                    return JSON.stringify({
+                        linkUrl: linkUrl,
+                        imageUrl: imageUrl,
+                        videoUrl: videoUrl,
+                        posterUrl: posterUrl,
+                        title: title,
+                        hasBlobVideo: hasBlobVideo
+                    });
+                } catch (e) {
+                    return JSON.stringify({ linkUrl: '', imageUrl: '', videoUrl: '', posterUrl: '', title: '', hasBlobVideo: false });
+                }
+            })();
+        """.trimIndent()
 
     const val ELEMENT_HIDE_PICKER_JS = """
             (function() {

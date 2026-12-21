@@ -259,6 +259,63 @@ object DownloadHelpers {
         }
     }
 
+    fun guessExtensionForMime(mimeType: String?): String? {
+        val clean = mimeType?.substringBefore(';')?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        return when (clean) {
+            "video/mp4" -> "mp4"
+            "video/webm" -> "webm"
+            "video/x-matroska" -> "mkv"
+            "video/quicktime" -> "mov"
+            "video/mp2t" -> "ts"
+            "video/x-flv" -> "flv"
+            "video/x-msvideo" -> "avi"
+            "video/3gpp" -> "3gp"
+            "audio/mpeg", "audio/mp3" -> "mp3"
+            "audio/mp4", "audio/x-m4a" -> "m4a"
+            "audio/aac" -> "aac"
+            "audio/ogg", "application/ogg" -> "ogg"
+            "audio/opus" -> "opus"
+            "audio/wav", "audio/x-wav" -> "wav"
+            "audio/flac" -> "flac"
+            "image/jpeg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "application/pdf" -> "pdf"
+            "application/zip", "application/x-zip-compressed" -> "zip"
+            "application/vnd.android.package-archive" -> "apk"
+            else -> runCatching { MimeTypeMap.getSingleton().getExtensionFromMimeType(clean) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() && it != "bin" && it != "html" && it != "htm" }
+        }
+    }
+
+    fun isHtmlExpectedFileName(fileName: String): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return ext == "html" || ext == "htm" || ext == "xhtml" || ext == "mhtml"
+    }
+
+    fun isLikelyHtmlResponse(buf: ByteArray, length: Int): Boolean {
+        if (length <= 0) return false
+        var start = 0
+        val limit = minOf(length, buf.size, 512)
+        // Skip UTF-8 BOM and leading ASCII whitespace
+        if (limit >= 3 && buf[0] == 0xEF.toByte() && buf[1] == 0xBB.toByte() && buf[2] == 0xBF.toByte()) {
+            start = 3
+        }
+        while (start < limit && (buf[start] == ' '.code.toByte() || buf[start] == '\n'.code.toByte() ||
+                buf[start] == '\r'.code.toByte() || buf[start] == '\t'.code.toByte())
+        ) {
+            start++
+        }
+        if (start >= limit) return false
+        val head = String(buf, start, minOf(128, limit - start), Charsets.ISO_8859_1).lowercase()
+        return head.startsWith("<!doctype html") ||
+            head.startsWith("<html") ||
+            head.startsWith("<head") ||
+            head.startsWith("<!--") && head.contains("<html")
+    }
+
     fun encodeHeaders(headers: Map<String, String>): String =
         JSONObject().apply { headers.forEach { (k, v) -> put(k, v) } }.toString()
 

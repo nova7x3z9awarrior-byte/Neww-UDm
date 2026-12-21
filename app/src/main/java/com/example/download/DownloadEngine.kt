@@ -1344,10 +1344,23 @@ class DownloadEngine(
         val probe = DownloadNetworkProber.probeServer(item.url, headers, httpClient)
         val totalBytes = if (probe.contentLength > 0L) probe.contentLength else item.totalBytes
         val supportsRange = probe.acceptRanges && totalBytes > 256L * 1024L && item.useAdvanceMethod
-        val resolvedName = if (probe.suggestedName != null && (item.fileName.startsWith("download_") || item.fileName == "download.bin")) {
+        val probedContentType = probe.responseHeaders.entries
+            .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+            ?.value
+            ?.substringBefore(';')
+            ?.trim()
+            .orEmpty()
+        var resolvedName = if (probe.suggestedName != null && (item.fileName.startsWith("download_") || item.fileName == "download.bin" || item.fileName.endsWith(".bin", ignoreCase = true))) {
             if (settings.assistantEnabled) cleanSmartFileName(probe.suggestedName) else sanitizeFileName(probe.suggestedName)
         } else {
             item.fileName
+        }
+        if (resolvedName.endsWith(".bin", ignoreCase = true) || !resolvedName.contains('.')) {
+            val inferredExt = DownloadHelpers.guessExtensionForMime(probedContentType)
+            if (!inferredExt.isNullOrBlank()) {
+                val base = resolvedName.substringBeforeLast('.').ifBlank { "media_${System.currentTimeMillis() % 100000}" }
+                resolvedName = sanitizeFileName("$base.$inferredExt")
+            }
         }
 
         val partsDir = DownloadPartStore.partsDirFor(activeDir, item.id)

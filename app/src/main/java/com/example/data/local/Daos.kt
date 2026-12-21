@@ -130,14 +130,44 @@ interface BrowserDao {
     @Query("SELECT * FROM bookmarks ORDER BY createdAt DESC")
     suspend fun getBookmarksOnce(): List<BookmarkEntity>
 
+    @Query("SELECT * FROM bookmarks WHERE LOWER(TRIM(url)) = LOWER(TRIM(:url)) LIMIT 1")
+    suspend fun getBookmarkByUrl(url: String): BookmarkEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBookmark(bookmark: BookmarkEntity)
+
+    @Query("UPDATE bookmarks SET title = :title, url = :url, folderId = :folderId WHERE id = :id")
+    suspend fun updateBookmark(id: Long, title: String, url: String, folderId: Long)
+
+    @Query("UPDATE bookmarks SET folderId = :folderId WHERE id = :id")
+    suspend fun moveBookmarkToFolder(id: Long, folderId: Long)
+
+    @Query("UPDATE bookmarks SET folderId = 0 WHERE folderId = :folderId")
+    suspend fun moveBookmarksToRoot(folderId: Long)
 
     @Query("DELETE FROM bookmarks WHERE url = :url")
     suspend fun deleteBookmarkByUrl(url: String)
 
     @Query("DELETE FROM bookmarks WHERE id = :id")
     suspend fun deleteBookmarkById(id: Long)
+
+    @Query("SELECT * FROM bookmark_folders ORDER BY name COLLATE NOCASE ASC, createdAt ASC")
+    fun observeBookmarkFolders(): Flow<List<BookmarkFolderEntity>>
+
+    @Query("SELECT * FROM bookmark_folders ORDER BY name COLLATE NOCASE ASC, createdAt ASC")
+    suspend fun getBookmarkFoldersOnce(): List<BookmarkFolderEntity>
+
+    @Query("SELECT * FROM bookmark_folders WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1")
+    suspend fun getBookmarkFolderByName(name: String): BookmarkFolderEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertBookmarkFolder(folder: BookmarkFolderEntity): Long
+
+    @Query("UPDATE bookmark_folders SET name = :name WHERE id = :id")
+    suspend fun renameBookmarkFolder(id: Long, name: String)
+
+    @Query("DELETE FROM bookmark_folders WHERE id = :id")
+    suspend fun deleteBookmarkFolderById(id: Long)
 
     @Query("SELECT * FROM history ORDER BY visitedAt DESC LIMIT 200")
     fun observeHistory(): Flow<List<HistoryEntity>>

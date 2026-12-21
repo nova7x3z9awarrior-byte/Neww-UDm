@@ -81,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.browser.EffectiveSiteProtection
 import com.example.data.preferences.UdmSettings
 import com.example.ui.BrowserTab
 import com.example.ui.ShieldsStats
@@ -171,27 +172,32 @@ fun BrowserTabsDrawer(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         Box(
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(34.dp)
+                                .size(48.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(if (incognitoMode) p.accentSoft else Color.Transparent)
                                 .clickable { onToggleIncognito() },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.VisibilityOff,
-                                contentDescription = "Toggle incognito",
-                                tint = if (incognitoMode) p.accent else p.textSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (incognitoMode) p.accentSoft else Color.Transparent),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.VisibilityOff,
+                                    contentDescription = "Toggle incognito",
+                                    tint = if (incognitoMode) p.accent else p.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                         Box(
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(34.dp)
+                                .size(48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable {
                                     onAddTab()
@@ -256,9 +262,8 @@ fun BrowserTabsDrawer(
                             }
                             Box(
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .clickable { onCloseTab(tab.id) },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -337,7 +342,9 @@ fun BrowserMenuDrawer(
     onCopyLink: () -> Unit,
     onOpenInApp: () -> Unit,
     onRememberAndExit: () -> Unit,
-    onExitBrowser: () -> Unit
+    onExitBrowser: () -> Unit,
+    effectiveSiteProtection: EffectiveSiteProtection? = null,
+    onOpenSiteShields: () -> Unit = {}
 ) {
     val p = LocalUdmPalette.current
     var dragAccum by remember { mutableFloatStateOf(0f) }
@@ -401,27 +408,48 @@ fun BrowserMenuDrawer(
 
                 HairlineDivider()
 
-                // Shields stats bar
-                Row(
+                // Shields stats bar (clickable to open per-site protection & detailed stats)
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        .heightIn(min = 48.dp)
+                        .clickable {
+                            onOpenSiteShields()
+                            onCloseDrawer()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("drawer_shields_summary"),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (effectiveSiteProtection?.isTemporarilyAllowed == true) {
+                                "Shields (Temp Allow): ${shields.totalBlocked}"
+                            } else {
+                                "Shields (${settings.protectionMode.label}): ${shields.totalBlocked}"
+                            },
+                            style = UdmMonoTextStyle,
+                            color = p.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Site Rules",
+                            color = p.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                     Text(
-                        text = "Shields (${settings.protectionMode.label}): ${shields.totalBlocked}",
-                        style = UdmMonoTextStyle,
-                        color = p.accent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "• ${shields.popupsBlocked} popups • ${shields.trackersBlocked} trackers",
+                        text = "${shields.adsBlocked} ads • ${shields.trackersBlocked} trackers • ${shields.popupsBlocked} popups • ${shields.redirectsBlocked} redirects",
                         style = UdmMonoTextStyle,
                         color = p.textSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 1,
+                        fontSize = 10.sp,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -482,6 +510,7 @@ fun BrowserMenuDrawer(
                             siteHost == clean || siteHost.endsWith(".$clean")
                         }
                         )
+                    DrawerActionItem(Icons.Rounded.Shield, "Site Protection & Stats", iconTint = p.accent) { onOpenSiteShields(); onCloseDrawer() }
                     DrawerSwitchItem(Icons.Rounded.Shield, "Block Ads", settings.adBlocking && settings.protectionMode != com.example.data.preferences.ProtectionMode.DISABLED, iconTint = p.accent) { onToggleBlockAds() }
                     DrawerSwitchItem(Icons.Rounded.Shield, "Block Pop-up Ads", settings.blockPopups, iconTint = p.accent) { onToggleBlockPopups() }
                     DrawerSwitchItem(Icons.Rounded.Shield, "Disable Protection on This Site", siteExempt) { onToggleDisableAdblockSite() }
@@ -515,8 +544,7 @@ private fun ToolbarIconBtn(
 ) {
     Box(
         modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .size(36.dp)
+            .size(48.dp)
             .clip(RoundedCornerShape(10.dp))
             .clickable { onClick() },
         contentAlignment = Alignment.Center

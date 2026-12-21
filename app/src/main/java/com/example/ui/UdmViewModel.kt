@@ -1,10 +1,13 @@
 package com.example.ui
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.content.MutableContextWrapper
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Bundle
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebStorage
@@ -15,14 +18,22 @@ import com.example.UdmApplication
 import com.example.browser.AdBlockEngine
 import com.example.browser.AddressSuggestion
 import com.example.browser.BlockVerdict
+import com.example.browser.BrowserPageError
+import com.example.browser.BrowserProtectionPolicy
 import com.example.browser.DetectedMediaItem
+import com.example.browser.EffectiveSiteProtection
 import com.example.browser.FilterUpdateState
 import com.example.browser.MediaCategory
 import com.example.browser.MediaExtractorEngine
 import com.example.browser.NavigationInitiation
+import com.example.browser.ProtectionStatsSnapshot
+import com.example.browser.ProtectionStatsTracker
 import com.example.browser.RedirectCategory
 import com.example.browser.RedirectProtectionEngine
+import com.example.browser.ShieldBlockCategory
+import com.example.browser.TempAllowGrant
 import com.example.data.local.BookmarkEntity
+import com.example.data.local.BookmarkFolderEntity
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.local.HistoryEntity
@@ -32,6 +43,7 @@ import com.example.data.preferences.DEFAULT_FILTER_LISTS
 import com.example.data.preferences.PopupPolicy
 import com.example.data.preferences.ProtectionMode
 import com.example.data.preferences.RedirectProtectionMode
+import com.example.data.preferences.SiteProtectionConfig
 import com.example.data.preferences.UdmSettings
 import com.example.download.DownloadEngine
 import com.example.download.DownloadHelpers
@@ -44,6 +56,8 @@ import com.example.download.PostQueueEvent
 import com.example.download.QueueMoveAction
 import com.example.security.VaultCrypto
 import com.example.ui.components.MainNavTab
+import java.net.URI
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
@@ -90,15 +104,20 @@ data class BrowserTab(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isLoading: Boolean = false,
-    val loadProgress: Int = 0
+    val loadProgress: Int = 0,
+    val scrollY: Int = 0,
+    val pageError: BrowserPageError? = null,
+    val slowLoading: Boolean = false,
+    val antiAdblockMessage: String? = null
 )
 
 data class ShieldsStats(
     val adsBlocked: Int = 0,
     val popupsBlocked: Int = 0,
-    val trackersBlocked: Int = 0
+    val trackersBlocked: Int = 0,
+    val redirectsBlocked: Int = 0
 ) {
-    val totalBlocked: Int get() = adsBlocked + popupsBlocked + trackersBlocked
+    val totalBlocked: Int get() = adsBlocked + popupsBlocked + trackersBlocked + redirectsBlocked
 }
 
 data class PendingRedirectRequest(
@@ -151,6 +170,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     val bookmarks: StateFlow<List<BookmarkEntity>> = browserDao.observeBookmarks()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val bookmarkFolders: StateFlow<List<BookmarkFolderEntity>> = browserDao.observeBookmarkFolders()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val history: StateFlow<List<HistoryEntity>> = browserDao.observeHistory()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
@@ -188,8 +210,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     private val _incognitoMode = MutableStateFlow(false)
     val incognitoMode: StateFlow<Boolean> = _incognitoMode.asStateFlow()
 
+    val protectionStatsTracker = ProtectionStatsTracker()
+    val protectionStats: StateFlow<ProtectionStatsSnapshot> = protectionStatsTracker.snapshot
+
     private val _shieldsStats = MutableStateFlow(ShieldsStats())
     val shieldsStats: StateFlow<ShieldsStats> = _shieldsStats.asStateFlow()
+
+    private val _tempAllowGrants = MutableStateFlow<Map<String, TempAllowGrant>>(emptyMap())
+    val tempAllowGrants: StateFlow<Map<String, TempAllowGrant>> = _tempAllowGrants.asStateFlow()
 
     private val _pendingRedirect = MutableStateFlow<PendingRedirectRequest?>(null)
     val pendingRedirect: StateFlow<PendingRedirectRequest?> = _pendingRedirect.asStateFlow()
@@ -241,6 +269,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     private val webViews = ConcurrentHashMap<String, WebView>()
     private val webViewAccessOrder = LinkedHashMap<String, Long>(8, 0.75f, true)
     private val webViewLoadedInitialUrl = ConcurrentHashMap<String, Boolean>()
+    private val restoredWebViewStates = ConcurrentHashMap<String, Bundle>()
     private val _rendererGeneration = MutableStateFlow<Map<String, Int>>(emptyMap())
     val rendererGeneration: StateFlow<Map<String, Int>> = _rendererGeneration.asStateFlow()
 
@@ -250,6 +279,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     // Tracks search result click transition grace period per tab
     private val tabSearchGraceUntilMs = ConcurrentHashMap<String, Long>()
     private val tabUserHistoryNavUntilMs = ConcurrentHashMap<String, Long>()
+    private val incognitoVisitedOrigins = Collections.synchronizedSet(hashSetOf<String>())
+    private val antiAdblockDismissedUrls = ConcurrentHashMap<String, String>()
 
     // Auto-download deduplication within app session (bounded LRU)
     private val autoDownloadedUrls = object : LinkedHashMap<String, Boolean>(64, 0.75f, true) {
@@ -649,11 +680,25 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         return created
     }
 
-    private fun evictOverflowWebViews(keepTabId: String, maxLive: Int = 5) {
+    private fun computeMaxLiveWebViews(): Int {
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        return if (am != null && (am.isLowRamDevice || am.memoryClass <= 128)) 2 else 3
+    }
+
+    private fun evictOverflowWebViews(keepTabId: String, maxLive: Int = computeMaxLiveWebViews()) {
         val activeId = _activeBrowserTabId.value
+        val activeTabsById = _browserTabs.value.associateBy { it.id }
         val toEvict = synchronized(webViewAccessOrder) {
             if (webViews.size < maxLive) return
-            val candidates = webViewAccessOrder.keys.filter { it != keepTabId && it != activeId && webViews.containsKey(it) }
+            val candidates = webViewAccessOrder.keys.filter { id ->
+                id != keepTabId &&
+                    id != activeId &&
+                    webViews.containsKey(id) &&
+                    activeTabsById[id]?.isLoading != true &&
+                    mediaExtractor.mediaByTab.value[id].isNullOrEmpty()
+            }.ifEmpty {
+                webViewAccessOrder.keys.filter { it != keepTabId && it != activeId && webViews.containsKey(it) }
+            }
             val excess = (webViews.size + 1) - maxLive
             if (excess <= 0) return
             candidates.take(excess).also { evicted ->
@@ -663,22 +708,57 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         toEvict.forEach { evictedId ->
             webViewLoadedInitialUrl.remove(evictedId)
             webViews.remove(evictedId)?.let { old ->
-                destroyWebViewSafely(old)
+                val tab = activeTabsById[evictedId]
+                if (tab != null && !tab.incognito) {
+                    val scrollPos = runCatching { old.scrollY.coerceAtLeast(0) }.getOrDefault(0)
+                    updateTab(evictedId) { it.copy(scrollY = scrollPos) }
+                    snapshotAndPersistWebViewBundle(evictedId, old)
+                }
+                destroyWebViewSafely(old, clearData = tab?.incognito == true)
             }
+        }
+    }
+
+    private fun pauseInactiveWebViewMedia(wv: WebView) {
+        runCatching {
+            wv.visibility = View.GONE
+            wv.evaluateJavascript(PAUSE_INACTIVE_WEBVIEW_MEDIA_JS, null)
+            wv.onPause()
         }
     }
 
     private fun pauseAllWebViewsExcept(activeTabId: String?) {
         webViews.forEach { (id, wv) ->
             if (id != activeTabId) {
-                runCatching { wv.onPause() }
+                pauseInactiveWebViewMedia(wv)
+            } else {
+                runCatching {
+                    wv.visibility = View.VISIBLE
+                    wv.evaluateJavascript("window.__udmSetTabActive && window.__udmSetTabActive(true);", null)
+                }
             }
         }
     }
 
+    private fun snapshotAndPersistWebViewBundle(tabId: String, wv: WebView) {
+        val bundle = Bundle()
+        val saved = runCatching { wv.saveState(bundle) != null && !bundle.isEmpty }.getOrDefault(false)
+        if (!saved) return
+        restoredWebViewStates[tabId] = bundle
+        viewModelScope.launch(Dispatchers.IO) {
+            BrowserTabSerializer.saveWebViewStateToFile(app.filesDir, tabId, bundle)
+        }
+    }
+
+    fun consumeRestoredWebViewState(tabId: String): Bundle? = restoredWebViewStates.remove(tabId)
+
     private fun destroyWebViewSafely(wv: WebView, clearData: Boolean = false) {
-        runCatching { wv.onPause() }
+        runCatching {
+            wv.visibility = View.GONE
+            wv.onPause()
+        }
         runCatching { wv.stopLoading() }
+        runCatching { wv.loadUrl("about:blank") }
         if (clearData) {
             runCatching {
                 wv.clearCache(true)
@@ -692,9 +772,30 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onHostPaused() {
+        val tabsById = _browserTabs.value.associateBy { it.id }
+        val toSave = mutableListOf<Pair<String, Bundle>>()
+        webViews.forEach { (id, wv) ->
+            val tab = tabsById[id]
+            if (tab != null && !tab.incognito && tab.url.isNotBlank()) {
+                val scrollPos = runCatching { wv.scrollY.coerceAtLeast(0) }.getOrDefault(tab.scrollY)
+                if (scrollPos != tab.scrollY) {
+                    updateTab(id) { it.copy(scrollY = scrollPos) }
+                }
+                val b = Bundle()
+                if (runCatching { wv.saveState(b) != null && !b.isEmpty }.getOrDefault(false)) {
+                    restoredWebViewStates[id] = b
+                    toSave.add(id to b)
+                }
+            }
+            pauseInactiveWebViewMedia(wv)
+        }
         persistBrowserTabs(immediate = true)
-        webViews.values.forEach { wv ->
-            runCatching { wv.onPause() }
+        if (toSave.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                toSave.forEach { (id, b) ->
+                    BrowserTabSerializer.saveWebViewStateToFile(app.filesDir, id, b)
+                }
+            }
         }
         webViews.values.firstOrNull()?.let { wv ->
             runCatching { wv.pauseTimers() }
@@ -707,6 +808,17 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             BrowserTabSerializer.decodeTabsJson(raw)
         }
         if (decoded != null) {
+            val activeIds = decoded.tabs.mapTo(hashSetOf()) { it.id }
+            withContext(Dispatchers.IO) {
+                BrowserTabSerializer.pruneOrphanTabStateFiles(app.filesDir, activeIds)
+                decoded.tabs.forEach { tab ->
+                    if (tab.url.isNotBlank()) {
+                        BrowserTabSerializer.loadWebViewStateFromFile(app.filesDir, tab.id)?.let { bundle ->
+                            restoredWebViewStates[tab.id] = bundle
+                        }
+                    }
+                }
+            }
             val current = _browserTabs.value
             val stillDefault = current.size == 1 && current.first().id == "tab_initial" && current.first().url.isBlank()
             if (stillDefault) {
@@ -750,22 +862,47 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun releaseWebViewContext(tabId: String) {
         webViews[tabId]?.let { wv ->
-            runCatching { wv.onPause() }
+            runCatching {
+                wv.visibility = View.GONE
+                wv.evaluateJavascript(PAUSE_INACTIVE_WEBVIEW_MEDIA_JS, null)
+                wv.onPause()
+            }
             (wv.context as? MutableContextWrapper)?.baseContext = app.applicationContext
         }
     }
 
-    fun onWebViewRendererCrashed(tabId: String) {
+    fun onWebViewRendererCrashed(tabId: String, didCrash: Boolean = true) {
         webViewLoadedInitialUrl.remove(tabId)
         synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
         redirectProtectionEngine.clearTabState(tabId)
         webViews.remove(tabId)?.let { dead ->
             destroyWebViewSafely(dead)
         }
+        val tab = _browserTabs.value.firstOrNull { it.id == tabId }
+        updateTab(tabId) {
+            it.copy(
+                isLoading = false,
+                loadProgress = 0,
+                slowLoading = false,
+                pageError = BrowserPageError.RendererCrash(url = tab?.url.orEmpty(), didCrash = didCrash)
+            )
+        }
+        showToast("Tab process stopped — tap Reload to recover")
+    }
+
+    fun retryCrashedTab(tabId: String) {
+        updateTab(tabId) {
+            it.copy(
+                pageError = null,
+                slowLoading = false,
+                isLoading = it.url.isNotBlank(),
+                loadProgress = if (it.url.isNotBlank()) 10 else 0
+            )
+        }
+        webViewLoadedInitialUrl.remove(tabId)
         _rendererGeneration.update { map ->
             map + (tabId to ((map[tabId] ?: 0) + 1))
         }
-        showToast("Page renderer recovered")
     }
 
     fun markInitialUrlLoaded(tabId: String) {
@@ -779,6 +916,15 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun getActiveTab(): BrowserTab =
         _browserTabs.value.firstOrNull { it.id == _activeBrowserTabId.value } ?: _browserTabs.value.first()
 
+    fun resolvedDesktopModeForUrl(url: String, s: UdmSettings = settings.value): Boolean {
+        val host = BrowserProtectionPolicy.normalizeHost(url)
+        if (host.isNotBlank()) {
+            s.perSiteDesktopMode[host]?.let { return it }
+            BrowserProtectionPolicy.findSiteConfig(host, emptyMap())
+        }
+        return s.desktopSiteByDefault
+    }
+
     fun addBrowserTab(
         url: String = "",
         incognito: Boolean = _incognitoMode.value,
@@ -791,6 +937,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         if (resolved.isNotBlank()) {
             redirectProtectionEngine.issueOneTimeApproval(id, resolved)
             markUserInitiatedHistoryNav(id)
+            if (effectiveIncognito) recordIncognitoOrigin(resolved)
         }
         val tab = BrowserTab(
             id = id,
@@ -798,7 +945,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             subtitle = if (resolved.isBlank()) (if (effectiveIncognito) "Private Browsing" else "Start Page") else resolved,
             url = resolved,
             incognito = effectiveIncognito,
-            desktopSite = s.desktopSiteByDefault
+            desktopSite = resolvedDesktopModeForUrl(resolved, s)
         )
         backExhaustedTabIds.clear()
         _browserTabs.update { it + tab }
@@ -826,13 +973,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         webViews.remove(tabId)?.let { wv ->
             destroyWebViewSafely(wv, clearData = closingTab?.incognito == true)
         }
-        webViewLoadedInitialUrl.remove(tabId)
-        backExhaustedTabIds.remove(tabId)
-        tabSearchGraceUntilMs.remove(tabId)
-        tabUserHistoryNavUntilMs.remove(tabId)
-        mediaExtractor.clearForTab(tabId)
-        redirectProtectionEngine.clearTabState(tabId)
-        clearPendingRedirectsForTab(tabId)
+        cleanupClosedTabResources(tabId)
 
         val currentTabs = _browserTabs.value
         val (remainingIds, nextActiveId) = TabNavigationLogic.resolveTabAfterClose(
@@ -857,20 +998,58 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             pauseAllWebViewsExcept(nextActiveId)
             _activeBrowserTabId.value = nextActiveId
         }
-        if (closingTab?.incognito == true &&
-            _browserTabs.value.none { it.incognito } &&
-            _browserTabs.value.none { !it.incognito && it.url.isNotBlank() }
-        ) {
-            clearIncognitoSessionStorage()
+        if (closingTab?.incognito == true && _browserTabs.value.none { it.incognito }) {
+            clearIncognitoSessionStorage(hasRegularLoadedTabs = _browserTabs.value.any { !it.incognito && it.url.isNotBlank() })
         }
         persistBrowserTabs()
     }
 
-    private fun clearIncognitoSessionStorage() {
+    private fun cleanupClosedTabResources(tabId: String) {
+        webViewLoadedInitialUrl.remove(tabId)
+        restoredWebViewStates.remove(tabId)
+        backExhaustedTabIds.remove(tabId)
+        tabSearchGraceUntilMs.remove(tabId)
+        tabUserHistoryNavUntilMs.remove(tabId)
+        antiAdblockDismissedUrls.remove(tabId)
+        _tempAllowGrants.update { it - tabId }
+        protectionStatsTracker.clearTab(tabId)
+        mediaExtractor.clearForTab(tabId)
+        redirectProtectionEngine.clearTabState(tabId)
+        clearPendingRedirectsForTab(tabId)
+        viewModelScope.launch(Dispatchers.IO) {
+            BrowserTabSerializer.deleteWebViewStateFile(app.filesDir, tabId)
+        }
+    }
+
+    fun recordIncognitoOrigin(url: String) {
+        if (url.isBlank()) return
+        runCatching {
+            val uri = URI(url)
+            val scheme = uri.scheme?.lowercase() ?: return
+            val host = uri.host?.lowercase() ?: return
+            if (scheme == "http" || scheme == "https") {
+                val portPart = if (uri.port > 0) ":${uri.port}" else ""
+                incognitoVisitedOrigins.add("$scheme://$host$portPart")
+            }
+        }
+    }
+
+    private fun clearIncognitoSessionStorage(hasRegularLoadedTabs: Boolean) {
         runCatching {
             CookieManager.getInstance().removeSessionCookies(null)
             CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
+            if (!hasRegularLoadedTabs) {
+                WebStorage.getInstance().deleteAllData()
+                incognitoVisitedOrigins.clear()
+            } else {
+                val originsSnapshot = synchronized(incognitoVisitedOrigins) {
+                    incognitoVisitedOrigins.toList().also { incognitoVisitedOrigins.clear() }
+                }
+                val ws = WebStorage.getInstance()
+                originsSnapshot.forEach { origin ->
+                    runCatching { ws.deleteOrigin(origin) }
+                }
+            }
         }
     }
 
@@ -886,13 +1065,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         val wv = webViews[activeTab.id]
         if (wv != null && wv.canGoBack()) {
             markUserInitiatedHistoryNav(activeTab.id)
+            updateTab(activeTab.id) { it.copy(pageError = null) }
             wv.goBack()
             return true
         }
 
         val tabs = _browserTabs.value
         if (tabs.size <= 1) {
-            if (activeTab.url.isNotBlank()) {
+            if (activeTab.url.isNotBlank() || activeTab.pageError != null) {
                 returnTabToStartPage(activeTab.id)
                 return true
             }
@@ -922,16 +1102,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             webViews.remove(t.id)?.let { wv ->
                 destroyWebViewSafely(wv, clearData = t.incognito)
             }
-            webViewLoadedInitialUrl.remove(t.id)
-            synchronized(webViewAccessOrder) { webViewAccessOrder.remove(t.id) }
-            tabSearchGraceUntilMs.remove(t.id)
-            tabUserHistoryNavUntilMs.remove(t.id)
-            mediaExtractor.clearForTab(t.id)
-            redirectProtectionEngine.clearTabState(t.id)
-            clearPendingRedirectsForTab(t.id)
+            cleanupClosedTabResources(t.id)
         }
-        if (hadIncognitoClosed && !current.incognito && current.url.isBlank()) {
-            clearIncognitoSessionStorage()
+        if (hadIncognitoClosed && !current.incognito) {
+            clearIncognitoSessionStorage(hasRegularLoadedTabs = current.url.isNotBlank())
         }
         backExhaustedTabIds.clear()
         _browserTabs.value = listOf(current)
@@ -944,16 +1118,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             webViews.remove(t.id)?.let { wv ->
                 destroyWebViewSafely(wv, clearData = t.incognito)
             }
-            webViewLoadedInitialUrl.remove(t.id)
-            synchronized(webViewAccessOrder) { webViewAccessOrder.remove(t.id) }
-            tabSearchGraceUntilMs.remove(t.id)
-            tabUserHistoryNavUntilMs.remove(t.id)
-            mediaExtractor.clearForTab(t.id)
-            redirectProtectionEngine.clearTabState(t.id)
-            clearPendingRedirectsForTab(t.id)
+            cleanupClosedTabResources(t.id)
         }
         if (hadIncognito) {
-            clearIncognitoSessionStorage()
+            clearIncognitoSessionStorage(hasRegularLoadedTabs = false)
         }
         backExhaustedTabIds.clear()
         val s = settings.value
@@ -973,11 +1141,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleIncognitoMode() {
         val next = !_incognitoMode.value
         _incognitoMode.value = next
-        if (!next &&
-            _browserTabs.value.none { it.incognito } &&
-            _browserTabs.value.none { !it.incognito && it.url.isNotBlank() }
-        ) {
-            clearIncognitoSessionStorage()
+        if (!next && _browserTabs.value.none { it.incognito }) {
+            clearIncognitoSessionStorage(hasRegularLoadedTabs = _browserTabs.value.any { !it.incognito && it.url.isNotBlank() })
         }
         showToast(if (next) "Incognito mode on" else "Incognito mode off")
     }
@@ -1002,17 +1167,60 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         if (resolved.isNotBlank()) {
             redirectProtectionEngine.issueOneTimeApproval(active.id, resolved)
             markUserInitiatedHistoryNav(active.id)
+            if (active.incognito) recordIncognitoOrigin(resolved)
         }
+        val desktopForSite = if (resolved.isNotBlank()) {
+            val host = BrowserProtectionPolicy.normalizeHost(resolved)
+            settings.value.perSiteDesktopMode[host] ?: active.desktopSite
+        } else active.desktopSite
         updateTab(active.id) {
-            it.copy(url = resolved, title = input, subtitle = resolved, isLoading = resolved.isNotBlank(), loadProgress = if (resolved.isNotBlank()) 10 else 0)
+            it.copy(
+                url = resolved,
+                title = input,
+                subtitle = resolved,
+                desktopSite = desktopForSite,
+                isLoading = resolved.isNotBlank(),
+                loadProgress = if (resolved.isNotBlank()) 10 else 0,
+                pageError = null,
+                slowLoading = false,
+                antiAdblockMessage = null,
+                scrollY = 0
+            )
         }
         val wv = webViews[active.id]
         if (wv != null) {
             webViewLoadedInitialUrl[active.id] = true
+            wv.visibility = View.VISIBLE
             wv.onResume()
             wv.resumeTimers()
             wv.loadUrl(resolved)
         }
+    }
+
+    fun toggleTabDesktopMode(tabId: String) {
+        val tab = _browserTabs.value.firstOrNull { it.id == tabId } ?: return
+        val nextDesktop = !tab.desktopSite
+        val host = BrowserProtectionPolicy.normalizeHost(tab.url)
+        if (host.isNotBlank() && !tab.incognito) {
+            updateSettings { s ->
+                s.copy(perSiteDesktopMode = s.perSiteDesktopMode + (host to nextDesktop))
+            }
+        }
+        updateTab(tabId) { it.copy(desktopSite = nextDesktop, pageError = null) }
+        webViews[tabId]?.let { wv ->
+            if (tab.url.isNotBlank()) {
+                updateTab(tabId) { it.copy(isLoading = true, loadProgress = 12) }
+                wv.settings.userAgentString = if (nextDesktop) {
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                } else {
+                    android.webkit.WebSettings.getDefaultUserAgent(app)
+                }
+                wv.settings.useWideViewPort = true
+                wv.settings.loadWithOverviewMode = true
+                wv.loadUrl(tab.url)
+            }
+        }
+        showToast(if (nextDesktop) "Desktop site enabled" else "Mobile site enabled")
     }
 
     fun refreshAddressSuggestions(query: String) {
@@ -1081,11 +1289,17 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             destroyWebViewSafely(wv, clearData = wasIncognito)
         }
         webViewLoadedInitialUrl.remove(tabId)
+        restoredWebViewStates.remove(tabId)
         synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
         tabSearchGraceUntilMs.remove(tabId)
+        antiAdblockDismissedUrls.remove(tabId)
+        _tempAllowGrants.update { it - tabId }
         mediaExtractor.clearForTab(tabId)
         redirectProtectionEngine.clearTabState(tabId)
         clearPendingRedirectsForTab(tabId)
+        viewModelScope.launch(Dispatchers.IO) {
+            BrowserTabSerializer.deleteWebViewStateFile(app.filesDir, tabId)
+        }
         updateTab(tabId) {
             it.copy(
                 url = "",
@@ -1094,7 +1308,11 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 canGoBack = false,
                 canGoForward = false,
                 isLoading = false,
-                loadProgress = 0
+                loadProgress = 0,
+                scrollY = 0,
+                pageError = null,
+                slowLoading = false,
+                antiAdblockMessage = null
             )
         }
     }
@@ -1108,7 +1326,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                     if (!next.incognito && (
                             next.url != cur.url ||
                                 next.title != cur.title ||
-                                next.desktopSite != cur.desktopSite
+                                next.desktopSite != cur.desktopSite ||
+                                kotlin.math.abs(next.scrollY - cur.scrollY) > 120
                             )
                     ) {
                         shouldPersist = true
@@ -1122,15 +1341,168 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun recordShieldBlock(verdict: BlockVerdict) {
-        _shieldsStats.update { s ->
-            when (verdict) {
-                BlockVerdict.BLOCK_AD -> s.copy(adsBlocked = s.adsBlocked + 1)
-                BlockVerdict.BLOCK_POPUP -> s.copy(popupsBlocked = s.popupsBlocked + 1)
-                BlockVerdict.BLOCK_TRACKER -> s.copy(trackersBlocked = s.trackersBlocked + 1)
-                BlockVerdict.ALLOW -> s
+    fun resolveSiteProtection(tab: BrowserTab, urlOverride: String? = null): EffectiveSiteProtection {
+        val targetUrl = urlOverride?.takeIf { it.isNotBlank() } ?: tab.url
+        val host = BrowserProtectionPolicy.normalizeHost(targetUrl)
+        val grant = _tempAllowGrants.value[tab.id]
+        if (grant != null && grant.isExpired()) {
+            _tempAllowGrants.update { it - tab.id }
+            return BrowserProtectionPolicy.resolveEffective(host, settings.value, tab.disableAdblockOnSite, null)
+        }
+        return BrowserProtectionPolicy.resolveEffective(host, settings.value, tab.disableAdblockOnSite, grant)
+    }
+
+    fun grantTemporaryAllow(tabId: String, pageUrl: String, durationMinutes: Int = 5) {
+        val host = BrowserProtectionPolicy.normalizeHost(pageUrl)
+        if (host.isBlank()) {
+            showToast("Open a website first")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val expiresAt = now + durationMinutes.coerceIn(1, 30) * 60_000L
+        val grant = TempAllowGrant(host = host, grantedAtMs = now, expiresAtMs = expiresAt, tabId = tabId)
+        adBlockEngine.clearVerdictCache()
+        _tempAllowGrants.update { it + (tabId to grant) }
+        updateTab(tabId) { it.copy(antiAdblockMessage = null) }
+        webViews[tabId]?.reload()
+        showToast("Protection temporarily paused on $host for ${durationMinutes}m")
+        viewModelScope.launch {
+            delay(expiresAt - now + 150L)
+            val cur = _tempAllowGrants.value[tabId]
+            if (cur != null && cur.expiresAtMs == expiresAt) {
+                _tempAllowGrants.update { it - tabId }
+                adBlockEngine.clearVerdictCache()
+                showToast("Temporary allow expired — protection restored")
             }
         }
+    }
+
+    fun revokeTemporaryAllow(tabId: String, reload: Boolean = true) {
+        if (!_tempAllowGrants.value.containsKey(tabId)) return
+        _tempAllowGrants.update { it - tabId }
+        adBlockEngine.clearVerdictCache()
+        if (reload) webViews[tabId]?.reload()
+        showToast("Protection restored for this tab")
+    }
+
+    fun updateSiteProtectionConfig(hostInput: String, transform: (SiteProtectionConfig) -> SiteProtectionConfig) {
+        val host = BrowserProtectionPolicy.normalizeHost(hostInput)
+        if (host.isBlank()) return
+        adBlockEngine.clearVerdictCache()
+        redirectProtectionEngine.clearCaches()
+        val existingMatch = BrowserProtectionPolicy.findSiteConfig(host, settings.value.siteProtections)?.second
+            ?: SiteProtectionConfig(
+                adBlocking = settings.value.adBlocking,
+                trackerBlocking = settings.value.adBlocking,
+                cosmeticFiltering = settings.value.adBlocking,
+                popupBlocking = settings.value.blockPopups && settings.value.popupPolicy != PopupPolicy.ALWAYS_ALLOW,
+                redirectBlocking = settings.value.redirectProtectionMode != RedirectProtectionMode.DISABLED,
+                thirdPartyCookies = false
+            )
+        val updatedCfg = transform(existingMatch)
+        updateSettings { s ->
+            val cleanedAllowed = s.allowedSites.filterNot {
+                val c = BrowserProtectionPolicy.normalizeHost(it)
+                host == c || host.endsWith(".$c")
+            }
+            s.copy(
+                allowedSites = cleanedAllowed,
+                siteProtections = s.siteProtections + (host to updatedCfg)
+            )
+        }
+        _browserTabs.value.forEach { tab ->
+            val tHost = BrowserProtectionPolicy.normalizeHost(tab.url)
+            if (tHost == host || tHost.endsWith(".$host")) {
+                if (tab.disableAdblockOnSite && (updatedCfg.adBlocking || updatedCfg.trackerBlocking || updatedCfg.cosmeticFiltering)) {
+                    updateTab(tab.id) { it.copy(disableAdblockOnSite = false) }
+                }
+                webViews[tab.id]?.let { wv ->
+                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, updatedCfg.thirdPartyCookies) }
+                }
+            }
+        }
+    }
+
+    fun resetSiteProtection(hostInput: String, tabId: String? = null) {
+        val host = BrowserProtectionPolicy.normalizeHost(hostInput)
+        if (host.isBlank()) return
+        adBlockEngine.clearVerdictCache()
+        redirectProtectionEngine.clearCaches()
+        updateSettings { s ->
+            val remainingMap = s.siteProtections.filterKeys { k ->
+                val ck = BrowserProtectionPolicy.normalizeHost(k)
+                ck != host
+            }
+            val cleanedAllowed = s.allowedSites.filterNot {
+                val c = BrowserProtectionPolicy.normalizeHost(it)
+                host == c || host.endsWith(".$c")
+            }
+            s.copy(siteProtections = remainingMap, allowedSites = cleanedAllowed)
+        }
+        if (tabId != null) {
+            _tempAllowGrants.update { it - tabId }
+            updateTab(tabId) { it.copy(disableAdblockOnSite = false) }
+            webViews[tabId]?.let { wv ->
+                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false) }
+                wv.reload()
+            }
+        }
+        showToast("Site protection reset to defaults for $host")
+    }
+
+    fun onAntiAdblockDetected(tabId: String, reason: String) {
+        val tab = _browserTabs.value.firstOrNull { it.id == tabId } ?: return
+        if (tab.url.isBlank()) return
+        if (antiAdblockDismissedUrls[tabId] == tab.url) return
+        val effective = resolveSiteProtection(tab)
+        if (effective.isTemporarilyAllowed || !effective.adBlocking) return
+        updateTab(tabId) { it.copy(antiAdblockMessage = reason.ifBlank { "This site detected your ad blocker." }) }
+    }
+
+    fun dismissAntiAdblockNotice(tabId: String) {
+        val tab = _browserTabs.value.firstOrNull { it.id == tabId }
+        if (tab != null && tab.url.isNotBlank()) {
+            antiAdblockDismissedUrls[tabId] = tab.url
+        }
+        updateTab(tabId) { it.copy(antiAdblockMessage = null) }
+    }
+
+    fun recordShieldBlock(verdict: BlockVerdict) {
+        val category = BrowserProtectionPolicy.mapVerdictToCategory(verdict) ?: return
+        recordShieldBlock(category, tabId = null, pageUrl = null, dedupTarget = null)
+    }
+
+    fun recordShieldBlock(
+        category: ShieldBlockCategory,
+        tabId: String?,
+        pageUrl: String?,
+        dedupTarget: String? = null
+    ) {
+        val recorded = protectionStatsTracker.record(
+            category = category,
+            tabId = tabId,
+            siteUrlOrHost = pageUrl,
+            dedupTarget = dedupTarget
+        )
+        if (!recorded) return
+        _shieldsStats.update { s ->
+            when (category) {
+                ShieldBlockCategory.AD -> s.copy(adsBlocked = s.adsBlocked + 1)
+                ShieldBlockCategory.POPUP -> s.copy(popupsBlocked = s.popupsBlocked + 1)
+                ShieldBlockCategory.TRACKER -> s.copy(trackersBlocked = s.trackersBlocked + 1)
+                ShieldBlockCategory.REDIRECT -> s.copy(redirectsBlocked = s.redirectsBlocked + 1)
+            }
+        }
+    }
+
+    fun recordShieldVerdict(
+        verdict: BlockVerdict,
+        tabId: String?,
+        pageUrl: String?,
+        dedupTarget: String? = null
+    ) {
+        val category = BrowserProtectionPolicy.mapVerdictToCategory(verdict) ?: return
+        recordShieldBlock(category, tabId, pageUrl, dedupTarget)
     }
 
     fun toggleFilterList(id: String) {
@@ -1563,7 +1935,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         advanceRedirectQueue()
-        _shieldsStats.update { it.copy(popupsBlocked = it.popupsBlocked + 1) }
+        recordShieldBlock(
+            category = if (req.isPopup) ShieldBlockCategory.POPUP else ShieldBlockCategory.REDIRECT,
+            tabId = req.tabId,
+            pageUrl = req.sourceUrl,
+            dedupTarget = req.targetUrl
+        )
     }
 
     private fun navigateAfterPermission(req: PendingRedirectRequest) {
@@ -1590,21 +1967,98 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Bookmarks & History & Credentials
+    // Bookmarks, Folders & History & Credentials
     fun toggleBookmarkForTab(tab: BrowserTab) {
         if (tab.url.isBlank()) {
             showToast("Open a page first")
             return
         }
         viewModelScope.launch {
-            val existing = bookmarks.value.any { it.url == tab.url }
-            if (existing) {
-                browserDao.deleteBookmarkByUrl(tab.url)
+            val existing = browserDao.getBookmarkByUrl(tab.url)
+            if (existing != null) {
+                browserDao.deleteBookmarkById(existing.id)
                 showToast("Bookmark removed")
             } else {
-                browserDao.insertBookmark(BookmarkEntity(title = tab.title.ifBlank { tab.url }, url = tab.url))
+                browserDao.insertBookmark(BookmarkEntity(title = tab.title.ifBlank { tab.url }, url = tab.url, folderId = 0L))
                 showToast("Bookmark saved")
             }
+        }
+    }
+
+    fun saveOrUpdateBookmark(bookmarkId: Long?, titleInput: String, urlInput: String, folderId: Long = 0L) {
+        val rawUrl = urlInput.trim()
+        if (rawUrl.isBlank()) {
+            showToast("Enter a valid URL")
+            return
+        }
+        val cleanUrl = if (rawUrl.contains("://")) rawUrl else "https://$rawUrl"
+        val cleanTitle = titleInput.trim().ifBlank { cleanUrl }
+        viewModelScope.launch {
+            val existingByUrl = browserDao.getBookmarkByUrl(cleanUrl)
+            if (bookmarkId == null) {
+                if (existingByUrl != null) {
+                    showToast("URL is already bookmarked")
+                    return@launch
+                }
+                browserDao.insertBookmark(BookmarkEntity(title = cleanTitle, url = cleanUrl, folderId = folderId))
+                showToast("Bookmark added")
+            } else {
+                if (existingByUrl != null && existingByUrl.id != bookmarkId) {
+                    showToast("Another bookmark already uses this URL")
+                    return@launch
+                }
+                browserDao.updateBookmark(id = bookmarkId, title = cleanTitle, url = cleanUrl, folderId = folderId)
+                showToast("Bookmark updated")
+            }
+        }
+    }
+
+    fun moveBookmarkToFolder(bookmarkId: Long, folderId: Long) {
+        viewModelScope.launch {
+            browserDao.moveBookmarkToFolder(bookmarkId, folderId)
+            showToast("Bookmark moved")
+        }
+    }
+
+    fun createBookmarkFolder(nameInput: String) {
+        val cleanName = nameInput.trim()
+        if (cleanName.isBlank()) {
+            showToast("Enter a folder name")
+            return
+        }
+        viewModelScope.launch {
+            val dup = browserDao.getBookmarkFolderByName(cleanName)
+            if (dup != null) {
+                showToast("Folder \"$cleanName\" already exists")
+                return@launch
+            }
+            browserDao.insertBookmarkFolder(BookmarkFolderEntity(name = cleanName))
+            showToast("Folder created")
+        }
+    }
+
+    fun renameBookmarkFolder(folderId: Long, newNameInput: String) {
+        val cleanName = newNameInput.trim()
+        if (cleanName.isBlank()) {
+            showToast("Enter a folder name")
+            return
+        }
+        viewModelScope.launch {
+            val dup = browserDao.getBookmarkFolderByName(cleanName)
+            if (dup != null && dup.id != folderId) {
+                showToast("Folder \"$cleanName\" already exists")
+                return@launch
+            }
+            browserDao.renameBookmarkFolder(folderId, cleanName)
+            showToast("Folder renamed")
+        }
+    }
+
+    fun deleteBookmarkFolder(folderId: Long) {
+        viewModelScope.launch {
+            browserDao.moveBookmarksToRoot(folderId)
+            browserDao.deleteBookmarkFolderById(folderId)
+            showToast("Folder deleted (bookmarks kept)")
         }
     }
 
@@ -1769,13 +2223,26 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+        val folders = browserDao.getBookmarkFoldersOnce()
+        val folderNameById = folders.associate { it.id to it.name }
+        val foldersArr = JSONArray().apply {
+            folders.forEach { f -> put(JSONObject().put("name", f.name)) }
+        }
         val bmArr = JSONArray().apply {
             browserDao.getBookmarksOnce().forEach { bm ->
-                put(JSONObject().put("title", bm.title).put("url", bm.url))
+                put(
+                    JSONObject()
+                        .put("title", bm.title)
+                        .put("url", bm.url)
+                        .put("folderName", folderNameById[bm.folderId].orEmpty())
+                )
             }
         }
         val baseJson = settingsRepo.exportJson(arr)
-        return JSONObject(baseJson).put("bookmarks", bmArr).toString(2)
+        return JSONObject(baseJson)
+            .put("bookmarkFolders", foldersArr)
+            .put("bookmarks", bmArr)
+            .toString(2)
     }
 
     suspend fun restoreFromBackupJson(raw: String): Boolean {
@@ -1783,17 +2250,33 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         if (ok) {
             runCatching {
                 val root = JSONObject(raw)
+                val folderIdByName = hashMapOf<String, Long>()
+                browserDao.getBookmarkFoldersOnce().forEach { folderIdByName[it.name.lowercase()] = it.id }
+                val foldersArr = root.optJSONArray("bookmarkFolders")
+                if (foldersArr != null) {
+                    for (i in 0 until foldersArr.length()) {
+                        val obj = foldersArr.optJSONObject(i) ?: continue
+                        val name = obj.optString("name").trim()
+                        if (name.isNotBlank() && !folderIdByName.containsKey(name.lowercase())) {
+                            val newId = browserDao.insertBookmarkFolder(BookmarkFolderEntity(name = name))
+                            if (newId > 0L) folderIdByName[name.lowercase()] = newId
+                        }
+                    }
+                }
                 val bmArr = root.optJSONArray("bookmarks")
                 if (bmArr != null) {
-                    val existingBmUrls = browserDao.getBookmarksOnce().map { it.url }.toHashSet()
+                    val existingBmUrls = browserDao.getBookmarksOnce().map { it.url.trim().lowercase() }.toHashSet()
                     for (i in 0 until bmArr.length()) {
                         val obj = bmArr.optJSONObject(i) ?: continue
-                        val url = obj.optString("url")
-                        if (url.isNotBlank() && existingBmUrls.add(url)) {
+                        val url = obj.optString("url").trim()
+                        if (url.isNotBlank() && existingBmUrls.add(url.lowercase())) {
+                            val fName = obj.optString("folderName").trim()
+                            val fId = if (fName.isNotBlank()) folderIdByName[fName.lowercase()] ?: 0L else 0L
                             browserDao.insertBookmark(
                                 BookmarkEntity(
                                     title = obj.optString("title").ifBlank { url },
-                                    url = url
+                                    url = url,
+                                    folderId = fId
                                 )
                             )
                         }
@@ -1849,3 +2332,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 }
+
+private const val PAUSE_INACTIVE_WEBVIEW_MEDIA_JS =
+    "window.__udmSetTabActive&&window.__udmSetTabActive(false);" +
+        "try{var vs=document.querySelectorAll('video');" +
+        "for(var i=0;i<vs.length;i++){if(vs[i]&&!vs[i].paused){vs[i].pause();}}}catch(e){}"
+

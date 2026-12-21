@@ -60,6 +60,7 @@ internal fun StartPageContent(
     history: List<HistoryEntity>,
     onOpenUrl: (String) -> Unit,
     onDeleteBookmark: (BookmarkEntity) -> Unit,
+    onManageBookmarks: () -> Unit = {},
     onSwipeRightToTabs: () -> Unit,
     onTapBlank: () -> Unit
 ) {
@@ -139,6 +140,18 @@ internal fun StartPageContent(
                     textAlign = TextAlign.Center,
                     modifier = Modifier.width(260.dp)
                 )
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    text = "Manage Bookmarks & Folders",
+                    color = p.accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onManageBookmarks() }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                )
             }
         } else {
             LazyColumn(
@@ -184,14 +197,30 @@ internal fun StartPageContent(
                 }
                 if (bookmarks.isNotEmpty()) {
                     item(key = "bookmarks_header") {
-                        Text(
-                            text = "BOOKMARKS",
-                            color = p.textSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 1.2.sp,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "BOOKMARKS",
+                                color = p.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 1.2.sp
+                            )
+                            Text(
+                                text = "Manage",
+                                color = p.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onManageBookmarks() }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp)
+                            )
+                        }
                     }
                     items(bookmarks, key = { it.id }) { bm ->
                         BentoCard(

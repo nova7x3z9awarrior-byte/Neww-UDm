@@ -976,7 +976,11 @@ class AdBlockEngine(
         const val PRIVACY_SHIELD_JS = AdBlockScripts.PRIVACY_SHIELD_JS
         const val QUICK_FIXES_JS = AdBlockScripts.QUICK_FIXES_JS
         const val COSMETIC_ADBLOCK_JS = AdBlockScripts.COSMETIC_ADBLOCK_JS
+        const val ANTI_ADBLOCK_DETECT_JS = AdBlockScripts.ANTI_ADBLOCK_DETECT_JS
         const val ELEMENT_HIDE_PICKER_JS = AdBlockScripts.ELEMENT_HIDE_PICKER_JS
         const val DARK_PAGE_CSS_JS = AdBlockScripts.DARK_PAGE_CSS_JS
+
+        fun buildLongPressInspectJs(cssX: Float, cssY: Float): String =
+            AdBlockScripts.buildLongPressInspectJs(cssX, cssY)
     }
 }

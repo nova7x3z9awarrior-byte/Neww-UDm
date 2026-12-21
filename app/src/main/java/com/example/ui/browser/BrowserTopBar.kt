@@ -38,7 +38,9 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -87,7 +89,10 @@ internal fun BrowserTopAddressBar(
     onStopLoading: () -> Unit,
     onRefreshPage: () -> Unit,
     onOpenFiles: () -> Unit,
-    onOpenMenu: () -> Unit
+    onOpenMenu: () -> Unit,
+    hasActiveTempAllow: Boolean = false,
+    hasError: Boolean = false,
+    onOpenSiteShield: () -> Unit = {}
 ) {
     val p = LocalUdmPalette.current
     val isHttpsPage = hasPage && activeTab.url.startsWith("https://", ignoreCase = true)
@@ -148,20 +153,35 @@ internal fun BrowserTopAddressBar(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 if (hasPage || isAddressFocused) {
-                    Icon(
-                        imageVector = when {
-                            isHttpsPage -> Icons.Rounded.Lock
-                            hasPage -> Icons.Rounded.Language
-                            else -> Icons.Rounded.Search
-                        },
-                        contentDescription = if (isHttpsPage) "Secure connection" else null,
-                        tint = when {
-                            isHttpsPage -> Color(0xFF4ADE80)
-                            isAddressFocused -> p.accent
-                            else -> p.textSecondary
-                        },
-                        modifier = Modifier.size(16.dp)
-                    )
+                    val statusTint = when {
+                        hasError -> p.danger
+                        hasActiveTempAllow -> p.accent
+                        isHttpsPage -> Color(0xFF4ADE80)
+                        isAddressFocused -> p.accent
+                        else -> p.textSecondary
+                    }
+                    val statusIcon = when {
+                        hasActiveTempAllow -> Icons.Rounded.Shield
+                        isHttpsPage -> Icons.Rounded.Lock
+                        hasPage -> Icons.Rounded.Language
+                        else -> Icons.Rounded.Search
+                    }
+                    val statusMod = if (hasPage && !isAddressFocused) {
+                        Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .clickable(onClick = onOpenSiteShield)
+                            .padding(2.dp)
+                            .testTag("browser_site_shield_btn")
+                    } else Modifier
+                    Box(modifier = statusMod, contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = if (hasPage) "Site protection and security" else null,
+                            tint = statusTint,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -373,6 +393,7 @@ internal fun BrowserFindInPageBar(
     onQueryChange: (String) -> Unit,
     onPrevMatch: () -> Unit,
     onNextMatch: () -> Unit,
+    onRescanMatches: () -> Unit = {},
     onClose: () -> Unit
 ) {
     val p = LocalUdmPalette.current
@@ -382,47 +403,43 @@ internal fun BrowserFindInPageBar(
                 .fillMaxWidth()
                 .background(p.surface)
                 .border(1.dp, p.borderSubtle)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 2.dp)
+                .testTag("browser_find_bar"),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(Icons.Rounded.FindInPage, contentDescription = null, tint = p.accent, modifier = Modifier.size(18.dp))
-            BasicTextField(
-                value = findQuery,
-                onValueChange = onQueryChange,
-                singleLine = true,
-                textStyle = TextStyle(color = p.textPrimary, fontSize = 13.sp),
-                cursorBrush = SolidColor(p.accent),
-                modifier = Modifier.weight(1f)
-            )
+            Box(
+                modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (findQuery.isEmpty()) {
+                    Text("Find in page...", color = p.textSecondary, fontSize = 13.sp, maxLines = 1)
+                }
+                BasicTextField(
+                    value = findQuery,
+                    onValueChange = onQueryChange,
+                    singleLine = true,
+                    textStyle = TextStyle(color = p.textPrimary, fontSize = 13.sp),
+                    cursorBrush = SolidColor(p.accent),
+                    modifier = Modifier.fillMaxWidth().testTag("find_in_page_input")
+                )
+            }
             Text(findMatchSummary, style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 11.sp)
-            Icon(
-                Icons.Rounded.KeyboardArrowUp,
-                contentDescription = "Previous",
-                tint = p.textPrimary,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .size(22.dp)
-                    .clickable(onClick = onPrevMatch)
-            )
-            Icon(
-                Icons.Rounded.KeyboardArrowDown,
-                contentDescription = "Next",
-                tint = p.textPrimary,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .size(22.dp)
-                    .clickable(onClick = onNextMatch)
-            )
-            Icon(
-                Icons.Rounded.Close,
-                contentDescription = "Close find",
-                tint = p.textSecondary,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .size(20.dp)
-                    .clickable(onClick = onClose)
-            )
+            if (findQuery.isNotBlank()) {
+                IconButton(onClick = onRescanMatches, modifier = Modifier.testTag("find_rescan_btn")) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Rescan matches", tint = p.textSecondary, modifier = Modifier.size(18.dp))
+                }
+            }
+            IconButton(onClick = onPrevMatch, modifier = Modifier.testTag("find_prev_btn")) {
+                Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Previous match", tint = p.textPrimary, modifier = Modifier.size(20.dp))
+            }
+            IconButton(onClick = onNextMatch, modifier = Modifier.testTag("find_next_btn")) {
+                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Next match", tint = p.textPrimary, modifier = Modifier.size(20.dp))
+            }
+            IconButton(onClick = onClose, modifier = Modifier.testTag("find_close_btn")) {
+                Icon(Icons.Rounded.Close, contentDescription = "Close find", tint = p.textSecondary, modifier = Modifier.size(18.dp))
+            }
         }
     }
 }
