@@ -70,6 +70,8 @@ import com.example.ui.theme.UdmMonoTextStyle
 private data class TransferSummary(
     val hiddenCount: Int,
     val totalSpeedBytes: Long,
+    val isDownloading: Boolean,
+    val hasQueued: Boolean,
     val hasPaused: Boolean,
     val hasFinished: Boolean
 )
@@ -106,12 +108,20 @@ fun TransfersScreen(
     val summary = remember(transfers) {
         var hidden = 0
         var speed = 0L
+        var downloading = false
+        var queued = false
         var paused = false
         var finished = false
         for (item in transfers) {
             if (item.hiddenFile) hidden++
             when (item.status) {
-                DownloadStatus.DOWNLOADING -> speed += item.speedBytesPerSec
+                DownloadStatus.DOWNLOADING, DownloadStatus.MUXING -> {
+                    downloading = true
+                    if (item.status == DownloadStatus.DOWNLOADING) {
+                        speed += item.speedBytesPerSec
+                    }
+                }
+                DownloadStatus.QUEUED -> queued = true
                 DownloadStatus.PAUSED -> paused = true
                 DownloadStatus.FINISHED -> finished = true
                 else -> Unit
@@ -120,6 +130,8 @@ fun TransfersScreen(
         TransferSummary(
             hiddenCount = hidden,
             totalSpeedBytes = speed,
+            isDownloading = downloading,
+            hasQueued = queued,
             hasPaused = paused,
             hasFinished = finished
         )
@@ -385,6 +397,19 @@ fun TransfersScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (summary.hasQueued && !summary.isDownloading) {
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(p.accentSoft)
+                                        .clickable { viewModel.startQueuedDownloads() }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        .testTag("start_queue_btn")
+                                ) {
+                                    Text("Start queue", color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                             if (summary.hasPaused) {
                                 Box(
                                     modifier = Modifier

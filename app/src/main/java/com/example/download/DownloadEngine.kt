@@ -500,7 +500,7 @@ class DownloadEngine(
                 mimeType = guessMimeType(safeName),
                 isHls = hlsFlag || FfmpegMediaEngine.isFfmpegProtocolUrl(options.url),
                 totalBytes = options.knownSizeBytes,
-                status = if (options.startImmediately) DownloadStatus.QUEUED else DownloadStatus.PAUSED,
+                status = if (options.startImmediately || options.addToQueueOnly) DownloadStatus.QUEUED else DownloadStatus.PAUSED,
                 saveFolder = resolvedFolder,
                 partsCount = resolvedParts,
                 wifiOnly = options.wifiOnly,
@@ -679,6 +679,14 @@ class DownloadEngine(
         scope.launch {
             suppressPostQueueOnce.set(false)
             downloadDao.resumeAllPaused()
+            hadActiveQueueCycle.set(true)
+            scheduleNextFromQueue()
+        }
+    }
+
+    fun startQueue() {
+        scope.launch {
+            suppressPostQueueOnce.set(false)
             hadActiveQueueCycle.set(true)
             scheduleNextFromQueue()
         }

@@ -73,6 +73,22 @@ internal object MediaMetadataResolver {
     private val RESOLUTION_TOKEN_REGEX = Regex("\\b(2160p|1440p|1080p|720p|480p|360p|240p|4k|8k)\\b", RegexOption.IGNORE_CASE)
     private val EPISODE_TAG_REGEX = Regex("(?i)\\b(?:S\\d{1,2}E\\d{1,3}|E\\d{1,3}|Ep\\.?\\s*\\d{1,3}|Episode\\s*\\d{1,3}|Season\\s*\\d{1,2})\\b")
     private val REDUNDANT_CODEC_SPAM_REGEX = Regex("(?i)\\b(?:x264|x265|h264|h265|hevc|avc1|aac2\\.0|ddp5\\.1|web-dl|webrip|bluray|hdrip|yify|rarbg|etrg)\\b")
+    private val RES_ONLY_P_REGEX = Regex("^\\d{3,4}p$", RegexOption.IGNORE_CASE)
+    private val RES_FIND_P_REGEX = Regex("(?:^|[^0-9])(144|240|360|480|540|576|720|1080|1440|2160|4320)p(?:$|[^a-z0-9])", RegexOption.IGNORE_CASE)
+    private val RES_HEIGHT_ANY_REGEX = Regex("(\\d{3,4})p", RegexOption.IGNORE_CASE)
+    private val RES_DIM_REGEX = Regex("(?:^|[^0-9])(\\d{3,4})x(\\d{3,4})(?:$|[^0-9])", RegexOption.IGNORE_CASE)
+    private val AUDIO_KBPS_REGEX = Regex("(?:^|[^0-9])(64|96|112|128|160|192|224|256|320|448|512)\\s?(?:kbps|k\\b)", RegexOption.IGNORE_CASE)
+    private val QUALITY_HINT_REGEX = Regex("(?:[?&_/.-](?:quality|q|res)=|[\\[_.-])(4k|8k|uhd|fhd|fullhd|qhd|2k|hd|sd|high|medium|med|low)(?:[\\]&_/.-]|$)", RegexOption.IGNORE_CASE)
+    private val MEDIA_EXT_SUFFIX_REGEX = Regex("\\.(mp4|m4v|mov|mkv|webm|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd|ts|avi|flv)$", RegexOption.IGNORE_CASE)
+    private val TITLE_SEPARATOR_SPLIT_REGEX = Regex("\\s+(?:[-|—–:]|\\|)\\s+")
+    private val MULTI_SPACE_REGEX = Regex("\\s{2,}")
+    private val MULTI_UNDERSCORE_SPACE_REGEX = Regex("[_\\s]{2,}")
+    private val CONTENT_DISP_RFC5987_REGEX = Regex("filename\\*\\s*=\\s*(?:UTF-8|utf-8)''([^;]+)", RegexOption.IGNORE_CASE)
+    private val CONTENT_DISP_PLAIN_REGEX = Regex("filename\\s*=\\s*\"([^\"]+)\"|filename\\s*=\\s*([^;\\s]+)", RegexOption.IGNORE_CASE)
+    private val NUMBERED_TS_SEG_REGEX = Regex("[-_/]\\d{1,6}\\.ts$")
+    private val DURATION_ONLY_REGEX = Regex("^\\d+s$", RegexOption.IGNORE_CASE)
+    private val QUALITY_4K_TOKEN_REGEX = Regex("(?:^|[^a-z0-9])(2160p|4k|uhd)(?:$|[^a-z0-9])", RegexOption.IGNORE_CASE)
+    private val QUALITY_8K_TOKEN_REGEX = Regex("(?:^|[^a-z0-9])(4320p|8k)(?:$|[^a-z0-9])", RegexOption.IGNORE_CASE)
 
     /**
      * Inspects up to first ~8KB of an HTTP response to determine true media type
@@ -412,7 +428,7 @@ internal object MediaMetadataResolver {
             suffixParts.add(language.uppercase(Locale.ROOT))
         }
         val cleanRes = resolution.trim()
-        if (cleanRes.matches(Regex("\\d{3,4}p", RegexOption.IGNORE_CASE)) &&
+        if (cleanRes.matches(RES_ONLY_P_REGEX) &&
             !lowerStem.contains(cleanRes.lowercase(Locale.ROOT))
         ) {
             suffixParts.add(cleanRes.lowercase(Locale.ROOT))
@@ -431,7 +447,7 @@ internal object MediaMetadataResolver {
         if (raw.isBlank()) return ""
         var text = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).trim()
         // Drop known extensions if present at end
-        text = text.replace(Regex("\\.(mp4|m4v|mov|mkv|webm|mp3|m4a|aac|ogg|opus|flac|wav|m3u8|mpd|ts|avi|flv)$", RegexOption.IGNORE_CASE), "")
+        text = text.replace(MEDIA_EXT_SUFFIX_REGEX, "")
         text = text.replace(LEADING_SITE_PREFIX_REGEX, "")
         text = text.replace(GARBAGE_SITE_SUFFIX_REGEX, "")
 
@@ -448,7 +464,7 @@ internal object MediaMetadataResolver {
         }
 
         // Collapse duplicate repeated title fragments e.g. "My Movie - My Movie" (keep hyphenated words intact)
-        val halfParts = text.split(Regex("\\s+(?:[-|—–:]|\\|)\\s+")).filter { it.isNotBlank() }
+        val halfParts = text.split(TITLE_SEPARATOR_SPLIT_REGEX).filter { it.isNotBlank() }
         if (halfParts.size >= 2) {
             val deduped = mutableListOf<String>()
             val seenLower = HashSet<String>()
@@ -461,13 +477,13 @@ internal object MediaMetadataResolver {
 
         // Remove redundant codec/rip spam when meaningful episode/title already exists
         val episodeMatch = EPISODE_TAG_REGEX.find(text)?.value
-        val withoutSpam = text.replace(REDUNDANT_CODEC_SPAM_REGEX, " ").replace(Regex("\\s{2,}"), " ").trim()
+        val withoutSpam = text.replace(REDUNDANT_CODEC_SPAM_REGEX, " ").replace(MULTI_SPACE_REGEX, " ").trim()
         if (withoutSpam.length >= 6 || episodeMatch != null) {
             text = withoutSpam
         }
 
         text = text.replace(INVALID_FILENAME_CHARS_REGEX, " ")
-            .replace(Regex("[_\\s]{2,}"), " ")
+            .replace(MULTI_UNDERSCORE_SPACE_REGEX, " ")
             .trim(' ', '.', '-', '_')
 
         return text
@@ -528,7 +544,7 @@ internal object MediaMetadataResolver {
 
     fun parseContentDispositionFileName(header: String?): String? {
         if (header.isNullOrBlank()) return null
-        val rfc5987 = Regex("filename\\*\\s*=\\s*(?:UTF-8|utf-8)''([^;]+)", RegexOption.IGNORE_CASE)
+        val rfc5987 = CONTENT_DISP_RFC5987_REGEX
             .find(header)?.groupValues?.getOrNull(1)
         if (!rfc5987.isNullOrBlank()) {
             val decoded = runCatching { URLDecoder.decode(rfc5987.trim().trim('"', '\''), "UTF-8") }
@@ -537,8 +553,7 @@ internal object MediaMetadataResolver {
                 ?.trim()
             if (!decoded.isNullOrBlank()) return decoded
         }
-        val plain = Regex("filename\\s*=\\s*\"([^\"]+)\"|filename\\s*=\\s*([^;\\s]+)", RegexOption.IGNORE_CASE)
-            .find(header)
+        val plain = CONTENT_DISP_PLAIN_REGEX.find(header)
         val raw = plain?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
             ?: plain?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
         return raw?.trim('"', '\'')?.replace(INVALID_FILENAME_CHARS_REGEX, "_")?.trim()?.takeIf { it.isNotBlank() }
@@ -573,7 +588,7 @@ internal object MediaMetadataResolver {
                 return true
             }
             if (ext == "ts" && (path.contains("seg") || path.contains("chunk") || path.contains("frag") ||
-                    Regex("[-_/]\\d{1,6}\\.ts$").containsMatchIn(path))
+                    NUMBERED_TS_SEG_REGEX.containsMatchIn(path))
             ) {
                 return true
             }
@@ -614,7 +629,7 @@ internal object MediaMetadataResolver {
         if (detectionSource == DetectionSource.IFRAME_EMBED) score += 8
         if (mimeType.startsWith("video/") || mimeType.startsWith("audio/")) score += 10
         if (resolution.isNotBlank()) {
-            val h = Regex("(\\d{3,4})p").find(resolution)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val h = RES_HEIGHT_ANY_REGEX.find(resolution)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             score += when {
                 h >= 2160 -> 14
                 h >= 1080 -> 12
@@ -629,6 +644,97 @@ internal object MediaMetadataResolver {
         else if (category == MediaCategory.AUDIO && sizeBytes > 4_096L) score += 6
         if (!isGenericOrRandomFileName(name)) score += 5
         return score.coerceIn(1, 100)
+    }
+
+    fun inferQualityFromHints(
+        url: String,
+        name: String,
+        category: MediaCategory,
+        format: String = ""
+    ): String {
+        val sources = sequenceOf(name, url)
+        for (src in sources) {
+            if (src.isBlank()) continue
+            if (category == MediaCategory.AUDIO) {
+                AUDIO_KBPS_REGEX.find(src)?.groupValues?.getOrNull(1)?.let { return "$it kbps" }
+            }
+            if (QUALITY_8K_TOKEN_REGEX.containsMatchIn(src)) return "8K"
+            if (QUALITY_4K_TOKEN_REGEX.containsMatchIn(src)) return "4K"
+            RES_FIND_P_REGEX.find(src)?.groupValues?.getOrNull(1)?.let { h ->
+                return if (h == "2160") "4K" else if (h == "4320") "8K" else "${h}p"
+            }
+            RES_DIM_REGEX.find(src)?.let { m ->
+                val w = m.groupValues[1].toIntOrNull() ?: 0
+                val h = m.groupValues[2].toIntOrNull() ?: 0
+                if (w >= 160 && h >= 120) {
+                    return if (category == MediaCategory.IMAGE) "${w}x$h"
+                    else if (h >= 4320) "8K"
+                    else if (h >= 2160) "4K"
+                    else "${h}p"
+                }
+            }
+            QUALITY_HINT_REGEX.find(src)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)?.let { hint ->
+                return when (hint) {
+                    "8k" -> "8K"
+                    "4k", "uhd" -> "4K"
+                    "fhd", "fullhd" -> "1080p"
+                    "qhd", "2k" -> "1440p"
+                    "hd" -> "HD"
+                    "sd" -> "SD"
+                    "high" -> "HQ"
+                    "medium", "med" -> "MQ"
+                    "low" -> "LQ"
+                    else -> ""
+                }
+            }
+        }
+        if (category == MediaCategory.AUDIO) {
+            val fmt = format.uppercase(Locale.ROOT)
+            if (fmt == "FLAC" || fmt == "WAV") return "Lossless"
+        }
+        return ""
+    }
+
+    fun resolveDisplayQualityLabel(item: DetectedMediaItem): String {
+        if (item.isLive || item.resolution.equals("LIVE", ignoreCase = true)) return "LIVE"
+        val rawRes = item.resolution.trim()
+        if (rawRes.isNotBlank() && !DURATION_ONLY_REGEX.matches(rawRes)) {
+            val h = RES_HEIGHT_ANY_REGEX.find(rawRes)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (h != null && h > 0) {
+                return when {
+                    h >= 4320 -> "8K"
+                    h >= 2160 -> "4K"
+                    else -> "${h}p"
+                }
+            }
+            RES_DIM_REGEX.find(rawRes)?.let { m ->
+                val w = m.groupValues[1].toIntOrNull() ?: 0
+                val hh = m.groupValues[2].toIntOrNull() ?: 0
+                if (w >= 160 && hh >= 120) {
+                    return if (item.category == MediaCategory.IMAGE) "${w}x$hh"
+                    else if (hh >= 4320) "8K"
+                    else if (hh >= 2160) "4K"
+                    else "${hh}p"
+                }
+            }
+            return rawRes
+        }
+        val inferred = inferQualityFromHints(
+            url = item.url,
+            name = item.name,
+            category = item.category,
+            format = item.format
+        )
+        if (inferred.isNotBlank()) return inferred
+        if (item.bandwidth > 0L) {
+            return if (item.category == MediaCategory.AUDIO || item.bandwidth < 500_000L) {
+                "${(item.bandwidth / 1000L).coerceAtLeast(1L)} kbps"
+            } else {
+                String.format(Locale.US, "%.1f Mbps", item.bandwidth / 1_000_000.0)
+            }
+        }
+        if (item.isHls || item.isDash) return "Auto"
+        return ""
     }
 
     fun redactSensitiveUrl(url: String): String {

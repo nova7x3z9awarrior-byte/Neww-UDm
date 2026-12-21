@@ -39,6 +39,7 @@ data class DownloadRequestOptions(
     val hiddenFile: Boolean = false,
     val useAdvanceMethod: Boolean = true,
     val startImmediately: Boolean = true,
+    val addToQueueOnly: Boolean = false,
     val useSystemDownloadManager: Boolean = false,
     val knownSizeBytes: Long = -1L,
     val duplicateAction: DuplicateAction = DuplicateAction.ASK,

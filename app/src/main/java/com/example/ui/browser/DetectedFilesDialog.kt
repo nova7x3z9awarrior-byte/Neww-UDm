@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.browser.DetectedMediaItem
 import com.example.browser.MediaCategory
+import com.example.browser.MediaMetadataResolver
 import com.example.data.preferences.UdmSettings
 import com.example.ui.components.BentoCard
 import com.example.ui.components.dotMatrixBackground
@@ -108,13 +109,19 @@ fun DetectedFilesDialog(
         }
     }
 
-    val counts = remember(sizeFiltered) {
-        mapOf(
-            "All" to sizeFiltered.size,
-            "Video" to sizeFiltered.count { it.category == MediaCategory.VIDEO },
-            "Image" to sizeFiltered.count { it.category == MediaCategory.IMAGE },
-            "Audio" to sizeFiltered.count { it.category == MediaCategory.AUDIO }
-        )
+    val (videoCount, imageCount, audioCount) = remember(sizeFiltered) {
+        var v = 0
+        var im = 0
+        var a = 0
+        for (it in sizeFiltered) {
+            when (it.category) {
+                MediaCategory.VIDEO -> v++
+                MediaCategory.IMAGE -> im++
+                MediaCategory.AUDIO -> a++
+                MediaCategory.OTHER -> Unit
+            }
+        }
+        Triple(v, im, a)
     }
 
     UdmDialogShell(
@@ -130,9 +137,15 @@ fun DetectedFilesDialog(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            listOf("All", "Video", "Image", "Audio").forEach { cat ->
+            CATEGORY_PILLS.forEach { cat ->
                 val active = selectedCategory == cat
-                val count = counts[cat] ?: 0
+                val count = when (cat) {
+                    "All" -> sizeFiltered.size
+                    "Video" -> videoCount
+                    "Image" -> imageCount
+                    "Audio" -> audioCount
+                    else -> 0
+                }
                 Row(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
@@ -230,7 +243,23 @@ fun DetectedFilesDialog(
                     .heightIn(max = 320.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(visibleItems, key = { it.id }) { item ->
+                items(visibleItems, key = { it.id }, contentType = { it.category }) { item ->
+                    val qualityLabel = remember(item.id, item.resolution, item.url, item.name, item.bandwidth, item.isLive, item.format) {
+                        MediaMetadataResolver.resolveDisplayQualityLabel(item)
+                    }
+                    val isHighQuality = remember(qualityLabel) {
+                        qualityLabel == "8K" || qualityLabel == "4K" ||
+                            qualityLabel == "1440p" || qualityLabel == "1080p" ||
+                            qualityLabel == "720p" || qualityLabel == "HD" ||
+                            qualityLabel == "LIVE" || qualityLabel == "Lossless"
+                    }
+                    val sizeStr = remember(item.sizeBytes, item.isHls, item.isDash) {
+                        when {
+                            item.sizeBytes > 0L -> formatBytes(item.sizeBytes)
+                            item.isHls || item.isDash -> "Stream"
+                            else -> "Detecting size..."
+                        }
+                    }
                     BentoCard(
                         shape = RoundedCornerShape(16.dp),
                         backgroundColor = p.input,
@@ -243,7 +272,10 @@ fun DetectedFilesDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 Text(
                                     text = item.name,
                                     color = p.textPrimary,
@@ -252,18 +284,44 @@ fun DetectedFilesDialog(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                val sizeStr = if (item.sizeBytes > 0L) formatBytes(item.sizeBytes) else if (item.isHls) "Stream" else "Detecting size..."
-                                val resPart = if (item.resolution.isNotBlank()) " • ${item.resolution}" else ""
-                                val activePart = if (item.isActiveStream) "Playing • " else ""
-                                Text(
-                                    text = "$activePart${item.format}$resPart • Size: $sizeStr",
-                                    style = UdmMonoTextStyle,
-                                    color = if (item.isActiveStream) p.accent else if (item.sizeBytes > 0L) p.textPrimary else p.textSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (item.sizeBytes > 0L) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (qualityLabel.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (isHighQuality) p.accentSoft else p.surface2)
+                                                .border(
+                                                    1.dp,
+                                                    if (isHighQuality) p.accent.copy(alpha = 0.55f) else p.borderSubtle,
+                                                    RoundedCornerShape(6.dp)
+                                                )
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                                .testTag("detected_quality_${item.id}")
+                                        ) {
+                                            Text(
+                                                text = qualityLabel,
+                                                style = UdmMonoTextStyle,
+                                                color = if (isHighQuality) p.accent else p.textPrimary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                    val activePart = if (item.isActiveStream) "Playing • " else ""
+                                    Text(
+                                        text = "$activePart${item.format} • $sizeStr",
+                                        style = UdmMonoTextStyle,
+                                        color = if (item.isActiveStream) p.accent else if (item.sizeBytes > 0L) p.textPrimary else p.textSecondary,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (item.sizeBytes > 0L) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
 
                             Button(
@@ -288,3 +346,6 @@ fun DetectedFilesDialog(
         }
     }
 }
+
+private val CATEGORY_PILLS = listOf("All", "Video", "Image", "Audio")
+

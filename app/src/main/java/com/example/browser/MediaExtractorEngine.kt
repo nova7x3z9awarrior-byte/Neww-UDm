@@ -835,6 +835,12 @@ class MediaExtractorEngine(
         val safeHeaders = sanitizeReplayHeaders(headers)
         val referer = safeHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: pageUrl
         val ua = safeHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value.orEmpty()
+        val inferredQuality = MediaMetadataResolver.inferQualityFromHints(
+            url = finalUrl,
+            name = resolvedName,
+            category = probe.category,
+            format = probe.format
+        )
         val score = MediaMetadataResolver.scoreCandidate(
             url = finalUrl,
             category = probe.category,
@@ -842,7 +848,7 @@ class MediaExtractorEngine(
             isDash = probe.isDash,
             sizeBytes = probe.contentLength,
             bandwidth = 0L,
-            resolution = "",
+            resolution = inferredQuality,
             mseCorrelated = mseCorrelated,
             detectionSource = detectionSource,
             mimeType = probe.mimeType,
@@ -856,6 +862,7 @@ class MediaExtractorEngine(
             pageUrl = pageUrl,
             category = probe.category,
             format = probe.format,
+            resolution = inferredQuality,
             sizeBytes = probe.contentLength,
             headers = safeHeaders,
             isHls = probe.isHls,
@@ -983,6 +990,12 @@ class MediaExtractorEngine(
         val cleanHeaders = sanitizeReplayHeaders(headers)
         val referer = cleanHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value ?: pageUrl
         val ua = cleanHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value.orEmpty()
+        val inferredQuality = MediaMetadataResolver.inferQualityFromHints(
+            url = url,
+            name = rawName,
+            category = category,
+            format = format
+        )
         val score = MediaMetadataResolver.scoreCandidate(
             url = url,
             category = category,
@@ -990,7 +1003,7 @@ class MediaExtractorEngine(
             isDash = isDash,
             sizeBytes = -1L,
             bandwidth = 0L,
-            resolution = "",
+            resolution = inferredQuality,
             mseCorrelated = false,
             detectionSource = detectionSource,
             mimeType = resolvedMime,
@@ -1004,6 +1017,7 @@ class MediaExtractorEngine(
             pageUrl = pageUrl,
             category = category,
             format = format,
+            resolution = inferredQuality,
             headers = cleanHeaders,
             isHls = isHls,
             isDash = isDash,

@@ -1,8 +1,6 @@
 package com.example.ui.transfers
 
 import android.content.Intent
-import android.os.Environment
-import android.os.StatFs
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -25,7 +23,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Edit
@@ -37,8 +34,6 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -47,23 +42,22 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -77,8 +71,6 @@ import com.example.ui.PendingDownloadPrompt
 import com.example.ui.components.HairlineDivider
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
-import java.text.NumberFormat
-import java.util.Locale
 
 @Composable
 fun DownloadFileDialog(
@@ -147,7 +139,9 @@ fun DownloadFileDialog(
         }
     }
 
-    val storageStats = remember { readDeviceStorageStats() }
+    val storageStats by produceState(initialValue = "Checking...") {
+        value = withContext(Dispatchers.IO) { readDeviceStorageStats() }
+    }
 
     fun buildCombinedFileName(): String {
         val cleanBase = baseName.trim().ifBlank { "download_${System.currentTimeMillis() % 10000}" }
@@ -155,7 +149,10 @@ fun DownloadFileDialog(
         return if (cleanExt.isNotBlank()) "$cleanBase.$cleanExt" else cleanBase
     }
 
-    fun buildRequestOptions(startImmediately: Boolean): DownloadRequestOptions {
+    fun buildRequestOptions(
+        startImmediately: Boolean,
+        addToQueueOnly: Boolean = false
+    ): DownloadRequestOptions {
         val mergedHeaders = buildMap {
             putAll(prompt.headers)
             if (customReferer.isNotBlank()) put("Referer", customReferer.trim())
@@ -180,6 +177,7 @@ fun DownloadFileDialog(
             hiddenFile = hiddenFile,
             useAdvanceMethod = useAdvanceMethod,
             startImmediately = startImmediately,
+            addToQueueOnly = addToQueueOnly,
             useSystemDownloadManager = useSystemManager,
             knownSizeBytes = prompt.knownSizeBytes,
             perItemSpeedLimitBytesPerSec = perItemSpeedCap,
@@ -648,231 +646,121 @@ fun DownloadFileDialog(
                         )
                     }
 
-                    // Compact 2-row Quick Options Grid
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        UdmCheckboxItem("Wi-Fi only", wifiOnly, Modifier.weight(1f)) { wifiOnly = !wifiOnly }
-                        UdmCheckboxItem("Auto-retry", retryEnabled, Modifier.weight(1f)) { retryEnabled = !retryEnabled }
-                        UdmCheckboxItem("Hidden", hiddenFile, Modifier.weight(0.9f)) { hiddenFile = !hiddenFile }
-                    }
+                    DownloadQuickOptionsGrid(
+                        wifiOnly = wifiOnly,
+                        retryEnabled = retryEnabled,
+                        hiddenFile = hiddenFile,
+                        useAdvanceMethod = useAdvanceMethod,
+                        useProxy = useProxy,
+                        showAdvanceOptions = showAdvanceOptions,
+                        onToggleWifiOnly = { wifiOnly = !wifiOnly },
+                        onToggleRetry = { retryEnabled = !retryEnabled },
+                        onToggleHidden = { hiddenFile = !hiddenFile },
+                        onToggleMultiPart = { useAdvanceMethod = !useAdvanceMethod },
+                        onToggleProxy = { useProxy = !useProxy },
+                        onToggleMore = { showAdvanceOptions = !showAdvanceOptions }
+                    )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        UdmCheckboxItem("Multi-part", useAdvanceMethod, Modifier.weight(1f)) { useAdvanceMethod = !useAdvanceMethod }
-                        UdmCheckboxItem("Use proxy", useProxy, Modifier.weight(1f)) { useProxy = !useProxy }
-                        UdmCheckboxItem("More", showAdvanceOptions, Modifier.weight(0.9f)) { showAdvanceOptions = !showAdvanceOptions }
-                    }
+                    DownloadProxySection(
+                        visible = useProxy,
+                        proxyHost = proxyHost,
+                        proxyPort = proxyPort,
+                        onHostChange = { proxyHost = it },
+                        onPortChange = { proxyPort = it }
+                    )
 
-                    AnimatedVisibility(visible = useProxy) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            BasicTextField(
-                                value = proxyHost,
-                                onValueChange = { proxyHost = it },
-                                singleLine = true,
-                                textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 11.sp),
-                                cursorBrush = SolidColor(p.accent),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(p.input)
-                                    .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                decorationBox = { inner ->
-                                    if (proxyHost.isEmpty()) Text("Proxy host (127.0.0.1)", color = p.textSecondary, fontSize = 11.sp)
-                                    inner()
-                                }
-                            )
-                            BasicTextField(
-                                value = proxyPort,
-                                onValueChange = { proxyPort = it.filter { ch -> ch.isDigit() } },
-                                singleLine = true,
-                                textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 11.sp),
-                                cursorBrush = SolidColor(p.accent),
-                                modifier = Modifier
-                                    .width(68.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(p.input)
-                                    .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                decorationBox = { inner ->
-                                    if (proxyPort.isEmpty()) Text("8080", color = p.textSecondary, fontSize = 11.sp)
-                                    inner()
-                                }
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(visible = showAdvanceOptions) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(p.input)
-                                .border(1.dp, p.borderSubtle, RoundedCornerShape(10.dp))
-                                .padding(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Parallel connections", color = p.textSecondary, fontSize = 11.sp)
-                                Text("${partsCount.toInt()} parts", style = UdmMonoTextStyle, color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                            Slider(
-                                value = partsCount,
-                                onValueChange = { partsCount = it },
-                                valueRange = 1f..32f,
-                                colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent)
-                            )
-                            Text("Referer header", color = p.textSecondary, fontSize = 10.sp)
-                            BasicTextField(
-                                value = customReferer,
-                                onValueChange = { customReferer = it },
-                                singleLine = true,
-                                textStyle = UdmMonoTextStyle.copy(color = p.textPrimary, fontSize = 11.sp),
-                                cursorBrush = SolidColor(p.accent),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(p.surface)
-                                    .border(1.dp, p.borderSubtle, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 8.dp, vertical = 5.dp)
-                            )
-                            Text("Output format (FFmpeg remux)", color = p.textSecondary, fontSize = 10.sp)
-                            val containers = listOf("auto", "mp4", "mkv", "mov", "webm", "ts", "m4a", "mp3")
-                            containers.chunked(4).forEach { rowC ->
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    rowC.forEach { c ->
-                                        val active = selectedContainer == c
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .minimumInteractiveComponentSize()
-                                                .clip(RoundedCornerShape(7.dp))
-                                                .background(if (active) p.accentSoft else p.surface)
-                                                .border(1.dp, if (active) p.accent else p.borderSubtle, RoundedCornerShape(7.dp))
-                                                .clickable { selectedContainer = c }
-                                                .padding(vertical = 5.dp)
-                                                .testTag("dl_container_$c"),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = if (c == "auto") "Auto" else c.uppercase(),
-                                                color = if (active) p.accent else p.textSecondary,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            Text("Item speed cap", color = p.textSecondary, fontSize = 10.sp)
-                            val capOptions = listOf(
-                                0L to "Global",
-                                512L * 1024L to "512 KB/s",
-                                1024L * 1024L to "1 MB/s",
-                                2L * 1024L * 1024L to "2 MB/s",
-                                5L * 1024L * 1024L to "5 MB/s",
-                                10L * 1024L * 1024L to "10 MB/s"
-                            )
-                            capOptions.chunked(3).forEach { rowCap ->
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    rowCap.forEach { (bps, label) ->
-                                        val active = perItemSpeedCap == bps
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .minimumInteractiveComponentSize()
-                                                .clip(RoundedCornerShape(7.dp))
-                                                .background(if (active) p.accentSoft else p.surface)
-                                                .border(1.dp, if (active) p.accent else p.borderSubtle, RoundedCornerShape(7.dp))
-                                                .clickable { perItemSpeedCap = bps }
-                                                .padding(vertical = 5.dp)
-                                                .testTag("dl_speed_cap_$bps"),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = label,
-                                                color = if (active) p.accent else p.textSecondary,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            UdmCheckboxItem(
-                                label = "System Download Manager",
-                                checked = useSystemManager
-                            ) { useSystemManager = !useSystemManager }
-                        }
-                    }
+                    DownloadAdvancedOptionsSection(
+                        visible = showAdvanceOptions,
+                        partsCount = partsCount,
+                        customReferer = customReferer,
+                        selectedContainer = selectedContainer,
+                        perItemSpeedCap = perItemSpeedCap,
+                        useSystemManager = useSystemManager,
+                        onPartsChange = { partsCount = it },
+                        onRefererChange = { customReferer = it },
+                        onContainerChange = { selectedContainer = it },
+                        onSpeedCapChange = { perItemSpeedCap = it },
+                        onToggleSystemManager = { useSystemManager = !useSystemManager }
+                    )
                 }
 
                 HairlineDivider()
 
-                // Pinned Bottom Action Row: ADD | CANCEL | START (always visible without scrolling)
+                // Pinned Bottom Action Row: ADD | QUEUE | CANCEL | START (always visible without scrolling)
+                val hasUrl = urlText.isNotBlank()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "ADD",
-                        color = p.accent,
-                        fontSize = 13.sp,
+                        color = if (hasUrl) p.textPrimary else p.textSecondary,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = urlText.isNotBlank()) {
-                                onConfirm(buildRequestOptions(startImmediately = false))
+                            .clickable(enabled = hasUrl) {
+                                onConfirm(buildRequestOptions(startImmediately = false, addToQueueOnly = false))
                             }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
                             .testTag("dl_prompt_add_btn")
                     )
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "QUEUE",
+                            color = if (hasUrl) p.accent else p.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = hasUrl) {
+                                    onConfirm(buildRequestOptions(startImmediately = false, addToQueueOnly = true))
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                .testTag("dl_prompt_queue_btn")
+                        )
                         Text(
                             text = "CANCEL",
                             color = p.textSecondary,
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable { onDismiss() }
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
                                 .testTag("dl_prompt_cancel_btn")
                         )
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(if (urlText.isNotBlank()) p.accent else p.surface2)
-                                .clickable(enabled = urlText.isNotBlank()) {
-                                    onConfirm(buildRequestOptions(startImmediately = true))
+                                .background(if (hasUrl) p.accent else p.surface2)
+                                .clickable(enabled = hasUrl) {
+                                    onConfirm(buildRequestOptions(startImmediately = true, addToQueueOnly = false))
                                 }
-                                .padding(horizontal = 14.dp, vertical = 7.dp)
+                                .padding(horizontal = 13.dp, vertical = 7.dp)
                                 .testTag("dl_prompt_start_btn"),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = "START",
-                                color = if (urlText.isNotBlank()) p.accentFg else p.textSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold
+                                color = if (hasUrl) p.accentFg else p.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
                             )
                         }
                     }
@@ -882,60 +770,3 @@ fun DownloadFileDialog(
     }
 }
 
-@Composable
-private fun UdmCheckboxItem(
-    label: String,
-    checked: Boolean,
-    modifier: Modifier = Modifier,
-    onToggle: () -> Unit
-) {
-    val p = LocalUdmPalette.current
-    Row(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(7.dp))
-            .clickable { onToggle() }
-            .padding(vertical = 2.dp, horizontal = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(16.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(if (checked) p.accent else Color.Transparent)
-                .border(1.5.dp, if (checked) p.accent else p.textSecondary, RoundedCornerShape(4.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (checked) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = null,
-                    tint = p.accentFg,
-                    modifier = Modifier.size(12.dp)
-                )
-            }
-        }
-        Text(
-            text = label,
-            color = p.textPrimary,
-            fontSize = 11.5.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-private fun readDeviceStorageStats(): String = runCatching {
-    val targetDir = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
-        ?.takeIf { it.exists() }
-        ?: Environment.getDataDirectory()
-    val stat = StatFs(targetDir.path)
-    val total = stat.totalBytes
-    val avail = stat.availableBytes
-    if (total <= 0L) return@runCatching "Unknown"
-    val availGb = avail / (1024.0 * 1024.0 * 1024.0)
-    val totalGb = total / (1024.0 * 1024.0 * 1024.0)
-    val pct = (avail * 100.0) / total
-    "%.1f GB/%.1f GB, %.1f%%".format(availGb, totalGb, pct)
-}.getOrDefault("Available")
