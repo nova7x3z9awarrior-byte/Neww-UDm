@@ -20,18 +20,10 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
   // Release APK is intentionally unsigned; debug builds retain debug signing.
-  signingConfigs {
-    create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
-      storePassword = "android"
-      keyAlias = "androiddebugkey"
-      keyPassword = "android"
-    }
-  }
   buildTypes {
     release {
       // Use the standard debug keystore so this release APK can be installed for testing.
-      signingConfig = signingConfigs.getByName("debugConfig")
+      signingConfig = signingConfigs.getByName("debug")
       isCrunchPngs = false
       isMinifyEnabled = true
       isShrinkResources = true
