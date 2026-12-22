@@ -52,9 +52,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -169,38 +172,40 @@ fun HatchedProgressBar(
     val p = LocalUdmPalette.current
     val clamped by animateFloatAsState(
         targetValue = progress.coerceIn(0f, 1f),
-        animationSpec = tween(250),
+        animationSpec = tween(150),
         label = "progressFill"
     )
+    val stripeColor = p.borderSubtle
 
-    Canvas(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
             .clip(CircleShape)
             .background(p.surface2)
-    ) {
-        val stripeStep = 5.dp.toPx()
-        val stripeStroke = 2.dp.toPx()
-        val h = size.height
-        var x = -h
-        while (x < size.width + h) {
-            drawLine(
-                color = p.borderSubtle,
-                start = Offset(x, h),
-                end = Offset(x + h, 0f),
-                strokeWidth = stripeStroke
-            )
-            x += stripeStep
-        }
-
-        if (clamped > 0f) {
-            drawRect(
-                color = fillColor,
-                size = androidx.compose.ui.geometry.Size(size.width * clamped, h)
-            )
-        }
-    }
+            .drawWithCache {
+                val stripeStep = 5.dp.toPx()
+                val stripeStroke = Stroke(width = 2.dp.toPx())
+                val h = size.height
+                val stripePath = Path().apply {
+                    var x = -h
+                    while (x < size.width + h) {
+                        moveTo(x, h)
+                        lineTo(x + h, 0f)
+                        x += stripeStep
+                    }
+                }
+                onDrawBehind {
+                    drawPath(path = stripePath, color = stripeColor, style = stripeStroke)
+                    if (clamped > 0f) {
+                        drawRect(
+                            color = fillColor,
+                            size = androidx.compose.ui.geometry.Size(size.width * clamped, h)
+                        )
+                    }
+                }
+            }
+    )
 }
 
 fun Modifier.dotMatrixBackground(dotColor: Color, spacingDp: Dp = 8.dp): Modifier = drawBehind {

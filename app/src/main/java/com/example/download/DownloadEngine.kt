@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -46,6 +47,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -67,20 +69,28 @@ class DownloadEngine(
     private val hlsMuxer = HlsMuxer(clientProvider)
     private val dashMuxer = DashMuxer(clientProvider)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val cancellingIds = ConcurrentHashMap.newKeySet<String>()
     private val downloadLocks = ConcurrentHashMap<String, Mutex>()
     private val autoPausedForNetwork = ConcurrentHashMap.newKeySet<String>()
     private val liveStopFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeLiveIds = ConcurrentHashMap.newKeySet<String>()
     private val queueMutex = Mutex()
+    private val bulkOperationMutex = Mutex()
+    private val schedulingSuspended = AtomicBoolean(false)
     private val hadActiveQueueCycle = AtomicBoolean(false)
     private val cycleCompletedCount = AtomicInteger(0)
     private val suppressPostQueueOnce = AtomicBoolean(false)
     private val _postQueueEvents = MutableSharedFlow<PostQueueEvent>(extraBufferCapacity = 4)
     val postQueueEvents: SharedFlow<PostQueueEvent> = _postQueueEvents.asSharedFlow()
 
+    val progressTracker = DownloadProgressTracker(scope)
+    val totalNetworkSpeedBps: StateFlow<Long> = progressTracker.totalNetworkSpeedBps
+    val telemetryById: StateFlow<Map<String, DownloadLiveTelemetry>> = progressTracker.telemetryById
+    val bulkQueueState: StateFlow<BulkQueueState> = progressTracker.bulkQueueState
+
     private val downloadDispatcher = Dispatcher().apply {
-        maxRequests = 64
-        maxRequestsPerHost = 32
+        maxRequests = 16
+        maxRequestsPerHost = 8
     }
     private val proxyClientCache = object : LinkedHashMap<String, OkHttpClient>(4, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean = size > 4
@@ -116,7 +126,8 @@ class DownloadEngine(
         activeDirProvider = { activeDir },
         downloadDao = downloadDao,
         settingsRepository = settingsRepository,
-        isDashItem = ::isDashItem
+        isDashItem = ::isDashItem,
+        progressTracker = progressTracker
     )
 
     val downloadsFlow: Flow<List<DownloadEntity>> = downloadDao.observeAll()
@@ -126,6 +137,7 @@ class DownloadEngine(
 
     init {
         scope.launch {
+            applyDispatcherLimits(settingsRepository.getCurrent())
             recoverInterruptedDownloads()
             ensureScheduleWatcherIfNeeded()
         }
@@ -133,13 +145,27 @@ class DownloadEngine(
         registerPowerReceiver()
     }
 
+    private fun applyDispatcherLimits(settings: UdmSettings) {
+        val globalMax = settings.maxHttpRequests.coerceIn(4, 32)
+        val perHostMax = settings.maxHttpRequestsPerHost.coerceIn(2, globalMax)
+        if (downloadDispatcher.maxRequests != globalMax) {
+            downloadDispatcher.maxRequests = globalMax
+        }
+        if (downloadDispatcher.maxRequestsPerHost != perHostMax) {
+            downloadDispatcher.maxRequestsPerHost = perHostMax
+        }
+    }
+
     private fun lockFor(id: String): Mutex = downloadLocks.getOrPut(id) { Mutex() }
 
     private suspend fun cancelAndJoinJob(id: String) {
         FfmpegMediaEngine.cancelSession(id)
-        val job = activeJobs.remove(id)
+        val job = activeJobs[id]
         if (job != null && job !== coroutineContext[Job]) {
             runCatching { job.cancelAndJoin() }
+            activeJobs.remove(id, job)
+        } else if (job == null) {
+            activeJobs.remove(id)
         }
     }
 
@@ -258,22 +284,46 @@ class DownloadEngine(
         scheduleWatcherJob = null
         activeJobs.values.forEach { it.cancel() }
         activeJobs.clear()
+        cancellingIds.clear()
+        progressTracker.clearAll()
     }
 
-    private suspend fun pauseActiveForNetworkLoss() {
-        val runningIds = activeJobs.keys.toList()
-        for (id in runningIds) {
-            val item = downloadDao.getById(id) ?: continue
-            if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED) {
-                autoPausedForNetwork.add(id)
-                downloadDao.updateStatus(id, DownloadStatus.PAUSED, "No internet — paused (will auto-resume)")
-                cancelAndJoinJob(id)
+    private suspend fun pauseActiveForNetworkLoss() = bulkOperationMutex.withLock {
+        schedulingSuspended.set(true)
+        progressTracker.setBulkState(schedulingSuspended = true)
+        try {
+            val runningIds = (activeJobs.keys + downloadDao.getActiveAndQueuedIds()).distinct()
+            val jobsToJoin = mutableListOf<Pair<String, Job?>>()
+            for (id in runningIds) {
+                val item = downloadDao.getById(id) ?: continue
+                if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED) {
+                    autoPausedForNetwork.add(id)
+                    cancellingIds.add(id)
+                    downloadDao.updateStatus(id, DownloadStatus.PAUSED, "No internet — paused (will auto-resume)")
+                    FfmpegMediaEngine.cancelSession(id)
+                    val job = activeJobs[id]
+                    if (job != null && job !== coroutineContext[Job]) {
+                        job.cancel()
+                    }
+                    jobsToJoin.add(id to job)
+                }
+            }
+            for ((id, job) in jobsToJoin) {
+                if (job != null && job !== coroutineContext[Job]) {
+                    runCatching { job.join() }
+                    activeJobs.remove(id, job)
+                }
                 lockFor(id).withLock {
                     transferRunner.flushPersistedByteProgress(id)
                 }
+                progressTracker.clearItem(id)
+                cancellingIds.remove(id)
             }
+        } finally {
+            schedulingSuspended.set(false)
+            progressTracker.setBulkState(schedulingSuspended = false)
+            syncForegroundService()
         }
-        syncForegroundService()
     }
 
     private suspend fun resumeAutoPausedForNetwork() {
@@ -301,7 +351,7 @@ class DownloadEngine(
 
         activeDir.listFiles()?.forEach { f ->
             when {
-                f.isFile && (f.name.endsWith(".assembling") || f.name.endsWith(".prefix")) -> {
+                f.isFile && (f.name.endsWith(".assembling") || f.name.endsWith(".prefix") || f.name.endsWith(".muxtmp")) -> {
                     runCatching { f.delete() }
                 }
                 f.isFile && (f.name.endsWith("_muxed.mp4") || f.name.contains("_dash_muxed.")) -> {
@@ -312,7 +362,7 @@ class DownloadEngine(
                 }
                 f.isDirectory && (f.name.startsWith("hls_") || f.name.startsWith("dash_")) -> {
                     f.listFiles()?.forEach { sub ->
-                        if (sub.isFile && sub.name.endsWith(".tmp")) {
+                        if (sub.isFile && (sub.name.endsWith(".tmp") || sub.name.endsWith(".assembling") || sub.name.endsWith(".muxtmp"))) {
                             runCatching { sub.delete() }
                         }
                     }
@@ -323,7 +373,7 @@ class DownloadEngine(
         partsRoot.listFiles()?.forEach { dir ->
             if (dir.isDirectory) {
                 dir.listFiles()?.forEach { f ->
-                    if (f.isFile && (f.name.endsWith(".assembling") || f.name.endsWith(".prefix"))) {
+                    if (f.isFile && (f.name.endsWith(".assembling") || f.name.endsWith(".prefix") || f.name.endsWith(".muxtmp"))) {
                         runCatching { f.delete() }
                     }
                 }
@@ -332,11 +382,19 @@ class DownloadEngine(
         var hasQueued = false
         for (item in all) {
             when (item.status) {
-                DownloadStatus.DOWNLOADING, DownloadStatus.MUXING -> {
+                DownloadStatus.DOWNLOADING -> {
                     lockFor(item.id).withLock {
                         transferRunner.flushPersistedByteProgress(item.id)
                     }
+                    progressTracker.clearItem(item.id)
                     downloadDao.updateStatus(item.id, DownloadStatus.PAUSED, "Interrupted — tap Resume")
+                }
+                DownloadStatus.MUXING -> {
+                    lockFor(item.id).withLock {
+                        transferRunner.flushPersistedByteProgress(item.id)
+                    }
+                    progressTracker.clearItem(item.id)
+                    downloadDao.updateStatus(item.id, DownloadStatus.PAUSED, "Interrupted during merge — tap Resume")
                 }
                 DownloadStatus.PAUSED -> {
                     if (item.downloadedBytes > 0L || item.isHls || isDashItem(item)) {
@@ -626,62 +684,171 @@ class DownloadEngine(
         }
     }
 
-    suspend fun pauseDownloadAndWait(id: String) {
+    suspend fun pauseDownloadAndWait(id: String, scheduleAfter: Boolean = true) {
         autoPausedForNetwork.remove(id)
-        val item = downloadDao.getById(id) ?: return
-        if (activeLiveIds.contains(id)) {
-            liveStopFlags.getOrPut(id) { AtomicBoolean(false) }.set(true)
-            FfmpegMediaEngine.cancelSession(id)
-            downloadDao.updateStatus(id, DownloadStatus.MUXING, "Stopping & finalizing live recording...")
-            val job = activeJobs[id]
-            if (job != null && job !== coroutineContext[Job]) {
-                val finishedCleanly = withTimeoutOrNull(25_000L) {
-                    job.join()
-                    true
-                } ?: false
-                if (!finishedCleanly) {
-                    cancelAndJoinJob(id)
-                    lockFor(id).withLock {
-                        transferRunner.flushPersistedByteProgress(id)
+        cancellingIds.add(id)
+        try {
+            val item = downloadDao.getById(id) ?: return
+            if (item.status == DownloadStatus.FINISHED) {
+                cancelAndJoinJob(id)
+                progressTracker.clearItem(id)
+                return
+            }
+            if (activeLiveIds.contains(id)) {
+                liveStopFlags.getOrPut(id) { AtomicBoolean(false) }.set(true)
+                FfmpegMediaEngine.cancelSession(id)
+                progressTracker.updateFinalizationProgress(
+                    downloadId = id,
+                    stage = TransferStage.SAVING,
+                    processedBytes = item.downloadedBytes,
+                    totalBytes = item.totalBytes,
+                    percent = null,
+                    detailText = "Finalizing live recording"
+                )
+                downloadDao.updateStatus(id, DownloadStatus.MUXING, "Finalizing live recording")
+                val job = activeJobs[id]
+                if (job != null && job !== coroutineContext[Job]) {
+                    val finishedCleanly = withTimeoutOrNull(25_000L) {
+                        job.join()
+                        true
+                    } ?: false
+                    if (!finishedCleanly) {
+                        cancelAndJoinJob(id)
+                        lockFor(id).withLock {
+                            transferRunner.flushPersistedByteProgress(id)
+                        }
+                        downloadDao.updateStatus(id, DownloadStatus.PAUSED, "Live recording stopped")
                     }
-                    downloadDao.updateStatus(id, DownloadStatus.PAUSED, "Live recording stopped")
                 }
+                progressTracker.clearItem(id)
+                return
             }
-            scheduleNextFromQueue()
-            return
-        }
-        if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED || item.status == DownloadStatus.MUXING) {
-            downloadDao.updateStatus(id, DownloadStatus.PAUSED)
-            cancelAndJoinJob(id)
-            lockFor(id).withLock {
-                transferRunner.flushPersistedByteProgress(id)
+            if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED || item.status == DownloadStatus.MUXING) {
+                val msg = if (item.status == DownloadStatus.MUXING) "Merge paused — tap Resume" else ""
+                downloadDao.updateStatus(id, DownloadStatus.PAUSED, msg)
+                cancelAndJoinJob(id)
+                lockFor(id).withLock {
+                    transferRunner.flushPersistedByteProgress(id)
+                }
+            } else {
+                cancelAndJoinJob(id)
             }
-        } else {
-            cancelAndJoinJob(id)
+            progressTracker.clearItem(id)
+        } finally {
+            cancellingIds.remove(id)
+            if (scheduleAfter && !schedulingSuspended.get()) {
+                scheduleNextFromQueue()
+            } else {
+                syncForegroundService()
+            }
         }
-        scheduleNextFromQueue()
     }
 
     fun pauseAll() {
         scope.launch {
-            suppressPostQueueOnce.set(true)
-            val toPauseIds = downloadDao.getActiveAndQueuedIds()
-            coroutineScope {
-                toPauseIds.map { id ->
-                    async { pauseDownloadAndWait(id) }
-                }.awaitAll()
+            pauseAllAndWait()
+        }
+    }
+
+    /**
+     * Coordinated 8-step bulk pause:
+     * 1) acquire bulk coordination lock
+     * 2) suspend queue scheduling
+     * 3) mark active/queued IDs as cancelling so no duplicate workers spawn
+     * 4) persist PAUSED state (never modifying FINISHED items) and signal cancellation
+     * 5) wait for all active workers to terminate (without holding queueMutex)
+     * 6) flush chunk/part metadata and actual byte progress
+     * 7) clear cancelling flags and runtime telemetry
+     * 8) release scheduling suspension and bulk coordination lock
+     */
+    suspend fun pauseAllAndWait() = bulkOperationMutex.withLock {
+        schedulingSuspended.set(true)
+        suppressPostQueueOnce.set(true)
+        progressTracker.setBulkState(isPausingAll = true, isResumingAll = false, schedulingSuspended = true)
+        val toPauseIds = (activeJobs.keys + downloadDao.getActiveAndQueuedIds()).distinct()
+        toPauseIds.forEach { cancellingIds.add(it) }
+        try {
+            val jobsToJoin = mutableListOf<Pair<String, Job?>>()
+            for (id in toPauseIds) {
+                val item = downloadDao.getById(id) ?: continue
+                if (item.status == DownloadStatus.FINISHED) continue
+                autoPausedForNetwork.remove(id)
+                if (activeLiveIds.contains(id)) {
+                    liveStopFlags.getOrPut(id) { AtomicBoolean(false) }.set(true)
+                }
+                val pauseMsg = if (item.status == DownloadStatus.MUXING) "Merge paused — tap Resume" else ""
+                downloadDao.updateStatus(id, DownloadStatus.PAUSED, pauseMsg)
+                FfmpegMediaEngine.cancelSession(id)
+                val job = activeJobs[id]
+                if (job != null && job !== coroutineContext[Job]) {
+                    job.cancel()
+                }
+                jobsToJoin.add(id to job)
             }
+
+            // Await termination OUTSIDE queueMutex so worker finally blocks can never deadlock
+            for ((id, job) in jobsToJoin) {
+                if (job != null && job !== coroutineContext[Job]) {
+                    runCatching { job.join() }
+                    activeJobs.remove(id, job)
+                }
+            }
+
+            // Flush part/chunk metadata and persisted byte progress for every paused task
+            for (id in toPauseIds) {
+                val current = downloadDao.getById(id) ?: continue
+                if (current.status == DownloadStatus.FINISHED) continue
+                lockFor(id).withLock {
+                    transferRunner.flushPersistedByteProgress(id)
+                }
+                val msg = if (current.errorMessage.isNotBlank()) current.errorMessage else ""
+                if (current.status != DownloadStatus.PAUSED) {
+                    downloadDao.updateStatus(id, DownloadStatus.PAUSED, msg)
+                }
+                progressTracker.clearItem(id)
+            }
+        } finally {
+            toPauseIds.forEach { cancellingIds.remove(it) }
+            schedulingSuspended.set(false)
+            progressTracker.setBulkState(isPausingAll = false, isResumingAll = false, schedulingSuspended = false)
             syncForegroundService()
         }
     }
 
     fun resumeAllPaused() {
         scope.launch {
-            suppressPostQueueOnce.set(false)
-            downloadDao.resumeAllPaused()
-            hadActiveQueueCycle.set(true)
-            scheduleNextFromQueue()
+            resumeAllPausedAndWait()
         }
+    }
+
+    suspend fun resumeAllPausedAndWait() = bulkOperationMutex.withLock {
+        progressTracker.setBulkState(isPausingAll = false, isResumingAll = true, schedulingSuspended = schedulingSuspended.get())
+        try {
+            val settings = settingsRepository.getCurrent()
+            val pausedList = downloadDao.getPausedDownloads()
+            var resumedAny = false
+            for (item in pausedList) {
+                if (item.id in cancellingIds || activeJobs[item.id]?.isActive == true) continue
+                val guardFailure = DownloadNetworkProber.checkEnvironmentGuards(context, settings, item.wifiOnly)
+                if (guardFailure != null) {
+                    downloadDao.updateStatus(item.id, DownloadStatus.PAUSED, guardFailure)
+                    if (guardFailure.startsWith("Scheduled for", ignoreCase = true)) {
+                        ensureScheduleWatcherIfNeeded()
+                    }
+                    continue
+                }
+                autoPausedForNetwork.remove(item.id)
+                downloadDao.updateStatus(item.id, DownloadStatus.QUEUED, "")
+                resumedAny = true
+            }
+            if (resumedAny) {
+                suppressPostQueueOnce.set(false)
+                hadActiveQueueCycle.set(true)
+            }
+        } finally {
+            progressTracker.setBulkState(isPausingAll = false, isResumingAll = false, schedulingSuspended = schedulingSuspended.get())
+        }
+        scheduleNextFromQueue()
     }
 
     fun startQueue() {
@@ -727,9 +894,12 @@ class DownloadEngine(
 
     fun resumeDownload(id: String) {
         scope.launch {
+            if (id in cancellingIds) return@launch
             val item = downloadDao.getById(id) ?: return@launch
             if (item.status == DownloadStatus.FINISHED) return@launch
-            downloadDao.updateStatus(id, DownloadStatus.QUEUED)
+            if (activeJobs[id]?.isActive == true && item.status == DownloadStatus.DOWNLOADING) return@launch
+            autoPausedForNetwork.remove(id)
+            downloadDao.updateStatus(id, DownloadStatus.QUEUED, "")
             scheduleNextFromQueue()
         }
     }
@@ -795,35 +965,69 @@ class DownloadEngine(
         }
     }
 
-    fun refreshUrlAndResume(id: String, newUrl: String, newHeaders: Map<String, String>) {
+    fun refreshUrlAndResume(
+        id: String,
+        newUrl: String,
+        newHeaders: Map<String, String>,
+        isHlsHint: Boolean? = null,
+        isDashHint: Boolean? = null,
+        newPageUrl: String? = null
+    ) {
+        val cleanNewUrl = newUrl.trim()
+        if (cleanNewUrl.isBlank()) return
         scope.launch {
             autoPausedForNetwork.remove(id)
             cancelAndJoinJob(id)
+            var shouldSchedule = false
             lockFor(id).withLock {
-                val existing = downloadDao.getById(id)
-                val cleanNewUrl = newUrl.trim()
-                val lowerPath = cleanNewUrl.lowercase().substringBefore('?').substringBefore('#')
-                val newIsDash = lowerPath.endsWith(".mpd")
-                val oldIsDash = existing != null && isDashItem(existing)
-                val newIsHls = lowerPath.endsWith(".m3u8")
-                val isStream = newIsDash || newIsHls ||
-                    (existing?.isHls == true && !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".mkv") && !lowerPath.endsWith(".webm"))
-                val mime = if (newIsDash) {
-                    "application/dash+xml"
-                } else {
-                    existing?.mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(inferFileName(cleanNewUrl, isStream))
+                val existing = downloadDao.getById(id) ?: return@withLock
+                if (existing.status == DownloadStatus.FINISHED) return@withLock
+                val lowerUrl = cleanNewUrl.lowercase()
+                val lowerPath = lowerUrl.substringBefore('?').substringBefore('#')
+                val newIsDash = (isDashHint == true) ||
+                    lowerPath.endsWith(".mpd") ||
+                    lowerUrl.contains("format=mpd") ||
+                    lowerUrl.contains("application/dash+xml")
+                val oldIsDash = isDashItem(existing)
+                val newIsHls = (isHlsHint == true) ||
+                    lowerPath.endsWith(".m3u8") ||
+                    lowerUrl.contains("format=m3u8") ||
+                    lowerUrl.contains("mpegurl")
+                val explicitDirectFile = isHlsHint == false && isDashHint == false &&
+                    (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".mkv") || lowerPath.endsWith(".webm") ||
+                        lowerPath.endsWith(".mp3") || lowerPath.endsWith(".m4a") || lowerPath.endsWith(".zip") ||
+                        lowerPath.endsWith(".apk") || lowerPath.endsWith(".pdf"))
+                val isStream = when {
+                    newIsDash || newIsHls -> true
+                    explicitDirectFile -> false
+                    else -> existing.isHls &&
+                        !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".mkv") && !lowerPath.endsWith(".webm")
                 }
-                val streamTypeChanged = existing != null && (
-                    existing.isHls != isStream ||
-                        (oldIsDash != newIsDash && (newIsDash || newIsHls))
-                    )
-                if (existing != null && streamTypeChanged) {
+                val mime = when {
+                    newIsDash -> "application/dash+xml"
+                    newIsHls -> "application/vnd.apple.mpegurl"
+                    else -> existing.mimeType.takeIf { it.isNotBlank() && !it.contains("dash+xml") && !it.contains("mpegurl") }
+                        ?: guessMimeType(inferFileName(cleanNewUrl, isStream))
+                }
+                // Merge previous headers beneath fresh headers so auth/cookies/tokens update without losing required Referer/UA.
+                val mergedHeaders = LinkedHashMap<String, String>()
+                decodeHeaders(existing.headersJson).forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
+                }
+                DownloadNetworkProber.sanitizeHeaders(newHeaders).forEach { (k, v) ->
+                    if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
+                }
+                val resolvedPageUrl = newPageUrl?.trim().orEmpty().ifBlank { existing.pageUrl }
+                val streamTypeChanged = existing.isHls != isStream ||
+                    (oldIsDash != newIsDash && (newIsDash || newIsHls))
+                if (streamTypeChanged) {
                     mediaStore.cleanupWorkingFiles(id)
                     downloadDao.deleteChunks(id)
                     downloadDao.upsert(
                         existing.copy(
                             url = cleanNewUrl,
-                            headersJson = encodeHeaders(DownloadNetworkProber.sanitizeHeaders(newHeaders)),
+                            pageUrl = resolvedPageUrl,
+                            headersJson = encodeHeaders(mergedHeaders),
                             isHls = isStream,
                             mimeType = mime,
                             downloadedBytes = 0L,
@@ -840,14 +1044,18 @@ class DownloadEngine(
                     downloadDao.refreshUrl(
                         id = id,
                         newUrl = cleanNewUrl,
-                        headersJson = encodeHeaders(DownloadNetworkProber.sanitizeHeaders(newHeaders)),
+                        headersJson = encodeHeaders(mergedHeaders),
                         isHls = isStream,
                         mimeType = mime,
+                        newPageUrl = resolvedPageUrl,
                         status = DownloadStatus.QUEUED
                     )
                 }
+                shouldSchedule = true
             }
-            scheduleNextFromQueue()
+            if (shouldSchedule) {
+                scheduleNextFromQueue()
+            }
         }
     }
 
@@ -991,17 +1199,28 @@ class DownloadEngine(
     }
 
     private suspend fun scheduleNextFromQueue() = queueMutex.withLock {
+        if (schedulingSuspended.get()) {
+            syncForegroundService()
+            return@withLock
+        }
         val settings = settingsRepository.getCurrent()
+        applyDispatcherLimits(settings)
         val queuedAll = downloadDao.getQueuedDownloads()
         val runningCount = activeJobs.count { it.value.isActive }
         val slotsAvailable = (settings.maxConcurrentDownloads - runningCount).coerceAtLeast(0)
 
         if (slotsAvailable > 0) {
-            queuedAll.take(slotsAvailable).forEach { entity ->
-                if (!activeJobs.containsKey(entity.id)) {
-                    hadActiveQueueCycle.set(true)
-                    val job = scope.launch { executeDownload(entity.id) }
-                    activeJobs[entity.id] = job
+            for (entity in queuedAll) {
+                if (activeJobs.count { it.value.isActive } >= settings.maxConcurrentDownloads) break
+                if (schedulingSuspended.get()) break
+                if (entity.id in cancellingIds || activeJobs.containsKey(entity.id)) continue
+                hadActiveQueueCycle.set(true)
+                val job = scope.launch(start = CoroutineStart.LAZY) { executeDownload(entity.id) }
+                val existing = activeJobs.putIfAbsent(entity.id, job)
+                if (existing == null) {
+                    job.start()
+                } else {
+                    job.cancel()
                 }
             }
         }
@@ -1077,22 +1296,25 @@ class DownloadEngine(
                 }
             }
         } catch (pg: PauseForGuardException) {
+            progressTracker.clearItem(id)
             downloadDao.updateStatus(id, DownloadStatus.PAUSED, pg.reason)
             if (pg.reason.startsWith("Scheduled for", ignoreCase = true)) {
                 ensureScheduleWatcherIfNeeded()
             }
         } catch (_: CancellationException) {
-            // Paused or cancelled cleanly
+            progressTracker.clearItem(id)
         } catch (e: Throwable) {
+            progressTracker.clearItem(id)
             if (!DownloadNetworkProber.isAnyNetworkConnected(context)) {
                 autoPausedForNetwork.add(id)
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED, "No internet — paused (will auto-resume)")
             } else {
                 val rawMsg = e.message.orEmpty()
                 val errMsg = if (rawMsg.contains("ENOSPC", ignoreCase = true) ||
-                    rawMsg.contains("No space left", ignoreCase = true)
+                    rawMsg.contains("No space left", ignoreCase = true) ||
+                    rawMsg.contains("Not enough storage", ignoreCase = true)
                 ) {
-                    "Not enough storage space to continue download."
+                    "Not enough storage space to continue download. Existing parts preserved."
                 } else {
                     rawMsg.ifBlank { "Download failed" }
                 }
@@ -1100,12 +1322,15 @@ class DownloadEngine(
                 DownloadForegroundService.notifyError(context, currentFileName, errMsg, latestSettings)
             }
         } finally {
+            progressTracker.clearItem(id)
             if (myJob != null) {
                 activeJobs.remove(id, myJob)
             } else {
                 activeJobs.remove(id)
             }
-            scheduleNextFromQueue()
+            if (!schedulingSuspended.get()) {
+                scheduleNextFromQueue()
+            }
         }
     }
 
@@ -1134,6 +1359,9 @@ class DownloadEngine(
         var lastGuardCheckMs = System.currentTimeMillis()
 
         val audioOnly = settings.videoSiteMode.equals("Audio", ignoreCase = true)
+        val callerJob = coroutineContext[Job]
+        var lastStageDbUpdateMs = 0L
+        var lastStageLabel = ""
         try {
             val muxResult = hlsMuxer.downloadAndMuxToMp4(
                 playlistUrl = item.url,
@@ -1158,22 +1386,63 @@ class DownloadEngine(
                             throw PauseForGuardException(reason)
                         }
                     }
-                    val elapsedMs = (now - lastTime).coerceAtLeast(1L)
                     val delta = (progress.downloadedBytes - lastBytes).coerceAtLeast(0L)
-                    val speed = (delta * 1000L) / elapsedMs
                     lastBytes = progress.downloadedBytes
-                    lastTime = now
-                    downloadDao.updateProgress(
-                        id = item.id,
+                    progressTracker.recordNetworkBytes(item.id, delta)
+                    progressTracker.updateNetworkProgress(
+                        downloadId = item.id,
                         downloadedBytes = progress.downloadedBytes,
                         totalBytes = progress.estimatedTotalBytes,
-                        speed = speed,
-                        status = DownloadStatus.DOWNLOADING
+                        detailText = if (progress.totalSegments > 0) {
+                            "Segment ${progress.completedSegments}/${progress.totalSegments}"
+                        } else {
+                            "Downloading stream"
+                        }
                     )
+                    if (now - lastTime >= 750L || (progress.totalSegments > 0 && progress.completedSegments >= progress.totalSegments)) {
+                        lastTime = now
+                        downloadDao.updateProgress(
+                            id = item.id,
+                            downloadedBytes = progress.downloadedBytes,
+                            totalBytes = progress.estimatedTotalBytes,
+                            speed = progressTracker.getSpeedBps(item.id),
+                            status = DownloadStatus.DOWNLOADING
+                        )
+                    }
                 },
                 onMuxing = {
-                    downloadDao.updateStatus(item.id, DownloadStatus.MUXING)
-                }
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = TransferStage.MERGING,
+                        processedBytes = 0L,
+                        totalBytes = lastBytes.coerceAtLeast(0L),
+                        percent = 0,
+                        detailText = "Merging"
+                    )
+                    downloadDao.updateStatus(item.id, DownloadStatus.MUXING, "Merging")
+                },
+                onStageProgress = { stage, processedBytes, totalBytes, percent ->
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = stage,
+                        processedBytes = processedBytes,
+                        totalBytes = totalBytes,
+                        percent = percent,
+                        detailText = stage.label
+                    )
+                    val now = System.currentTimeMillis()
+                    if (callerJob?.isActive != false && (stage.label != lastStageLabel || now - lastStageDbUpdateMs >= 750L)) {
+                        lastStageLabel = stage.label
+                        lastStageDbUpdateMs = now
+                        val labelSnapshot = stage.label
+                        scope.launch {
+                            if (callerJob?.isActive != false && downloadDao.getById(item.id)?.status == DownloadStatus.MUXING) {
+                                downloadDao.updateStatus(item.id, DownloadStatus.MUXING, labelSnapshot)
+                            }
+                        }
+                    }
+                },
+                isCancelled = { callerJob?.isActive == false }
             )
 
             val latestFileName = downloadDao.getById(item.id)?.fileName ?: item.fileName
@@ -1185,7 +1454,11 @@ class DownloadEngine(
             hlsWorkDir.deleteRecursively()
         } catch (err: Throwable) {
             if (err is CancellationException || err is PauseForGuardException) throw err
-            if (settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()) {
+            val msg = err.message.orEmpty()
+            val isDiskFull = msg.contains("ENOSPC", ignoreCase = true) ||
+                msg.contains("No space left", ignoreCase = true) ||
+                msg.contains("Not enough storage", ignoreCase = true)
+            if (!isDiskFull && settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()) {
                 executeFfmpegStreamDownload(item, headers, settings)
                 hlsWorkDir.deleteRecursively()
             } else {
@@ -1212,6 +1485,9 @@ class DownloadEngine(
         var lastGuardCheckMs = System.currentTimeMillis()
 
         val audioOnly = settings.videoSiteMode.equals("Audio", ignoreCase = true)
+        val callerJob = coroutineContext[Job]
+        var lastStageDbUpdateMs = 0L
+        var lastStageLabel = ""
         try {
             val muxResult = dashMuxer.downloadAndMux(
                 mpdUrl = item.url,
@@ -1236,22 +1512,63 @@ class DownloadEngine(
                             throw PauseForGuardException(reason)
                         }
                     }
-                    val elapsedMs = (now - lastTime).coerceAtLeast(1L)
                     val delta = (progress.downloadedBytes - lastBytes).coerceAtLeast(0L)
-                    val speed = (delta * 1000L) / elapsedMs
                     lastBytes = progress.downloadedBytes
-                    lastTime = now
-                    downloadDao.updateProgress(
-                        id = item.id,
+                    progressTracker.recordNetworkBytes(item.id, delta)
+                    progressTracker.updateNetworkProgress(
+                        downloadId = item.id,
                         downloadedBytes = progress.downloadedBytes,
                         totalBytes = progress.estimatedTotalBytes,
-                        speed = speed,
-                        status = DownloadStatus.DOWNLOADING
+                        detailText = if (progress.totalSegments > 0) {
+                            "Segment ${progress.completedSegments}/${progress.totalSegments}"
+                        } else {
+                            "Downloading stream"
+                        }
                     )
+                    if (now - lastTime >= 750L || (progress.totalSegments > 0 && progress.completedSegments >= progress.totalSegments)) {
+                        lastTime = now
+                        downloadDao.updateProgress(
+                            id = item.id,
+                            downloadedBytes = progress.downloadedBytes,
+                            totalBytes = progress.estimatedTotalBytes,
+                            speed = progressTracker.getSpeedBps(item.id),
+                            status = DownloadStatus.DOWNLOADING
+                        )
+                    }
                 },
                 onMuxing = {
-                    downloadDao.updateStatus(item.id, DownloadStatus.MUXING)
-                }
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = TransferStage.MERGING,
+                        processedBytes = 0L,
+                        totalBytes = lastBytes.coerceAtLeast(0L),
+                        percent = 0,
+                        detailText = "Merging"
+                    )
+                    downloadDao.updateStatus(item.id, DownloadStatus.MUXING, "Merging")
+                },
+                onStageProgress = { stage, processedBytes, totalBytes, percent ->
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = stage,
+                        processedBytes = processedBytes,
+                        totalBytes = totalBytes,
+                        percent = percent,
+                        detailText = stage.label
+                    )
+                    val now = System.currentTimeMillis()
+                    if (callerJob?.isActive != false && (stage.label != lastStageLabel || now - lastStageDbUpdateMs >= 750L)) {
+                        lastStageLabel = stage.label
+                        lastStageDbUpdateMs = now
+                        val labelSnapshot = stage.label
+                        scope.launch {
+                            if (callerJob?.isActive != false && downloadDao.getById(item.id)?.status == DownloadStatus.MUXING) {
+                                downloadDao.updateStatus(item.id, DownloadStatus.MUXING, labelSnapshot)
+                            }
+                        }
+                    }
+                },
+                isCancelled = { callerJob?.isActive == false }
             )
 
             val latestFileName = downloadDao.getById(item.id)?.fileName ?: item.fileName
@@ -1263,7 +1580,11 @@ class DownloadEngine(
             dashWorkDir.deleteRecursively()
         } catch (err: Throwable) {
             if (err is CancellationException || err is PauseForGuardException) throw err
-            if (settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()) {
+            val msg = err.message.orEmpty()
+            val isDiskFull = msg.contains("ENOSPC", ignoreCase = true) ||
+                msg.contains("No space left", ignoreCase = true) ||
+                msg.contains("Not enough storage", ignoreCase = true)
+            if (!isDiskFull && settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()) {
                 executeFfmpegStreamDownload(item, headers, settings)
                 dashWorkDir.deleteRecursively()
             } else {
@@ -1313,18 +1634,25 @@ class DownloadEngine(
                             throw PauseForGuardException(reason)
                         }
                     }
-                    val elapsedMs = (now - lastTime).coerceAtLeast(1L)
                     val delta = (progress.outputBytes - lastBytes).coerceAtLeast(0L)
-                    val speed = (delta * 1000L) / elapsedMs
                     lastBytes = progress.outputBytes
-                    lastTime = now
-                    downloadDao.updateProgress(
-                        id = item.id,
+                    progressTracker.recordNetworkBytes(item.id, delta)
+                    progressTracker.updateNetworkProgress(
+                        downloadId = item.id,
                         downloadedBytes = progress.outputBytes,
                         totalBytes = -1L,
-                        speed = speed,
-                        status = DownloadStatus.DOWNLOADING
+                        detailText = "Recording stream"
                     )
+                    if (now - lastTime >= 750L) {
+                        lastTime = now
+                        downloadDao.updateProgress(
+                            id = item.id,
+                            downloadedBytes = progress.outputBytes,
+                            totalBytes = -1L,
+                            speed = progressTracker.getSpeedBps(item.id),
+                            status = DownloadStatus.DOWNLOADING
+                        )
+                    }
                 }
             )
             if (!result.success) {
@@ -1608,13 +1936,37 @@ class DownloadEngine(
         if (desiredExt.isNotBlank() && desiredExt != currentExt && currentExt in MEDIA_EXTS &&
             settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()
         ) {
-            downloadDao.updateStatus(item.id, DownloadStatus.MUXING, "Remuxing to ${desiredExt.uppercase()}...")
+            val stage = if (desiredExt == "mp3") TransferStage.CONVERTING else TransferStage.REMUXING
+            val stageMsg = if (stage == TransferStage.CONVERTING) {
+                "Converting to ${desiredExt.uppercase()}"
+            } else {
+                "Remuxing to ${desiredExt.uppercase()}"
+            }
+            progressTracker.updateFinalizationProgress(
+                downloadId = item.id,
+                stage = stage,
+                processedBytes = 0L,
+                totalBytes = sourcePartFile.length(),
+                percent = null,
+                detailText = stageMsg
+            )
+            downloadDao.updateStatus(item.id, DownloadStatus.MUXING, stageMsg)
             val remuxedFile = File(activeDir, "${item.id}_remux.$desiredExt")
             val remuxResult = FfmpegMediaEngine.remuxWithFfmpeg(
                 downloadId = item.id,
                 inputFiles = listOf(sourcePartFile),
                 outputFile = remuxedFile,
-                targetContainer = desiredExt
+                targetContainer = desiredExt,
+                onProgress = { s, pct, processed, total ->
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = s,
+                        processedBytes = processed,
+                        totalBytes = total,
+                        percent = pct,
+                        detailText = if (s == TransferStage.CONVERTING) "Converting" else "Remuxing"
+                    )
+                }
             )
             if (remuxResult.success && remuxedFile.exists() && remuxedFile.length() > 0L) {
                 val baseName = item.fileName.substringBeforeLast('.')
@@ -1630,6 +1982,14 @@ class DownloadEngine(
         }
 
         val finalSize = effectiveSource.length()
+        progressTracker.updateFinalizationProgress(
+            downloadId = item.id,
+            stage = TransferStage.VERIFYING,
+            processedBytes = finalSize,
+            totalBytes = finalSize,
+            percent = 99,
+            detailText = "Verifying"
+        )
         if (!StreamContainerMuxer.isPlausibleMediaOutput(effectiveSource, effectiveItem.fileName)) {
             throw IllegalStateException("Downloaded file appears invalid or is an HTML error page instead of media.")
         }
@@ -1639,6 +1999,14 @@ class DownloadEngine(
                 throw IllegalStateException("Checksum verification failed. Part files preserved — tap Resume to verify.")
             }
         }
+        progressTracker.updateFinalizationProgress(
+            downloadId = item.id,
+            stage = TransferStage.SAVING,
+            processedBytes = finalSize,
+            totalBytes = finalSize,
+            percent = 99,
+            detailText = "Saving"
+        )
         val categorizedFolder = resolveCategorizedFolder(effectiveItem.saveFolder, effectiveItem.fileName, effectiveItem.isHls)
         var finalLocalPath = ""
         var exportedContentUri = ""
@@ -1692,6 +2060,7 @@ class DownloadEngine(
         downloadDao.deleteChunks(effectiveItem.id)
         DownloadPartStore.deletePartsDir(activeDir, effectiveItem.id)
         downloadLocks.remove(effectiveItem.id)
+        progressTracker.clearItem(effectiveItem.id)
         cycleCompletedCount.incrementAndGet()
 
         settingsRepository.update { s ->

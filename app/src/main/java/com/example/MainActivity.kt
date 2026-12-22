@@ -200,7 +200,6 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val activeMainTab by viewModel.activeMainTab.collectAsStateWithLifecycle()
     val settingsPage by viewModel.settingsPage.collectAsStateWithLifecycle()
-    val transfers by viewModel.transfers.collectAsStateWithLifecycle()
     val transferFilter by viewModel.transferFilter.collectAsStateWithLifecycle()
     val transferSearchOpen by viewModel.transferSearchOpen.collectAsStateWithLifecycle()
     val transferSearchQuery by viewModel.transferSearchQuery.collectAsStateWithLifecycle()
@@ -294,15 +293,18 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
             ) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     when (activeMainTab) {
-                        MainNavTab.TRANSFERS -> TransfersScreen(
-                            viewModel = viewModel,
-                            transfers = transfers,
-                            settings = settings,
-                            filter = transferFilter,
-                            searchOpen = transferSearchOpen,
-                            searchQuery = transferSearchQuery,
-                            sortNewest = transferSortNewest
-                        )
+                        MainNavTab.TRANSFERS -> {
+                            val transfers by viewModel.transfers.collectAsStateWithLifecycle()
+                            TransfersScreen(
+                                viewModel = viewModel,
+                                transfers = transfers,
+                                settings = settings,
+                                filter = transferFilter,
+                                searchOpen = transferSearchOpen,
+                                searchQuery = transferSearchQuery,
+                                sortNewest = transferSortNewest
+                            )
+                        }
                         MainNavTab.BROWSER -> BrowserScreen(
                             viewModel = viewModel,
                             tabs = browserTabs,
@@ -316,13 +318,16 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
                             shields = shields,
                             refreshTargetDownloadId = refreshTargetDownloadId
                         )
-                        MainNavTab.SETTINGS -> SettingsScreen(
-                            viewModel = viewModel,
-                            settings = settings,
-                            settingsPage = settingsPage,
-                            transfers = transfers,
-                            history = history
-                        )
+                        MainNavTab.SETTINGS -> {
+                            val transfers by viewModel.transfers.collectAsStateWithLifecycle()
+                            SettingsScreen(
+                                viewModel = viewModel,
+                                settings = settings,
+                                settingsPage = settingsPage,
+                                transfers = transfers,
+                                history = history
+                            )
+                        }
                     }
 
                     // Redirect / Pop-up Confirmation Sheet (AMOLED Black + Lime)

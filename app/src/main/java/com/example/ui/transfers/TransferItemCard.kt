@@ -50,6 +50,8 @@ import com.example.data.local.DownloadStatus
 import com.example.data.preferences.DownloadPageStyle
 import com.example.data.preferences.UdmSettings
 import com.example.download.DownloadHelpers
+import com.example.download.DownloadLiveTelemetry
+import com.example.download.DownloadProgressTracker
 import com.example.download.FfmpegMediaEngine
 import com.example.ui.UdmViewModel
 import com.example.ui.components.BentoCard
@@ -61,21 +63,57 @@ import com.example.ui.theme.UdmMonoTextStyle
 internal fun TransferItemCard(
     item: DownloadEntity,
     settings: UdmSettings,
+    telemetry: DownloadLiveTelemetry? = null,
     onTogglePauseResume: () -> Unit,
     onOpenMenu: () -> Unit,
     onCardClick: () -> Unit
 ) {
     val p = LocalUdmPalette.current
-    val pct = when {
-        item.status == DownloadStatus.FINISHED -> 100
-        item.totalBytes > 0L -> ((item.downloadedBytes * 100L) / item.totalBytes).toInt().coerceIn(0, 100)
-        else -> 0
-    }
-    val isDownloading = item.status == DownloadStatus.DOWNLOADING ||
-        item.status == DownloadStatus.MUXING ||
-        item.status == DownloadStatus.QUEUED
+    val isMuxing = item.status == DownloadStatus.MUXING
+    val isNetworkDownloading = item.status == DownloadStatus.DOWNLOADING
     val isFinished = item.status == DownloadStatus.FINISHED
     val isError = item.status == DownloadStatus.ERROR
+    val isDownloading = isNetworkDownloading || isMuxing || item.status == DownloadStatus.QUEUED
+
+    val displayDownloadedBytes = when {
+        isMuxing && telemetry != null -> telemetry.processedBytes
+        isNetworkDownloading && telemetry != null && telemetry.isNetworkActive && telemetry.processedBytes > 0L -> telemetry.processedBytes
+        else -> item.downloadedBytes
+    }
+    val displayTotalBytes = when {
+        isMuxing && telemetry != null && telemetry.totalBytes > 0L -> telemetry.totalBytes
+        isNetworkDownloading && telemetry != null && telemetry.totalBytes > 0L -> telemetry.totalBytes
+        else -> item.totalBytes
+    }
+    val displaySpeedBps = when {
+        isMuxing -> 0L
+        isNetworkDownloading && telemetry != null && telemetry.isNetworkActive -> telemetry.networkSpeedBps
+        else -> item.speedBytesPerSec
+    }
+
+    val muxStageLabel = remember(item.status, telemetry?.stage, item.errorMessage) {
+        telemetry?.stage?.label
+            ?: item.errorMessage.takeIf { it.isNotBlank() }
+            ?: "Merging"
+    }
+
+    val pct: Int? = when {
+        isFinished -> 100
+        isMuxing -> telemetry?.percent?.coerceIn(0, 99)
+            ?: if (displayTotalBytes > 0L && displayDownloadedBytes > 0L) {
+                ((displayDownloadedBytes * 100L) / displayTotalBytes).toInt().coerceIn(0, 99)
+            } else {
+                null
+            }
+        isNetworkDownloading -> telemetry?.percent?.coerceIn(0, 99)
+            ?: if (displayTotalBytes > 0L) {
+                ((displayDownloadedBytes * 100L) / displayTotalBytes).toInt().coerceIn(0, 99)
+            } else {
+                null
+            }
+        displayTotalBytes > 0L -> ((displayDownloadedBytes * 100L) / displayTotalBytes).toInt().coerceIn(0, 99)
+        else -> 0
+    }
 
     val barColor = when {
         isFinished -> p.textPrimary
@@ -85,21 +123,35 @@ internal fun TransferItemCard(
     }
 
     val totStr = when {
-        item.totalBytes > 0L -> formatBytes(item.totalBytes)
+        displayTotalBytes > 0L -> formatBytes(displayTotalBytes)
         item.isHls -> "Stream"
         else -> "Unknown"
     }
-    val sizeProgressStr = if (item.totalBytes > 0L) {
-        "${formatBytes(item.downloadedBytes)} / $totStr ($pct%)"
+    val sizeProgressStr = if (displayTotalBytes > 0L && pct != null) {
+        "${formatBytes(displayDownloadedBytes)} / $totStr ($pct%)"
+    } else if (displayTotalBytes > 0L) {
+        "${formatBytes(displayDownloadedBytes)} / $totStr"
     } else {
-        "${formatBytes(item.downloadedBytes)} / $totStr"
+        "${formatBytes(displayDownloadedBytes)} / $totStr"
+    }
+
+    val muxMeta = buildString {
+        append(muxStageLabel)
+        if (pct != null) {
+            append(" • $pct%")
+        }
+        if (displayTotalBytes > 0L && displayDownloadedBytes > 0L) {
+            append(" • ${formatBytes(displayDownloadedBytes)} / ${formatBytes(displayTotalBytes)}")
+        } else if (displayDownloadedBytes > 0L) {
+            append(" • ${formatBytes(displayDownloadedBytes)}")
+        }
     }
 
     val leftMeta = if (settings.downloadPageStyle == DownloadPageStyle.COMPACT) {
         when (item.status) {
             DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
-            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
-            DownloadStatus.MUXING -> "${formatBytes(item.downloadedBytes)} • Converting MP4"
+            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(displaySpeedBps)} • ${formatEta(displayDownloadedBytes, displayTotalBytes, displaySpeedBps)}"
+            DownloadStatus.MUXING -> muxMeta
             DownloadStatus.QUEUED -> "$sizeProgressStr • Queued"
             DownloadStatus.ERROR -> item.errorMessage.ifBlank { "Error • Tap menu to Refresh link" }
             DownloadStatus.PAUSED -> if (item.errorMessage.isNotBlank()) item.errorMessage else "$sizeProgressStr • Paused"
@@ -107,11 +159,11 @@ internal fun TransferItemCard(
     } else {
         when (item.status) {
             DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
-            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(item.speedBytesPerSec)} • ${formatEta(item)}"
-            DownloadStatus.MUXING -> "${formatBytes(item.downloadedBytes)} / $totStr • Muxing MP4"
+            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(displaySpeedBps)} • ${formatEta(displayDownloadedBytes, displayTotalBytes, displaySpeedBps)}"
+            DownloadStatus.MUXING -> muxMeta
             DownloadStatus.QUEUED -> "$sizeProgressStr • Queued"
             DownloadStatus.ERROR -> item.errorMessage.ifBlank { "Failed • Tap Refresh link" }
-            DownloadStatus.PAUSED -> "$sizeProgressStr • Paused"
+            DownloadStatus.PAUSED -> if (item.errorMessage.isNotBlank()) item.errorMessage else "$sizeProgressStr • Paused"
         }
     }
 
@@ -250,7 +302,7 @@ internal fun TransferItemCard(
             }
 
             Spacer(Modifier.height(8.dp))
-            HatchedProgressBar(progress = pct / 100f, fillColor = barColor)
+            HatchedProgressBar(progress = (pct ?: 0) / 100f, fillColor = barColor)
             Spacer(Modifier.height(6.dp))
 
             Row(
@@ -270,11 +322,12 @@ internal fun TransferItemCard(
                 if (item.status != DownloadStatus.DOWNLOADING) {
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "$pct%",
+                        text = if (pct != null) "$pct%" else "…",
                         style = UdmMonoTextStyle,
                         color = when {
                             isFinished -> p.textPrimary
                             isError -> p.danger
+                            isMuxing -> p.accent
                             else -> p.textSecondary
                         },
                         fontSize = 11.sp,
@@ -326,16 +379,13 @@ fun formatBytes(bytes: Long): String {
     }
 }
 
-fun formatSpeed(bytesPerSec: Long): String {
-    if (bytesPerSec <= 0L) return "0.0 MB/s"
-    val mb = bytesPerSec / (1024.0 * 1024.0)
-    return if (mb >= 0.1) "%.1f MB/s".format(mb) else "${bytesPerSec / 1024} KB/s"
-}
+fun formatSpeed(bytesPerSec: Long): String =
+    DownloadProgressTracker.formatSpeed(bytesPerSec)
 
-private fun formatEta(item: DownloadEntity): String {
-    if (item.speedBytesPerSec <= 0L || item.totalBytes <= 0L) return "Calculating"
-    val rem = (item.totalBytes - item.downloadedBytes).coerceAtLeast(0L)
-    val sec = (rem / item.speedBytesPerSec).coerceAtLeast(1L)
+private fun formatEta(downloadedBytes: Long, totalBytes: Long, speedBytesPerSec: Long): String {
+    if (speedBytesPerSec <= 0L || totalBytes <= 0L) return "Calculating"
+    val rem = (totalBytes - downloadedBytes).coerceAtLeast(0L)
+    val sec = (rem / speedBytesPerSec).coerceAtLeast(1L)
     val m = sec / 60L
     val s = sec % 60L
     return if (m > 0L) "${m}m ${s}s" else "${s}s"

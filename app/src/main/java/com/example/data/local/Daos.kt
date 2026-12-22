@@ -79,8 +79,21 @@ interface DownloadDao {
     @Query("UPDATE downloads SET retryCount = :retryCount WHERE id = :id")
     suspend fun updateRetryCount(id: String, retryCount: Int)
 
-    @Query("UPDATE downloads SET url = :newUrl, headersJson = :headersJson, isHls = :isHls, mimeType = :mimeType, status = :status, errorMessage = '' WHERE id = :id")
-    suspend fun refreshUrl(id: String, newUrl: String, headersJson: String, isHls: Boolean, mimeType: String, status: DownloadStatus)
+    @Query(
+        "UPDATE downloads SET url = :newUrl, headersJson = :headersJson, isHls = :isHls, mimeType = :mimeType, " +
+            "pageUrl = CASE WHEN :newPageUrl != '' THEN :newPageUrl ELSE pageUrl END, " +
+            "etag = '', lastModified = '', retryCount = 0, speedBytesPerSec = 0, " +
+            "status = :status, errorMessage = '' WHERE id = :id"
+    )
+    suspend fun refreshUrl(
+        id: String,
+        newUrl: String,
+        headersJson: String,
+        isHls: Boolean,
+        mimeType: String,
+        newPageUrl: String = "",
+        status: DownloadStatus
+    )
 
     @Query("UPDATE downloads SET fileName = :fileName, localPath = :localPath, contentUri = :contentUri WHERE id = :id")
     suspend fun updateFileLocation(id: String, fileName: String, localPath: String, contentUri: String)

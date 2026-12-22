@@ -1,5 +1,6 @@
 package com.example.download
 
+import android.media.MediaMetadataRetriever
 import android.os.Build
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegSession
@@ -381,13 +382,28 @@ object FfmpegMediaEngine {
         }
     }
 
+    fun probeDurationMs(file: File): Long {
+        if (!file.exists() || file.length() <= 0L) return 0L
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     suspend fun remuxWithFfmpeg(
         downloadId: String,
         inputFiles: List<File>,
         outputFile: File,
         targetContainer: String,
         audioOnly: Boolean = false,
-        subtitleFile: File? = null
+        subtitleFile: File? = null,
+        expectedDurationMs: Long = 0L,
+        onProgress: ((stage: TransferStage, percent: Int?, processedBytes: Long, totalBytes: Long) -> Unit)? = null
     ): FfmpegMuxResult = withContext(Dispatchers.IO) {
         val ext = normalizeOutputContainer(targetContainer).ifBlank {
             if (audioOnly) "m4a" else "mp4"
@@ -408,6 +424,19 @@ object FfmpegMediaEngine {
             return@withContext FfmpegMuxResult(false, outputFile, ext, mime, "No valid media input files found.")
         }
 
+        val totalInputBytes = validInputs.sumOf { it.length().coerceAtLeast(0L) }
+        val isTranscoding = ext == "mp3"
+        val stage = when {
+            isTranscoding -> TransferStage.CONVERTING
+            validInputs.size >= 2 -> TransferStage.MERGING
+            else -> TransferStage.REMUXING
+        }
+        val resolvedDurationMs = if (expectedDurationMs > 0L) {
+            expectedDurationMs
+        } else {
+            validInputs.maxOfOrNull { probeDurationMs(it) } ?: 0L
+        }
+
         outputFile.parentFile?.mkdirs()
         if (outputFile.exists()) outputFile.delete()
 
@@ -423,6 +452,9 @@ object FfmpegMediaEngine {
             return@withContext FfmpegMuxResult(false, outputFile, ext, mime, e.message ?: "Invalid remux arguments")
         }
 
+        onProgress?.invoke(stage, if (resolvedDurationMs > 0L) 0 else null, 0L, totalInputBytes)
+        val lastEmitMs = AtomicLong(0L)
+
         val session = suspendCancellableCoroutine<FFmpegSession> { cont ->
             val started = FFmpegKit.executeWithArgumentsAsync(
                 args,
@@ -431,19 +463,43 @@ object FfmpegMediaEngine {
                     if (cont.isActive) cont.resume(completed)
                 },
                 null,
-                null
+                { stats ->
+                    if (onProgress != null) {
+                        val now = System.currentTimeMillis()
+                        val prev = lastEmitMs.get()
+                        if (now - prev >= 250L && lastEmitMs.compareAndSet(prev, now)) {
+                            val currentTimeMs = stats.time.toLong().coerceAtLeast(0L)
+                            val pct = if (resolvedDurationMs > 0L && currentTimeMs > 0L) {
+                                ((currentTimeMs * 100L) / resolvedDurationMs).toInt().coerceIn(0, 99)
+                            } else {
+                                null
+                            }
+                            val sizeOut = stats.size.takeIf { it > 0L }
+                                ?: if (outputFile.exists()) outputFile.length().coerceAtLeast(0L) else 0L
+                            val processed = when {
+                                pct != null && totalInputBytes > 0L -> ((totalInputBytes * pct) / 100L).coerceAtMost(totalInputBytes)
+                                sizeOut > 0L -> sizeOut
+                                else -> 0L
+                            }
+                            onProgress(stage, pct, processed, totalInputBytes)
+                        }
+                    }
+                }
             )
             activeSessions[downloadId] = started.sessionId
             cont.invokeOnCancellation {
                 activeSessions.remove(downloadId)
                 runCatching { FFmpegKit.cancel(started.sessionId) }
+                runCatching { outputFile.delete() }
             }
         }
 
         val ok = ReturnCode.isSuccess(session.returnCode) && outputFile.exists() && outputFile.length() > 0L
         if (ok) {
+            onProgress?.invoke(stage, 99, outputFile.length().coerceAtLeast(totalInputBytes), totalInputBytes.coerceAtLeast(outputFile.length()))
             FfmpegMuxResult(true, outputFile, ext, mime)
         } else {
+            runCatching { outputFile.delete() }
             val msg = session.output?.lines()?.lastOrNull { it.isNotBlank() }?.take(180)
                 ?: "FFmpeg remux failed."
             FfmpegMuxResult(false, outputFile, ext, mime, msg)

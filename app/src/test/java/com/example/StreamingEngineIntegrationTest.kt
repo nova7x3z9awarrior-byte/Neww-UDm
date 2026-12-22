@@ -837,9 +837,31 @@ class StreamingEngineIntegrationTest {
             val cur = items.value[id] ?: return
             items.value = items.value + (id to cur.copy(retryCount = retryCount))
         }
-        override suspend fun refreshUrl(id: String, newUrl: String, headersJson: String, isHls: Boolean, mimeType: String, status: DownloadStatus) {
+        override suspend fun refreshUrl(
+            id: String,
+            newUrl: String,
+            headersJson: String,
+            isHls: Boolean,
+            mimeType: String,
+            newPageUrl: String,
+            status: DownloadStatus
+        ) {
             val cur = items.value[id] ?: return
-            items.value = items.value + (id to cur.copy(url = newUrl, headersJson = headersJson, isHls = isHls, mimeType = mimeType, status = status, errorMessage = ""))
+            items.value = items.value + (
+                id to cur.copy(
+                    url = newUrl,
+                    headersJson = headersJson,
+                    isHls = isHls,
+                    mimeType = mimeType,
+                    pageUrl = if (newPageUrl.isNotBlank()) newPageUrl else cur.pageUrl,
+                    etag = "",
+                    lastModified = "",
+                    retryCount = 0,
+                    speedBytesPerSec = 0L,
+                    status = status,
+                    errorMessage = ""
+                )
+            )
         }
         override suspend fun updateFileLocation(id: String, fileName: String, localPath: String, contentUri: String) {
             val cur = items.value[id] ?: return

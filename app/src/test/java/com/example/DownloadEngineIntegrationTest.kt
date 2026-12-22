@@ -1094,6 +1094,7 @@ class DownloadEngineIntegrationTest {
             headersJson: String,
             isHls: Boolean,
             mimeType: String,
+            newPageUrl: String,
             status: DownloadStatus
         ) = synchronized(lock) {
             itemsFlow.value = itemsFlow.value.map {
@@ -1102,6 +1103,11 @@ class DownloadEngineIntegrationTest {
                     headersJson = headersJson,
                     isHls = isHls,
                     mimeType = mimeType,
+                    pageUrl = if (newPageUrl.isNotBlank()) newPageUrl else it.pageUrl,
+                    etag = "",
+                    lastModified = "",
+                    retryCount = 0,
+                    speedBytesPerSec = 0L,
                     status = status,
                     errorMessage = ""
                 ) else it

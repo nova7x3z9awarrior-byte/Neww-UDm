@@ -323,6 +323,39 @@ internal fun InlineSettingDetailPanel(
                         valueRange = 1f..8f,
                         colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent)
                     )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Global HTTP requests", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text("${settings.maxHttpRequests}", style = UdmMonoTextStyle, color = p.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Slider(
+                        value = settings.maxHttpRequests.toFloat(),
+                        onValueChange = { v ->
+                            val nextGlobal = v.toInt().coerceIn(4, 32)
+                            viewModel.updateSettings {
+                                it.copy(
+                                    maxHttpRequests = nextGlobal,
+                                    maxHttpRequestsPerHost = it.maxHttpRequestsPerHost.coerceAtMost(nextGlobal)
+                                )
+                            }
+                        },
+                        valueRange = 4f..32f,
+                        colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent)
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("HTTP requests per host", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text("${settings.maxHttpRequestsPerHost}", style = UdmMonoTextStyle, color = p.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Slider(
+                        value = settings.maxHttpRequestsPerHost.toFloat(),
+                        onValueChange = { v ->
+                            val maxHost = settings.maxHttpRequests.coerceAtMost(16)
+                            viewModel.updateSettings {
+                                it.copy(maxHttpRequestsPerHost = v.toInt().coerceIn(2, maxHost.coerceAtLeast(2)))
+                            }
+                        },
+                        valueRange = 2f..16f,
+                        colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent)
+                    )
                 }
             }
             Text(

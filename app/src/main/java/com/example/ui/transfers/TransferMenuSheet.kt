@@ -46,6 +46,7 @@ internal fun TransferMenuRightSheet(
     onOpen: (DownloadEntity) -> Unit,
     onShare: (DownloadEntity) -> Unit,
     onOpenFolder: (DownloadEntity) -> Unit,
+    onRefreshLink: (DownloadEntity) -> Unit,
     onRedownload: (DownloadEntity) -> Unit,
     onRedownloadOptions: (DownloadEntity) -> Unit,
     onCopyLink: (DownloadEntity) -> Unit,
@@ -113,6 +114,13 @@ internal fun TransferMenuRightSheet(
                     MenuActionRow("Open") { onOpen(target) }
                     MenuActionRow("Share") { onShare(target) }
                     MenuActionRow("Open folder") { onOpenFolder(target) }
+                    if (target.status != DownloadStatus.FINISHED && target.pageUrl.isNotBlank()) {
+                        MenuActionRow(
+                            label = "Refresh link",
+                            textColor = p.accent,
+                            testTag = "menu_action_refresh_link"
+                        ) { onRefreshLink(target) }
+                    }
                     MenuActionRow("Redownload") { onRedownload(target) }
                     MenuActionRow("Redownload with additional options") { onRedownloadOptions(target) }
                     MenuActionRow("Copy download link") { onCopyLink(target) }
@@ -149,6 +157,7 @@ private fun MenuActionRow(
         fontWeight = FontWeight.Normal,
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .then(if (testTag != null) Modifier.testTag(testTag) else Modifier)
             .clickable { onClick() }
             .padding(horizontal = 22.dp, vertical = 14.dp)

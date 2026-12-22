@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.Icon
@@ -45,6 +47,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -52,6 +55,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,6 +63,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.UdmSettings
+import com.example.download.BulkQueueState
+import com.example.download.DownloadLiveTelemetry
+import com.example.download.DownloadProgressTracker
 import com.example.download.QueueMoveAction
 import com.example.ui.TransferFilter
 import com.example.ui.UdmViewModel
@@ -66,10 +73,12 @@ import com.example.ui.components.BentoCard
 import com.example.ui.components.dotMatrixBackground
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 private data class TransferSummary(
     val hiddenCount: Int,
-    val totalSpeedBytes: Long,
     val isDownloading: Boolean,
     val hasQueued: Boolean,
     val hasPaused: Boolean,
@@ -107,7 +116,6 @@ fun TransfersScreen(
 
     val summary = remember(transfers) {
         var hidden = 0
-        var speed = 0L
         var downloading = false
         var queued = false
         var paused = false
@@ -115,12 +123,7 @@ fun TransfersScreen(
         for (item in transfers) {
             if (item.hiddenFile) hidden++
             when (item.status) {
-                DownloadStatus.DOWNLOADING, DownloadStatus.MUXING -> {
-                    downloading = true
-                    if (item.status == DownloadStatus.DOWNLOADING) {
-                        speed += item.speedBytesPerSec
-                    }
-                }
+                DownloadStatus.DOWNLOADING, DownloadStatus.MUXING -> downloading = true
                 DownloadStatus.QUEUED -> queued = true
                 DownloadStatus.PAUSED -> paused = true
                 DownloadStatus.FINISHED -> finished = true
@@ -129,7 +132,6 @@ fun TransfersScreen(
         }
         TransferSummary(
             hiddenCount = hidden,
-            totalSpeedBytes = speed,
             isDownloading = downloading,
             hasQueued = queued,
             hasPaused = paused,
@@ -277,6 +279,20 @@ fun TransfersScreen(
                 }
             }
 
+            TransfersControlBar(
+                totalSpeedFlow = viewModel.totalNetworkSpeedBps,
+                bulkQueueStateFlow = viewModel.bulkQueueState,
+                isDownloading = summary.isDownloading,
+                hasQueued = summary.hasQueued,
+                hasPaused = summary.hasPaused,
+                onPauseAll = { viewModel.pauseAllDownloads() },
+                onResumeAll = { viewModel.resumeAllPausedDownloads() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 10.dp)
+            )
+
             if (showVaultUnlockDialog) {
                 VaultUnlockDialog(
                     viewModel = viewModel,
@@ -360,93 +376,39 @@ fun TransfersScreen(
                 }
             }
 
-            if (settings.speedTotals) {
-                BentoCard(
-                    shape = RoundedCornerShape(16.dp),
+            if ((summary.hasQueued && !summary.isDownloading) || summary.hasFinished) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp)
-                        .padding(bottom = 10.dp)
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    if (summary.hasQueued && !summary.isDownloading) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.accentSoft)
+                                .clickable { viewModel.startQueuedDownloads() }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .testTag("start_queue_btn")
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ArrowDownward,
-                                contentDescription = null,
-                                tint = p.accent,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = formatSpeed(summary.totalSpeedBytes),
-                                style = UdmMonoTextStyle,
-                                color = p.textPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Text("Start queue", color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    }
+                    if (summary.hasFinished) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.surface2)
+                                .clickable { viewModel.clearFinishedDownloads() }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .testTag("clear_finished_btn")
                         ) {
-                            if (summary.hasQueued && !summary.isDownloading) {
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(p.accentSoft)
-                                        .clickable { viewModel.startQueuedDownloads() }
-                                        .padding(horizontal = 9.dp, vertical = 5.dp)
-                                        .testTag("start_queue_btn")
-                                ) {
-                                    Text("Start queue", color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                            if (summary.hasPaused) {
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(p.accentSoft)
-                                        .clickable { viewModel.resumeAllPausedDownloads() }
-                                        .padding(horizontal = 9.dp, vertical = 5.dp)
-                                        .testTag("resume_queue_btn")
-                                ) {
-                                    Text("Resume", color = p.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                            if (summary.hasFinished) {
-                                Box(
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(p.surface2)
-                                        .clickable { viewModel.clearFinishedDownloads() }
-                                        .padding(horizontal = 9.dp, vertical = 5.dp)
-                                        .testTag("clear_finished_btn")
-                                ) {
-                                    Text("Clear", color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(p.surface2)
-                                    .clickable { viewModel.pauseAllDownloads() }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
-                                    .testTag("pause_all_btn")
-                            ) {
-                                Text("Pause all", color = p.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            }
+                            Text("Clear finished", color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -489,8 +451,9 @@ fun TransfersScreen(
                     }
                 } else {
                     items(filtered, key = { it.id }, contentType = { "transfer_item" }) { item ->
-                        TransferItemCard(
+                        LiveTransferItemRow(
                             item = item,
+                            telemetryMapFlow = viewModel.downloadTelemetry,
                             settings = settings,
                             onTogglePauseResume = { viewModel.togglePauseResume(item) },
                             onOpenMenu = { menuTarget = item },
@@ -532,6 +495,10 @@ fun TransfersScreen(
                 }.onFailure {
                     viewModel.showToast("Saved in ${item.saveFolder}")
                 }
+            },
+            onRefreshLink = { item ->
+                menuTarget = null
+                viewModel.beginRefreshLinkFlow(item)
             },
             onRedownload = { item ->
                 menuTarget = null
@@ -610,4 +577,155 @@ fun TransfersScreen(
     propertiesTarget?.let { item ->
         PropertiesDialog(item = item, viewModel = viewModel, onDismiss = { propertiesTarget = null })
     }
+}
+
+@Composable
+private fun TransfersControlBar(
+    totalSpeedFlow: StateFlow<Long>,
+    bulkQueueStateFlow: StateFlow<BulkQueueState>,
+    isDownloading: Boolean,
+    hasQueued: Boolean,
+    hasPaused: Boolean,
+    onPauseAll: () -> Unit,
+    onResumeAll: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalUdmPalette.current
+    val totalSpeed by totalSpeedFlow.collectAsStateWithLifecycle()
+    val bulkState by bulkQueueStateFlow.collectAsStateWithLifecycle()
+
+    val canPauseAll = (isDownloading || hasQueued) && !bulkState.isPausingAll
+    val canResumeAll = hasPaused && !bulkState.isPausingAll && !bulkState.isResumingAll
+
+    BentoCard(
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier.testTag("transfers_control_bar")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ArrowDownward,
+                    contentDescription = "Total download speed",
+                    tint = if (totalSpeed > 0L) p.accent else p.textSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "↓ ${DownloadProgressTracker.formatSpeed(totalSpeed)}",
+                    style = UdmMonoTextStyle,
+                    color = if (totalSpeed > 0L) p.textPrimary else p.textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("total_download_speed")
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .alpha(if (canResumeAll) 1f else 0.45f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (canResumeAll) p.accentSoft else p.surface2)
+                        .clickable(enabled = canResumeAll, onClick = onResumeAll)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("resume_all_btn"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Resume all downloads",
+                            tint = if (canResumeAll) p.accent else p.textSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (bulkState.isResumingAll) "Resuming..." else "Resume All",
+                            color = if (canResumeAll) p.accent else p.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .alpha(if (canPauseAll) 1f else 0.45f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.surface2)
+                        .clickable(enabled = canPauseAll, onClick = onPauseAll)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .testTag("pause_all_btn"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Pause,
+                            contentDescription = "Pause all downloads",
+                            tint = if (canPauseAll) p.textPrimary else p.textSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (bulkState.isPausingAll) "Pausing..." else "Pause All",
+                            color = if (canPauseAll) p.textPrimary else p.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveTransferItemRow(
+    item: DownloadEntity,
+    telemetryMapFlow: StateFlow<Map<String, DownloadLiveTelemetry>>,
+    settings: UdmSettings,
+    onTogglePauseResume: () -> Unit,
+    onOpenMenu: () -> Unit,
+    onCardClick: () -> Unit
+) {
+    val isLive = item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.MUXING
+    val telemetry = if (isLive) {
+        val itemTelemetryFlow = remember(item.id, telemetryMapFlow) {
+            telemetryMapFlow.map { it[item.id] }.distinctUntilChanged()
+        }
+        val state by itemTelemetryFlow.collectAsStateWithLifecycle(initialValue = telemetryMapFlow.value[item.id])
+        state
+    } else {
+        null
+    }
+    TransferItemCard(
+        item = item,
+        settings = settings,
+        telemetry = telemetry,
+        onTogglePauseResume = onTogglePauseResume,
+        onOpenMenu = onOpenMenu,
+        onCardClick = onCardClick
+    )
 }

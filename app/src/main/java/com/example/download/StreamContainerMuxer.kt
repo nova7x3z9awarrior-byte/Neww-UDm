@@ -8,6 +8,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import kotlinx.coroutines.CancellationException
 
 /**
  * Lightweight, zero-dependency container remuxing and validation helpers backed by Android's
@@ -38,17 +39,23 @@ object StreamContainerMuxer {
     fun remuxTracks(
         inputFiles: List<File>,
         outputFile: File,
-        audioOnly: Boolean = false
+        audioOnly: Boolean = false,
+        onProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): RemuxOutcome {
         val validInputs = inputFiles.filter { it.exists() && it.length() > 0L }
         if (validInputs.isEmpty()) {
             return RemuxOutcome(false, errorMessage = "No valid input media streams to merge.")
         }
+        val stage = if (validInputs.size >= 2) TransferStage.MERGING else TransferStage.REMUXING
+        val totalInputBytes = validInputs.sumOf { it.length().coerceAtLeast(0L) }
+        var maxDurationUs = 0L
 
         val probeFormats = mutableListOf<String>()
         val probeExtractors = mutableListOf<MediaExtractor>()
         try {
             for (file in validInputs) {
+                if (isCancelled()) throw CancellationException("Merge cancelled")
                 val extractor = MediaExtractor()
                 try {
                     extractor.setDataSource(file.absolutePath)
@@ -57,8 +64,17 @@ object StreamContainerMuxer {
                         val fmt = extractor.getTrackFormat(i)
                         val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
                         val accept = if (audioOnly) mime.startsWith("audio/") else (mime.startsWith("video/") || mime.startsWith("audio/"))
-                        if (accept) probeFormats.add(mime.lowercase())
+                        if (accept) {
+                            probeFormats.add(mime.lowercase())
+                            if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                                val dur = fmt.getLong(MediaFormat.KEY_DURATION)
+                                if (dur > maxDurationUs) maxDurationUs = dur
+                            }
+                        }
                     }
+                } catch (e: CancellationException) {
+                    runCatching { extractor.release() }
+                    throw e
                 } catch (e: Exception) {
                     runCatching { extractor.release() }
                     return RemuxOutcome(false, errorMessage = "Failed to inspect stream: ${e.message ?: "unsupported format"}")
@@ -75,16 +91,42 @@ object StreamContainerMuxer {
         val preferred = selectTargetContainer(probeFormats, audioOnly)
         val tmpOut = File(outputFile.parentFile ?: File("."), "${outputFile.name}.muxtmp")
         if (tmpOut.exists()) tmpOut.delete()
+        onProgress?.invoke(stage, 0L, totalInputBytes, if (maxDurationUs > 0L) 0 else null)
 
-        val firstAttempt = performMux(validInputs, tmpOut, preferred, audioOnly)
+        val firstAttempt = performMux(
+            inputFiles = validInputs,
+            outputFile = tmpOut,
+            container = preferred,
+            audioOnly = audioOnly,
+            stage = stage,
+            totalInputBytes = totalInputBytes,
+            maxDurationUs = maxDurationUs,
+            onProgress = onProgress,
+            isCancelled = isCancelled
+        )
         val finalOutcome = if (firstAttempt.success && tmpOut.exists() && tmpOut.length() > 0L) {
             firstAttempt
-        } else if (preferred == MuxContainer.WEBM && !audioOnly) {
+        } else if (preferred == MuxContainer.WEBM && !audioOnly && !isCancelled()) {
             // Some Android devices prefer MP4 container even for VP9/AV1 if supported
             tmpOut.delete()
-            performMux(validInputs, tmpOut, MuxContainer.MP4, audioOnly)
+            performMux(
+                inputFiles = validInputs,
+                outputFile = tmpOut,
+                container = MuxContainer.MP4,
+                audioOnly = audioOnly,
+                stage = stage,
+                totalInputBytes = totalInputBytes,
+                maxDurationUs = maxDurationUs,
+                onProgress = onProgress,
+                isCancelled = isCancelled
+            )
         } else {
             firstAttempt
+        }
+
+        if (isCancelled()) {
+            runCatching { tmpOut.delete() }
+            throw CancellationException("Merge cancelled")
         }
 
         if (finalOutcome.success && tmpOut.exists() && tmpOut.length() > 0L) {
@@ -118,7 +160,12 @@ object StreamContainerMuxer {
         inputFiles: List<File>,
         outputFile: File,
         container: MuxContainer,
-        audioOnly: Boolean
+        audioOnly: Boolean,
+        stage: TransferStage,
+        totalInputBytes: Long,
+        maxDurationUs: Long,
+        onProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): RemuxOutcome {
         val extractors = mutableListOf<MediaExtractor>()
         var muxer: MediaMuxer? = null
@@ -130,6 +177,7 @@ object StreamContainerMuxer {
 
             val trackIsAudio = HashMap<Int, Boolean>()
             for (file in inputFiles) {
+                if (isCancelled()) throw CancellationException("Merge cancelled")
                 val extractor = MediaExtractor()
                 extractor.setDataSource(file.absolutePath)
                 extractors.add(extractor)
@@ -180,7 +228,11 @@ object StreamContainerMuxer {
             // Interleave samples by lowest presentation timestamp (PTS) to preserve A/V sync.
             val lastPtsByTrack = HashMap<Int, Long>()
             var writtenSamples = 0L
+            var writtenBytes = 0L
+            var lastReportMs = 0L
+            var maxSeenPtsUs = 0L
             while (true) {
+                if (isCancelled()) throw CancellationException("Merge cancelled")
                 val nextCursor = cursors
                     .filter { it.hasSample }
                     .minByOrNull { it.sampleTimeUs }
@@ -219,6 +271,28 @@ object StreamContainerMuxer {
                     bufferInfo.presentationTimeUs = targetPts
                     muxer.writeSampleData(dstTrack, buffer, bufferInfo)
                     writtenSamples++
+                    writtenBytes += sampleSize.toLong()
+                    if (rawPts > maxSeenPtsUs) maxSeenPtsUs = rawPts
+
+                    if (onProgress != null) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastReportMs >= 250L) {
+                            lastReportMs = now
+                            val pct = if (maxDurationUs > 0L) {
+                                ((maxSeenPtsUs * 100L) / maxDurationUs).toInt().coerceIn(0, 99)
+                            } else if (totalInputBytes > 0L) {
+                                ((writtenBytes * 100L) / totalInputBytes).toInt().coerceIn(0, 99)
+                            } else {
+                                null
+                            }
+                            val processedEst = if (totalInputBytes > 0L && maxDurationUs > 0L && pct != null) {
+                                ((totalInputBytes * pct) / 100L).coerceAtMost(totalInputBytes)
+                            } else {
+                                writtenBytes.coerceAtMost(totalInputBytes.takeIf { it > 0L } ?: writtenBytes)
+                            }
+                            onProgress(stage, processedEst, totalInputBytes, pct)
+                        }
+                    }
                 }
                 if (extractor.advance()) {
                     nextCursor.hasSample = extractor.sampleTrackIndex >= 0
@@ -233,7 +307,10 @@ object StreamContainerMuxer {
             }
             muxer.stop()
             started = false
+            onProgress?.invoke(stage, totalInputBytes, totalInputBytes, 99)
             return RemuxOutcome(true, container)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             return RemuxOutcome(false, container, e.message ?: "Muxing failed")
         } finally {
@@ -252,38 +329,86 @@ object StreamContainerMuxer {
     fun concatenateFilesStreaming(
         initFile: File?,
         segmentFiles: List<File>,
-        outputFile: File
+        outputFile: File,
+        onProgress: ((processedBytes: Long, totalBytes: Long) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): Long {
+        val initSize = if (initFile != null && initFile.exists() && initFile.length() > 0L) initFile.length() else 0L
+        val expectedTotal = initSize + segmentFiles.sumOf { if (it.exists()) it.length().coerceAtLeast(0L) else 0L }
+        val reportStep = (expectedTotal / 100L).coerceIn(128L * 1024L, 2L * 1024L * 1024L)
         val buf = ByteArray(64 * 1024)
         var total = 0L
-        FileOutputStream(outputFile).use { out ->
-            if (initFile != null && initFile.exists() && initFile.length() > 0L) {
-                FileInputStream(initFile).use { input ->
-                    total += copyBuffered(input, out, buf)
+        var lastReported = 0L
+        val tmpOutput = File(outputFile.parentFile ?: File("."), "${outputFile.name}.assembling")
+        if (tmpOutput.exists()) tmpOutput.delete()
+
+        onProgress?.invoke(0L, expectedTotal)
+        try {
+            FileOutputStream(tmpOutput).use { out ->
+                if (initFile != null && initFile.exists() && initFile.length() > 0L) {
+                    FileInputStream(initFile).use { input ->
+                        total = copyBuffered(input, out, buf, total, expectedTotal, reportStep, onProgress, isCancelled) { lastReported = it }
+                    }
                 }
+                for (seg in segmentFiles) {
+                    if (isCancelled()) throw CancellationException("Segment assembly cancelled")
+                    if (!seg.exists() || seg.length() <= 0L) {
+                        throw IllegalStateException("Missing or empty media segment: ${seg.name}")
+                    }
+                    FileInputStream(seg).use { input ->
+                        total = copyBuffered(input, out, buf, total, expectedTotal, reportStep, onProgress, isCancelled) { lastReported = it }
+                    }
+                }
+                out.flush()
             }
-            for (seg in segmentFiles) {
-                if (!seg.exists() || seg.length() <= 0L) {
-                    throw IllegalStateException("Missing or empty media segment: ${seg.name}")
-                }
-                FileInputStream(seg).use { input ->
-                    total += copyBuffered(input, out, buf)
-                }
+            if (isCancelled()) {
+                runCatching { tmpOutput.delete() }
+                throw CancellationException("Segment assembly cancelled")
             }
-            out.flush()
+            if (outputFile.exists()) outputFile.delete()
+            if (!tmpOutput.renameTo(outputFile)) {
+                tmpOutput.copyTo(outputFile, overwrite = true, bufferSize = 65536)
+                tmpOutput.delete()
+            }
+            if (lastReported != total || expectedTotal > 0L) {
+                onProgress?.invoke(total, expectedTotal.coerceAtLeast(total))
+            }
+            return total
+        } catch (ce: CancellationException) {
+            runCatching { tmpOutput.delete() }
+            throw ce
+        } catch (e: Exception) {
+            runCatching { tmpOutput.delete() }
+            throw e
         }
-        return total
     }
 
-    private fun copyBuffered(input: FileInputStream, out: FileOutputStream, buf: ByteArray): Long {
-        var copied = 0L
+    private fun copyBuffered(
+        input: FileInputStream,
+        out: FileOutputStream,
+        buf: ByteArray,
+        initialTotal: Long,
+        expectedTotal: Long,
+        reportStep: Long,
+        onProgress: ((processedBytes: Long, totalBytes: Long) -> Unit)?,
+        isCancelled: () -> Boolean,
+        onLastReported: (Long) -> Unit
+    ): Long {
+        var total = initialTotal
+        var lastReported = initialTotal
         while (true) {
+            if (isCancelled()) throw CancellationException("Segment assembly cancelled")
             val read = input.read(buf)
             if (read == -1) break
             out.write(buf, 0, read)
-            copied += read
+            total += read
+            if (onProgress != null && (total - lastReported >= reportStep || (expectedTotal > 0L && total >= expectedTotal))) {
+                lastReported = total
+                onLastReported(lastReported)
+                onProgress(total, expectedTotal)
+            }
         }
-        return copied
+        return total
     }
 
     fun looksLikeMp4(file: File): Boolean {

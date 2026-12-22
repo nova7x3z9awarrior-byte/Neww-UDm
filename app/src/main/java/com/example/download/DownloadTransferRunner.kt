@@ -8,6 +8,7 @@ import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.SettingsRepository
 import com.example.data.preferences.UdmSettings
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -37,7 +38,8 @@ internal class DownloadTransferRunner(
     private val activeDirProvider: () -> File,
     private val downloadDao: DownloadDao,
     private val settingsRepository: SettingsRepository,
-    private val isDashItem: (DownloadEntity) -> Boolean
+    private val isDashItem: (DownloadEntity) -> Boolean,
+    private val progressTracker: DownloadProgressTracker? = null
 ) {
 
     suspend fun flushPersistedByteProgress(id: String) {
@@ -206,20 +208,26 @@ internal class DownloadTransferRunner(
             var lastGuardCheck = System.currentTimeMillis()
             var lastChunkFlush = System.currentTimeMillis()
             while (true) {
-                delay(400L)
+                delay(750L)
                 val now = System.currentTimeMillis()
                 val elapsed = (now - lastTick).coerceAtLeast(1L)
                 val delta = windowBytes.getAndSet(0L)
                 val speed = (delta * 1000L) / elapsed
                 lastTick = now
+                val currentBytes = totalDownloaded.get().coerceAtMost(totalBytes)
+                progressTracker?.updateNetworkProgress(
+                    downloadId = downloadId,
+                    downloadedBytes = currentBytes,
+                    totalBytes = totalBytes
+                )
                 downloadDao.updateProgress(
                     id = downloadId,
-                    downloadedBytes = totalDownloaded.get().coerceAtMost(totalBytes),
+                    downloadedBytes = currentBytes,
                     totalBytes = totalBytes,
                     speed = speed,
                     status = DownloadStatus.DOWNLOADING
                 )
-                if (now - lastChunkFlush >= 1500L) {
+                if (now - lastChunkFlush >= 4000L) {
                     lastChunkFlush = now
                     runCatching {
                         val snap = snapshotChunksForDb()
@@ -308,6 +316,7 @@ internal class DownloadTransferRunner(
                                 activeWorkers.incrementAndGet()
                                 try {
                                     downloadChunkWithRetry(
+                                        downloadId = downloadId,
                                         url = url,
                                         headers = headers,
                                         etag = etag,
@@ -385,19 +394,42 @@ internal class DownloadTransferRunner(
             throw IllegalStateException("Download incomplete (${incomplete.size} part(s) remaining). Tap Resume.")
         }
 
-        downloadDao.updateStatus(downloadId, DownloadStatus.MUXING, "Assembling parts...")
+        val job = coroutineContext[Job]
+        progressTracker?.updateFinalizationProgress(
+            downloadId = downloadId,
+            stage = TransferStage.ASSEMBLING,
+            processedBytes = 0L,
+            totalBytes = totalBytes,
+            percent = 0,
+            detailText = "Assembling"
+        )
+        downloadDao.updateStatus(downloadId, DownloadStatus.MUXING, "Assembling parts")
         val assembledOk = DownloadPartStore.assemblePartsToFile(
             partsDir = partsDir,
             chunks = finalChunks,
             totalBytes = totalBytes,
-            destinationFile = assembledFile
+            destinationFile = assembledFile,
+            onProgress = { written, total ->
+                val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
+                progressTracker?.updateFinalizationProgress(
+                    downloadId = downloadId,
+                    stage = TransferStage.ASSEMBLING,
+                    processedBytes = written,
+                    totalBytes = total,
+                    percent = pct,
+                    detailText = "Assembling"
+                )
+            },
+            isCancelled = { job?.isActive == false }
         )
+        coroutineContext.ensureActive()
         if (!assembledOk) {
             throw IllegalStateException("Failed to verify assembled file. Part files preserved — tap Resume to retry assembly.")
         }
     }
 
     private suspend fun downloadChunkWithRetry(
+        downloadId: String,
         url: String,
         headers: Map<String, String>,
         etag: String,
@@ -525,8 +557,12 @@ internal class DownloadTransferRunner(
                         var throttleWindowStart = System.currentTimeMillis()
                         var throttleBytes = 0L
                         var checkedOffsetZeroHtml = cursor != 0L || expectHtml
+                        val recordNetworkBytes = progressTracker?.acquireByteRecorder(downloadId)
 
-                        FileOutputStream(partFile, partFile.exists() && partFile.length() > 0L).use { out ->
+                        BufferedOutputStream(
+                            FileOutputStream(partFile, partFile.exists() && partFile.length() > 0L),
+                            256 * 1024
+                        ).use { out ->
                             try {
                                 stream.use { input ->
                                     while (true) {
@@ -555,6 +591,7 @@ internal class DownloadTransferRunner(
                                         cursorRef.set(cursor)
                                         totalDownloaded.addAndGet(allowedWrite.toLong())
                                         windowBytes.addAndGet(allowedWrite.toLong())
+                                        recordNetworkBytes?.invoke(allowedWrite.toLong())
 
                                         val perWorkerSpeedCap = speedCapProvider()
                                         if (perWorkerSpeedCap > 0L) {
@@ -609,7 +646,10 @@ internal class DownloadTransferRunner(
                     msg.contains("invalid Content-Range") ||
                     msg.contains("inverted Content-Range") ||
                     msg.contains("Range not satisfiable") ||
-                    msg.contains("Server returned an HTML")
+                    msg.contains("Server returned an HTML") ||
+                    msg.contains("ENOSPC", ignoreCase = true) ||
+                    msg.contains("No space left", ignoreCase = true) ||
+                    msg.contains("Not enough storage", ignoreCase = true)
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
                 delay(retryDelayMs ?: (600L * attempt).coerceAtMost(4_000L))
             }
@@ -756,7 +796,12 @@ internal class DownloadTransferRunner(
                             downloadDao.getPerItemSpeedLimit(downloadId) ?: 0L
                         )
 
-                        FileOutputStream(partFile, isResumingAppend).use { out ->
+                        val recordNetworkBytes = progressTracker?.acquireByteRecorder(downloadId)
+
+                        BufferedOutputStream(
+                            FileOutputStream(partFile, isResumingAppend),
+                            256 * 1024
+                        ).use { out ->
                             try {
                                 input.use { stream ->
                                     while (true) {
@@ -772,6 +817,7 @@ internal class DownloadTransferRunner(
                                         out.write(buf, 0, read)
                                         downloaded += read
                                         window += read
+                                        recordNetworkBytes?.invoke(read.toLong())
 
                                         if (speedLimit > 0L) {
                                             throttleBytes += read
@@ -787,10 +833,15 @@ internal class DownloadTransferRunner(
                                         }
 
                                         val now = System.currentTimeMillis()
-                                        if (now - lastTick >= 350L) {
+                                        if (now - lastTick >= 750L) {
                                             val speed = (window * 1000L) / (now - lastTick).coerceAtLeast(1L)
                                             window = 0L
                                             lastTick = now
+                                            progressTracker?.updateNetworkProgress(
+                                                downloadId = downloadId,
+                                                downloadedBytes = downloaded,
+                                                totalBytes = total
+                                            )
                                             downloadDao.updateProgress(
                                                 id = downloadId,
                                                 downloadedBytes = downloaded,
@@ -849,7 +900,10 @@ internal class DownloadTransferRunner(
                     msg.contains("Unexpected Content-Range") ||
                     msg.contains("Inverted Content-Range") ||
                     msg.contains("HTTP 416") ||
-                    msg.contains("Server returned an HTML")
+                    msg.contains("Server returned an HTML") ||
+                    msg.contains("ENOSPC", ignoreCase = true) ||
+                    msg.contains("No space left", ignoreCase = true) ||
+                    msg.contains("Not enough storage", ignoreCase = true)
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
                 delay(retryDelayMs ?: (600L * attempt).coerceAtMost(4_000L))
             }

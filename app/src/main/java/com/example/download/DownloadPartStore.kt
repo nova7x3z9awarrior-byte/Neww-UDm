@@ -229,7 +229,9 @@ object DownloadPartStore {
         partsDir: File,
         chunks: List<DownloadChunkEntity>,
         totalBytes: Long,
-        destinationFile: File
+        destinationFile: File,
+        onProgress: ((writtenBytes: Long, totalBytes: Long) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): Boolean {
         val sorted = chunks.sortedBy { it.startByte }
         if (!validatePartsForAssembly(partsDir, sorted, totalBytes)) return false
@@ -238,28 +240,43 @@ object DownloadPartStore {
         if (tmpOutput.exists()) tmpOutput.delete()
 
         var writtenTotal = 0L
+        var lastReported = 0L
+        val reportStep = (totalBytes / 100L).coerceIn(128L * 1024L, 2L * 1024L * 1024L)
+        onProgress?.invoke(0L, totalBytes)
         try {
             FileOutputStream(tmpOutput).use { fos ->
                 val outChannel = fos.channel
                 for (chunk in sorted) {
+                    if (isCancelled()) {
+                        runCatching { tmpOutput.delete() }
+                        return false
+                    }
                     val partFile = partFileInDir(partsDir, chunk.chunkIndex)
                     FileInputStream(partFile).use { fis ->
                         val inChannel = fis.channel
                         val size = inChannel.size()
                         var pos = 0L
                         while (pos < size) {
+                            if (isCancelled()) {
+                                runCatching { tmpOutput.delete() }
+                                return false
+                            }
                             val transferred = transferChunkSafely(inChannel, pos, size - pos, outChannel)
                             if (transferred <= 0L) {
                                 throw IllegalStateException("Zero bytes transferred assembling part ${chunk.chunkIndex}")
                             }
                             pos += transferred
                             writtenTotal += transferred
+                            if (writtenTotal - lastReported >= reportStep || writtenTotal == totalBytes) {
+                                lastReported = writtenTotal
+                                onProgress?.invoke(writtenTotal, totalBytes)
+                            }
                         }
                     }
                 }
                 fos.flush()
             }
-            if (writtenTotal != totalBytes || tmpOutput.length() != totalBytes) {
+            if (isCancelled() || writtenTotal != totalBytes || tmpOutput.length() != totalBytes) {
                 tmpOutput.delete()
                 return false
             }
@@ -268,7 +285,9 @@ object DownloadPartStore {
                 tmpOutput.copyTo(destinationFile, overwrite = true, bufferSize = 65536)
                 tmpOutput.delete()
             }
-            return destinationFile.exists() && destinationFile.length() == totalBytes
+            val ok = destinationFile.exists() && destinationFile.length() == totalBytes
+            if (ok) onProgress?.invoke(totalBytes, totalBytes)
+            return ok
         } catch (_: Exception) {
             runCatching { tmpOutput.delete() }
             return false

@@ -63,8 +63,11 @@ fun DetectedFilesDialog(
     onDownload: (DetectedMediaItem) -> Unit
 ) {
     val p = LocalUdmPalette.current
-    var selectedCategory by remember(initialCategoryOverride, settings.defaultFilesCategory) {
-        mutableStateOf(initialCategoryOverride ?: settings.defaultFilesCategory)
+    var selectedCategory by remember(initialCategoryOverride, isRefreshLinkMode, settings.defaultFilesCategory) {
+        mutableStateOf(
+            initialCategoryOverride
+                ?: if (isRefreshLinkMode) "All" else settings.defaultFilesCategory
+        )
     }
     var hideSmallFiles by remember(settings.hideSmallFilesInFindVideos) {
         mutableStateOf(settings.hideSmallFilesInFindVideos)
@@ -244,108 +247,123 @@ fun DetectedFilesDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(visibleItems, key = { it.id }, contentType = { it.category }) { item ->
-                    val qualityLabel = remember(item.id, item.resolution, item.url, item.name, item.bandwidth, item.isLive, item.format) {
-                        MediaMetadataResolver.resolveDisplayQualityLabel(item)
-                    }
-                    val isHighQuality = remember(qualityLabel) {
-                        qualityLabel == "8K" || qualityLabel == "4K" ||
-                            qualityLabel == "1440p" || qualityLabel == "1080p" ||
-                            qualityLabel == "720p" || qualityLabel == "HD" ||
-                            qualityLabel == "LIVE" || qualityLabel == "Lossless"
-                    }
-                    val sizeStr = remember(item.sizeBytes, item.isHls, item.isDash) {
-                        when {
-                            item.sizeBytes > 0L -> formatBytes(item.sizeBytes)
-                            item.isHls || item.isDash -> "Stream"
-                            else -> "Detecting size..."
-                        }
-                    }
-                    BentoCard(
-                        shape = RoundedCornerShape(16.dp),
-                        backgroundColor = p.input,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = item.name,
-                                    color = p.textPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    if (qualityLabel.isNotBlank()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(if (isHighQuality) p.accentSoft else p.surface2)
-                                                .border(
-                                                    1.dp,
-                                                    if (isHighQuality) p.accent.copy(alpha = 0.55f) else p.borderSubtle,
-                                                    RoundedCornerShape(6.dp)
-                                                )
-                                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                                                .testTag("detected_quality_${item.id}")
-                                        ) {
-                                            Text(
-                                                text = qualityLabel,
-                                                style = UdmMonoTextStyle,
-                                                color = if (isHighQuality) p.accent else p.textPrimary,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                    val activePart = if (item.isActiveStream) "Playing • " else ""
-                                    Text(
-                                        text = "$activePart${item.format} • $sizeStr",
-                                        style = UdmMonoTextStyle,
-                                        color = if (item.isActiveStream) p.accent else if (item.sizeBytes > 0L) p.textPrimary else p.textSecondary,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (item.sizeBytes > 0L) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-
-                            Button(
-                                    onClick = { onDownload(item) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                                    shape = RoundedCornerShape(12.dp),
-                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .height(34.dp)
-                                ) {
-                                    Text(
-                                        text = if (isRefreshLinkMode) "Use Link" else "Download",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                            }
-                        }
-                    }
+                    DetectedMediaItemRow(
+                        item = item,
+                        isRefreshLinkMode = isRefreshLinkMode,
+                        onDownload = onDownload
+                    )
                 }
             }
         }
     }
 }
 
+@Composable
+private fun DetectedMediaItemRow(
+    item: DetectedMediaItem,
+    isRefreshLinkMode: Boolean,
+    onDownload: (DetectedMediaItem) -> Unit
+) {
+    val p = LocalUdmPalette.current
+    val qualityLabel = remember(item.id, item.resolution, item.url, item.name, item.bandwidth, item.isLive, item.format) {
+        MediaMetadataResolver.resolveDisplayQualityLabel(item)
+    }
+    val isHighQuality = remember(qualityLabel) {
+        qualityLabel == "8K" || qualityLabel == "4K" ||
+            qualityLabel == "1440p" || qualityLabel == "1080p" ||
+            qualityLabel == "720p" || qualityLabel == "HD" ||
+            qualityLabel == "LIVE" || qualityLabel == "Lossless"
+    }
+    val sizeStr = remember(item.sizeBytes, item.isHls, item.isDash) {
+        when {
+            item.sizeBytes > 0L -> formatBytes(item.sizeBytes)
+            item.isHls || item.isDash -> "Stream"
+            else -> "Detecting size..."
+        }
+    }
+    BentoCard(
+        shape = RoundedCornerShape(16.dp),
+        backgroundColor = p.input,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = item.name,
+                    color = p.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (qualityLabel.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isHighQuality) p.accentSoft else p.surface2)
+                                .border(
+                                    1.dp,
+                                    if (isHighQuality) p.accent.copy(alpha = 0.55f) else p.borderSubtle,
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                .testTag("detected_quality_${item.id}")
+                        ) {
+                            Text(
+                                text = qualityLabel,
+                                style = UdmMonoTextStyle,
+                                color = if (isHighQuality) p.accent else p.textPrimary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    val activePart = if (item.isActiveStream) "Playing • " else ""
+                    Text(
+                        text = "$activePart${item.format} • $sizeStr",
+                        style = UdmMonoTextStyle,
+                        color = if (item.isActiveStream) p.accent else if (item.sizeBytes > 0L) p.textPrimary else p.textSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (item.sizeBytes > 0L) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Button(
+                onClick = { onDownload(item) },
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .height(34.dp)
+            ) {
+                Text(
+                    text = if (isRefreshLinkMode) "Use Link" else "Download",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
 private val CATEGORY_PILLS = listOf("All", "Video", "Image", "Audio")
+
 

@@ -127,7 +127,7 @@ data class UdmSettings(
     val accentPreset: AccentPreset = AccentPreset.ORANGE,
     val downloadPageStyle: DownloadPageStyle = DownloadPageStyle.COMPACT,
     val nameLines: NameLinesOption = NameLinesOption.TWO,
-    val speedTotals: Boolean = false,
+    val speedTotals: Boolean = true,
     val showFileIcons: Boolean = true,
 
     // Assistant
@@ -193,14 +193,16 @@ data class UdmSettings(
     val subtitlesLanguage: String = "English (EN)",
 
     // Transfers
-    val partsCount: Int = 32,
+    val partsCount: Int = 6,
     val chunksPerPart: Int = 8,
     val autoRetry: Boolean = true,
     val videoSiteMode: String = "Video",
     val videoSiteQuality: String = "1080p",
     val speedLimitLabel: String = "Unlimited",
     val speedLimitBytesPerSec: Long = 0L,
-    val maxConcurrentDownloads: Int = 3,
+    val maxConcurrentDownloads: Int = 2,
+    val maxHttpRequests: Int = 16,
+    val maxHttpRequestsPerHost: Int = 8,
     val storagePath: String = "Download/UDM",
     val askBeforeSave: Boolean = false,
     val schedulingEnabled: Boolean = false,
@@ -419,6 +421,8 @@ class SettingsRepository(private val context: Context) {
         obj.put("speedLimitLabel", s.speedLimitLabel)
         obj.put("speedLimitBytesPerSec", s.speedLimitBytesPerSec)
         obj.put("maxConcurrentDownloads", s.maxConcurrentDownloads)
+        obj.put("maxHttpRequests", s.maxHttpRequests)
+        obj.put("maxHttpRequestsPerHost", s.maxHttpRequestsPerHost)
         obj.put("storagePath", s.storagePath)
         obj.put("askBeforeSave", s.askBeforeSave)
         obj.put("schedulingEnabled", s.schedulingEnabled)
@@ -623,6 +627,8 @@ class SettingsRepository(private val context: Context) {
                 speedLimitLabel = o.optString("speedLimitLabel", d.speedLimitLabel),
                 speedLimitBytesPerSec = o.optLong("speedLimitBytesPerSec", d.speedLimitBytesPerSec),
                 maxConcurrentDownloads = o.optInt("maxConcurrentDownloads", d.maxConcurrentDownloads).coerceIn(1, 8),
+                maxHttpRequests = o.optInt("maxHttpRequests", d.maxHttpRequests).coerceIn(4, 32),
+                maxHttpRequestsPerHost = o.optInt("maxHttpRequestsPerHost", d.maxHttpRequestsPerHost).coerceIn(2, 16),
                 storagePath = o.optString("storagePath", d.storagePath),
                 askBeforeSave = o.optBoolean("askBeforeSave", d.askBeforeSave),
                 schedulingEnabled = o.optBoolean("schedulingEnabled", d.schedulingEnabled),

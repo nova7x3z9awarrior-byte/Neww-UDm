@@ -80,7 +80,9 @@ class HlsMuxer(
         onLiveDetected: suspend () -> Unit = {},
         shouldStopLive: () -> Boolean = { false },
         onProgress: suspend (HlsProgress) -> Unit,
-        onMuxing: suspend () -> Unit
+        onMuxing: suspend () -> Unit,
+        onStageProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): MuxResult = withContext(Dispatchers.IO) {
         if (!workDir.exists()) workDir.mkdirs()
 
@@ -116,7 +118,9 @@ class HlsMuxer(
                 httpClient = httpClient,
                 shouldStopLive = shouldStopLive,
                 onProgress = onProgress,
-                onMuxing = onMuxing
+                onMuxing = onMuxing,
+                onStageProgress = onStageProgress,
+                isCancelled = isCancelled
             )
         }
 
@@ -318,7 +322,9 @@ class HlsMuxer(
             effectiveAudioOnly = effectiveAudioOnly,
             isLiveRecording = false,
             recordedDurationSec = videoSegments.sumOf { it.durationSec }.takeIf { it > 0.0 }
-                ?: audioSegments.sumOf { it.durationSec }
+                ?: audioSegments.sumOf { it.durationSec },
+            onStageProgress = onStageProgress,
+            isCancelled = isCancelled
         )
     }
 
@@ -334,7 +340,9 @@ class HlsMuxer(
         httpClient: OkHttpClient,
         shouldStopLive: () -> Boolean,
         onProgress: suspend (HlsProgress) -> Unit,
-        onMuxing: suspend () -> Unit
+        onMuxing: suspend () -> Unit,
+        onStageProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): MuxResult {
         var currentVideoText = initialVideoText
         var currentAudioText = initialAudioText
@@ -534,7 +542,9 @@ class HlsMuxer(
             downloadAudioOnlyStream = effectiveAudioOnly && savedAudioFiles.isNotEmpty(),
             effectiveAudioOnly = effectiveAudioOnly,
             isLiveRecording = true,
-            recordedDurationSec = recordedDurationSec
+            recordedDurationSec = recordedDurationSec,
+            onStageProgress = onStageProgress,
+            isCancelled = isCancelled
         )
     }
 
@@ -548,21 +558,50 @@ class HlsMuxer(
         downloadAudioOnlyStream: Boolean,
         effectiveAudioOnly: Boolean,
         isLiveRecording: Boolean,
-        recordedDurationSec: Double
+        recordedDurationSec: Double,
+        onStageProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): MuxResult {
+        val totalSegBytes = (if (videoMapFile?.exists() == true) videoMapFile.length() else 0L) +
+            (if (audioMapFile?.exists() == true) audioMapFile.length() else 0L) +
+            videoFiles.sumOf { if (it.exists()) it.length().coerceAtLeast(0L) else 0L } +
+            audioFiles.sumOf { if (it.exists()) it.length().coerceAtLeast(0L) else 0L }
+        var assembledBase = 0L
+
         var combinedVideo: File? = null
         if (videoFiles.isNotEmpty()) {
             val videoFile = File(workDir, "combined_video.ts")
-            StreamContainerMuxer.concatenateFilesStreaming(videoMapFile, videoFiles, videoFile)
+            val written = StreamContainerMuxer.concatenateFilesStreaming(
+                initFile = videoMapFile,
+                segmentFiles = videoFiles,
+                outputFile = videoFile,
+                onProgress = { processed, _ ->
+                    val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
+                    onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
+                },
+                isCancelled = isCancelled
+            )
+            assembledBase += written
             combinedVideo = videoFile
         }
 
         var combinedAudio: File? = null
         if (audioFiles.isNotEmpty()) {
             val audioFile = File(workDir, "combined_audio.ts")
-            StreamContainerMuxer.concatenateFilesStreaming(audioMapFile, audioFiles, audioFile)
+            StreamContainerMuxer.concatenateFilesStreaming(
+                initFile = audioMapFile,
+                segmentFiles = audioFiles,
+                outputFile = audioFile,
+                onProgress = { processed, _ ->
+                    val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
+                    onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
+                },
+                isCancelled = isCancelled
+            )
             combinedAudio = audioFile
         }
+
+        if (isCancelled()) throw CancellationException("HLS merge cancelled")
 
         val result = when {
             downloadAudioOnlyStream && combinedAudio != null && audioMapFile != null && audioMapFile.exists() -> {
@@ -579,7 +618,13 @@ class HlsMuxer(
             }
             else -> {
                 val inputs = listOfNotNull(combinedVideo, combinedAudio)
-                val outcome = StreamContainerMuxer.remuxTracks(inputs, outputFile, audioOnly = effectiveAudioOnly)
+                val outcome = StreamContainerMuxer.remuxTracks(
+                    inputFiles = inputs,
+                    outputFile = outputFile,
+                    audioOnly = effectiveAudioOnly,
+                    onProgress = onStageProgress,
+                    isCancelled = isCancelled
+                )
                 if (outcome.success && outputFile.exists() && outputFile.length() > 0L) {
                     MuxResult(
                         file = outputFile,
@@ -610,8 +655,10 @@ class HlsMuxer(
                 }
             }
         }
-        combinedVideo?.delete()
-        combinedAudio?.delete()
+        if (result.file.exists() && result.file.length() > 0L) {
+            combinedVideo?.delete()
+            combinedAudio?.delete()
+        }
         return result
     }
 

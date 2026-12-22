@@ -45,8 +45,10 @@ import com.example.data.preferences.ProtectionMode
 import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.SiteProtectionConfig
 import com.example.data.preferences.UdmSettings
+import com.example.download.BulkQueueState
 import com.example.download.DownloadEngine
 import com.example.download.DownloadHelpers
+import com.example.download.DownloadLiveTelemetry
 import com.example.download.DownloadMetadataProbe
 import com.example.download.DownloadRequestOptions
 import com.example.download.DuplicateAction
@@ -95,6 +97,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     val transfers: StateFlow<List<DownloadEntity>> = downloadEngine.downloadsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val totalNetworkSpeedBps: StateFlow<Long> = downloadEngine.totalNetworkSpeedBps
+    val downloadTelemetry: StateFlow<Map<String, DownloadLiveTelemetry>> = downloadEngine.telemetryById
+    val bulkQueueState: StateFlow<BulkQueueState> = downloadEngine.bulkQueueState
 
     val postQueueEvents = downloadEngine.postQueueEvents
 
@@ -161,6 +167,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     // Link Refresh target download ID
     private val _refreshTargetDownloadId = MutableStateFlow<String?>(null)
     val refreshTargetDownloadId: StateFlow<String?> = _refreshTargetDownloadId.asStateFlow()
+
+    private val _refreshTargetFileName = MutableStateFlow<String?>(null)
+    val refreshTargetFileName: StateFlow<String?> = _refreshTargetFileName.asStateFlow()
 
     // Pre-download confirmation modal ("Download file!")
     private val _pendingDownloadPrompt = MutableStateFlow<PendingDownloadPrompt?>(null)
@@ -533,7 +542,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resumeAllPausedDownloads() {
         downloadEngine.resumeAllPaused()
-        showToast("Resuming paused queue")
+        showToast("Resuming eligible downloads...")
     }
 
     fun startQueuedDownloads() {
@@ -571,28 +580,56 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pauseAllDownloads() {
         downloadEngine.pauseAll()
-        showToast("All active downloads paused")
+        showToast("Pausing all downloads...")
     }
 
     fun beginRefreshLinkFlow(item: DownloadEntity) {
+        if (item.status == DownloadStatus.FINISHED) {
+            showToast("Download is already finished")
+            return
+        }
         if (item.pageUrl.isBlank()) {
             showToast("No source page saved for this link")
             return
         }
         _refreshTargetDownloadId.value = item.id
+        _refreshTargetFileName.value = item.fileName
         openUrlInActiveOrNewTab(item.pageUrl, newTab = true)
         _activeMainTab.value = MainNavTab.BROWSER
-        showToast("Play/load media on page to refresh link")
+        showToast("Play/load media on page, then tap Files icon")
     }
 
     fun cancelRefreshLinkFlow() {
         _refreshTargetDownloadId.value = null
+        _refreshTargetFileName.value = null
     }
 
     fun applyRefreshedMedia(media: DetectedMediaItem) {
         val targetId = _refreshTargetDownloadId.value ?: return
-        downloadEngine.refreshUrlAndResume(targetId, media.url, media.headers)
+        val cleanUrl = media.url.trim()
+        if (cleanUrl.isBlank()) {
+            showToast("Invalid refreshed link")
+            return
+        }
+        val activePageUrl = media.pageUrl.ifBlank { getActiveTab().url }
+        val freshCookie = runCatching { android.webkit.CookieManager.getInstance().getCookie(cleanUrl) }.getOrNull().orEmpty()
+        val enrichedHeaders = LinkedHashMap<String, String>(media.headers)
+        if (freshCookie.isNotBlank() && enrichedHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+            enrichedHeaders["Cookie"] = freshCookie
+        }
+        if (activePageUrl.isNotBlank() && enrichedHeaders.keys.none { it.equals("Referer", ignoreCase = true) }) {
+            enrichedHeaders["Referer"] = activePageUrl
+        }
+        downloadEngine.refreshUrlAndResume(
+            id = targetId,
+            newUrl = cleanUrl,
+            newHeaders = enrichedHeaders,
+            isHlsHint = media.isHls,
+            isDashHint = media.isDash,
+            newPageUrl = activePageUrl
+        )
         _refreshTargetDownloadId.value = null
+        _refreshTargetFileName.value = null
         _activeMainTab.value = MainNavTab.TRANSFERS
         showToast("Link refreshed — resuming download")
     }

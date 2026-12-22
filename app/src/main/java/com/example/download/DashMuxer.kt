@@ -76,7 +76,9 @@ class DashMuxer(
         onLiveDetected: suspend () -> Unit = {},
         shouldStopLive: () -> Boolean = { false },
         onProgress: suspend (DashProgress) -> Unit,
-        onMuxing: suspend () -> Unit
+        onMuxing: suspend () -> Unit,
+        onStageProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): DashMuxResult = withContext(Dispatchers.IO) {
         if (!workDir.exists()) workDir.mkdirs()
 
@@ -144,7 +146,9 @@ class DashMuxer(
                 httpClient = httpClient,
                 shouldStopLive = shouldStopLive,
                 onProgress = onProgress,
-                onMuxing = onMuxing
+                onMuxing = onMuxing,
+                onStageProgress = onStageProgress,
+                isCancelled = isCancelled
             )
         }
 
@@ -301,7 +305,9 @@ class DashMuxer(
             audioMime = pickedAudio?.mimeType.orEmpty(),
             audioOnly = effectiveAudioOnly,
             isLiveRecording = false,
-            recordedDurationSec = initialParsed.durationSec
+            recordedDurationSec = initialParsed.durationSec,
+            onStageProgress = onStageProgress,
+            isCancelled = isCancelled
         )
     }
 
@@ -319,7 +325,9 @@ class DashMuxer(
         httpClient: OkHttpClient,
         shouldStopLive: () -> Boolean,
         onProgress: suspend (DashProgress) -> Unit,
-        onMuxing: suspend () -> Unit
+        onMuxing: suspend () -> Unit,
+        onStageProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): DashMuxResult {
         var currentParsed = initialParsed
         var activeMpdUrl = initialParsed.locationUrl.ifBlank { mpdUrl }
@@ -513,7 +521,9 @@ class DashMuxer(
             audioMime = audioMime,
             audioOnly = effectiveAudioOnly,
             isLiveRecording = true,
-            recordedDurationSec = recordedDurationSec
+            recordedDurationSec = recordedDurationSec,
+            onStageProgress = onStageProgress,
+            isCancelled = isCancelled
         )
     }
 
@@ -528,24 +538,52 @@ class DashMuxer(
         audioMime: String,
         audioOnly: Boolean,
         isLiveRecording: Boolean,
-        recordedDurationSec: Double
+        recordedDurationSec: Double,
+        onStageProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
     ): DashMuxResult {
         val isVideoWebm = videoMime.contains("webm", ignoreCase = true)
         val isAudioWebm = audioMime.contains("webm", ignoreCase = true)
+        val totalSegBytes = (if (initVideoFile?.exists() == true) initVideoFile.length() else 0L) +
+            (if (initAudioFile?.exists() == true) initAudioFile.length() else 0L) +
+            videoFiles.sumOf { if (it.exists()) it.length().coerceAtLeast(0L) else 0L } +
+            audioFiles.sumOf { if (it.exists()) it.length().coerceAtLeast(0L) else 0L }
+        var assembledBase = 0L
 
         val combinedVideo = if (videoFiles.isNotEmpty()) {
             val ext = if (isVideoWebm) "webm" else "mp4"
             val out = File(workDir, "combined_video.$ext")
-            StreamContainerMuxer.concatenateFilesStreaming(initVideoFile, videoFiles, out)
+            val written = StreamContainerMuxer.concatenateFilesStreaming(
+                initFile = initVideoFile,
+                segmentFiles = videoFiles,
+                outputFile = out,
+                onProgress = { processed, _ ->
+                    val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
+                    onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
+                },
+                isCancelled = isCancelled
+            )
+            assembledBase += written
             out
         } else null
 
         val combinedAudio = if (audioFiles.isNotEmpty()) {
             val ext = if (isAudioWebm) "webm" else "m4a"
             val out = File(workDir, "combined_audio.$ext")
-            StreamContainerMuxer.concatenateFilesStreaming(initAudioFile, audioFiles, out)
+            StreamContainerMuxer.concatenateFilesStreaming(
+                initFile = initAudioFile,
+                segmentFiles = audioFiles,
+                outputFile = out,
+                onProgress = { processed, _ ->
+                    val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
+                    onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
+                },
+                isCancelled = isCancelled
+            )
             out
         } else null
+
+        if (isCancelled()) throw CancellationException("DASH merge cancelled")
 
         val parent = outputBaseFile.parentFile ?: workDir
         val stem = outputBaseFile.nameWithoutExtension
@@ -561,7 +599,9 @@ class DashMuxer(
                 val muxOutcome = StreamContainerMuxer.remuxTracks(
                     inputFiles = listOf(combinedVideo, combinedAudio),
                     outputFile = dst,
-                    audioOnly = false
+                    audioOnly = false,
+                    onProgress = onStageProgress,
+                    isCancelled = isCancelled
                 )
                 if (!muxOutcome.success || !dst.exists() || dst.length() <= 0L) {
                     throw IllegalStateException(
@@ -598,8 +638,10 @@ class DashMuxer(
             else -> throw IllegalStateException("No DASH media tracks available to finalize.")
         }
 
-        combinedVideo?.delete()
-        combinedAudio?.delete()
+        if (result.file.exists() && result.file.length() > 0L) {
+            combinedVideo?.delete()
+            combinedAudio?.delete()
+        }
         return result
     }
 
@@ -730,8 +772,13 @@ class DashMuxer(
         } catch (ce: CancellationException) {
             runCatching { destTmp.delete() }
             throw ce
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             runCatching { destTmp.delete() }
+            if (parentJob?.isActive == false) throw CancellationException("DASH segment cancelled")
+            val msg = e.message.orEmpty()
+            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space left", ignoreCase = true)) {
+                throw e
+            }
             AttemptOutcome(null, retryable = true)
         } finally {
             cancelHandle?.dispose()

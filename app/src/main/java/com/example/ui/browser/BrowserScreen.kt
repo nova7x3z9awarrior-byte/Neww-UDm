@@ -4,10 +4,9 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
-import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -41,10 +40,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
@@ -52,17 +54,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.browser.AdBlockEngine
 import com.example.browser.BrowserPageError
-import com.example.browser.BrowserProtectionPolicy
 import com.example.browser.DetectedMediaItem
 import com.example.browser.MediaCategory
 import com.example.browser.MediaExtractorEngine
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.local.SavedCredentialEntity
-import com.example.data.preferences.PopupPolicy
 import com.example.data.preferences.ProtectionMode
-import com.example.data.preferences.RedirectProtectionMode
-import com.example.data.preferences.SiteProtectionConfig
 import com.example.data.preferences.UdmSettings
 import com.example.ui.BrowserTab
 import com.example.ui.ShieldsStats
@@ -91,15 +89,23 @@ fun BrowserScreen(
     val p = LocalUdmPalette.current
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+    val clipboardManager = LocalClipboardManager.current
+    val textToolbar = LocalTextToolbar.current
     val addressSuggestions by viewModel.addressSuggestions.collectAsStateWithLifecycle()
     val bookmarkFolders by viewModel.bookmarkFolders.collectAsStateWithLifecycle()
     val protectionStats by viewModel.protectionStats.collectAsStateWithLifecycle()
     val tempAllowGrants by viewModel.tempAllowGrants.collectAsStateWithLifecycle()
+    val refreshTargetFileName by viewModel.refreshTargetFileName.collectAsStateWithLifecycle()
 
     var addressValue by remember(activeTab.id) { mutableStateOf(TextFieldValue(activeTab.url)) }
     var isAddressFocused by remember { mutableStateOf(false) }
     var addressFieldEverFocused by remember { mutableStateOf(false) }
     var hasTypedAddress by remember(activeTab.id) { mutableStateOf(false) }
+    var userPlacedCursor by remember(activeTab.id) { mutableStateOf(false) }
+    var lockFullSelection by remember(activeTab.id) { mutableStateOf(false) }
+    var addressFocusedAtMs by remember(activeTab.id) { mutableLongStateOf(0L) }
+    var addressBarBounds by remember { mutableStateOf(Rect.Zero) }
+    var pendingShowToolbarToken by remember { mutableIntStateOf(0) }
     val addressFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(activeTab.id, activeTab.url, isAddressFocused) {
@@ -111,21 +117,58 @@ fun BrowserScreen(
     LaunchedEffect(isAddressFocused) {
         if (isAddressFocused) {
             addressFieldEverFocused = false
+            addressFocusedAtMs = SystemClock.uptimeMillis()
             if (!hasTypedAddress) {
                 val txt = activeTab.url
-                addressValue = TextFieldValue(txt, selection = TextRange(0, txt.length))
+                lockFullSelection = txt.isNotEmpty()
+                userPlacedCursor = false
+                // Reversed range keeps the entire URL selected while anchoring horizontal scroll at the start.
+                addressValue = TextFieldValue(txt, selection = TextRange(txt.length, 0))
             }
             runCatching { addressFocusRequester.requestFocus() }
             if (!hasTypedAddress && activeTab.url.isNotEmpty()) {
                 delay(40L)
-                if (isAddressFocused && !hasTypedAddress) {
+                if (isAddressFocused && !hasTypedAddress && !userPlacedCursor && lockFullSelection) {
                     val txt = addressValue.text
-                    addressValue = addressValue.copy(selection = TextRange(0, txt.length))
+                    addressValue = addressValue.copy(selection = TextRange(txt.length, 0), composition = null)
                 }
             }
         } else {
             addressFieldEverFocused = false
+            userPlacedCursor = false
+            lockFullSelection = false
+            textToolbar.hide()
         }
+    }
+
+    LaunchedEffect(pendingShowToolbarToken) {
+        if (pendingShowToolbarToken == 0) return@LaunchedEffect
+        delay(260L)
+        if (!isAddressFocused) return@LaunchedEffect
+        showAddressTextToolbar(
+            textToolbar = textToolbar,
+            clipboardManager = clipboardManager,
+            anchorBounds = addressBarBounds,
+            currentTextProvider = { addressValue.text },
+            onPaste = { pasted ->
+                hasTypedAddress = true
+                userPlacedCursor = true
+                lockFullSelection = false
+                addressValue = TextFieldValue(pasted, TextRange(pasted.length))
+                viewModel.refreshAddressSuggestions(pasted)
+            },
+            onCutClear = {
+                hasTypedAddress = true
+                userPlacedCursor = true
+                lockFullSelection = false
+                addressValue = TextFieldValue("")
+                viewModel.refreshAddressSuggestions("")
+            },
+            onSelectAll = {
+                val txt = addressValue.text
+                addressValue = addressValue.copy(selection = TextRange(txt.length, 0), composition = null)
+            }
+        )
     }
 
     var showTabsDrawer by remember { mutableStateOf(false) }
@@ -261,11 +304,14 @@ fun BrowserScreen(
     }
 
     fun dismissAddressEdit() {
+        textToolbar.hide()
         focusManager.clearFocus()
         isAddressFocused = false
         hasTypedAddress = false
+        userPlacedCursor = false
+        lockFullSelection = false
         viewModel.clearAddressSuggestions()
-        addressValue = TextFieldValue(activeTab.url)
+        addressValue = TextFieldValue(activeTab.url, TextRange.Zero)
     }
 
     BackHandler(enabled = fullscreenCustomView != null || isAddressFocused || showTabsDrawer || showMenuDrawer || showFindBar || hasPage || activeTab.pageError != null || tabs.size > 1) {
@@ -303,16 +349,64 @@ fun BrowserScreen(
                 onOpenTabs = { showTabsDrawer = true },
                 onFocusAddress = {
                     hasTypedAddress = false
+                    userPlacedCursor = false
+                    lockFullSelection = activeTab.url.isNotEmpty()
+                    addressFocusedAtMs = SystemClock.uptimeMillis()
                     addressValue = TextFieldValue(
                         text = activeTab.url,
-                        selection = TextRange(0, activeTab.url.length)
+                        selection = TextRange(activeTab.url.length, 0)
                     )
                     isAddressFocused = true
                 },
+                onLongPressAddress = {
+                    hasTypedAddress = false
+                    userPlacedCursor = false
+                    lockFullSelection = activeTab.url.isNotEmpty()
+                    addressFocusedAtMs = SystemClock.uptimeMillis()
+                    addressValue = TextFieldValue(
+                        text = activeTab.url,
+                        selection = TextRange(activeTab.url.length, 0)
+                    )
+                    isAddressFocused = true
+                    if (activeTab.url.isNotEmpty() || clipboardManager.hasText()) {
+                        pendingShowToolbarToken++
+                    }
+                },
+                onAddressBarBoundsChanged = { addressBarBounds = it },
                 onAddressValueChange = { newVal ->
                     if (newVal.text != addressValue.text) {
                         hasTypedAddress = true
+                        userPlacedCursor = true
+                        lockFullSelection = false
+                        textToolbar.hide()
                         viewModel.refreshAddressSuggestions(newVal.text)
+                        addressValue = newVal
+                        return@BrowserTopAddressBar
+                    }
+                    val keepWholeSelected = lockFullSelection &&
+                        !hasTypedAddress &&
+                        !userPlacedCursor &&
+                        newVal.text.isNotEmpty()
+                    if (keepWholeSelected) {
+                        val withinInitialFocusWindow = (SystemClock.uptimeMillis() - addressFocusedAtMs) < 160L
+                        val isPartialSelection = !newVal.selection.collapsed &&
+                            newVal.selection.length < newVal.text.length
+                        val isForwardFullSelection = newVal.selection.start == 0 &&
+                            newVal.selection.end == newVal.text.length
+                        if (isPartialSelection || withinInitialFocusWindow || isForwardFullSelection) {
+                            addressValue = newVal.copy(
+                                selection = TextRange(newVal.text.length, 0),
+                                composition = null
+                            )
+                            if (isPartialSelection) {
+                                pendingShowToolbarToken++
+                            }
+                            return@BrowserTopAddressBar
+                        }
+                        if (newVal.selection.collapsed) {
+                            userPlacedCursor = true
+                            lockFullSelection = false
+                        }
                     }
                     addressValue = newVal
                 },
@@ -320,15 +414,21 @@ fun BrowserScreen(
                     if (focused) {
                         addressFieldEverFocused = true
                     } else if (addressFieldEverFocused && isAddressFocused) {
+                        textToolbar.hide()
                         addressFieldEverFocused = false
                         isAddressFocused = false
                         hasTypedAddress = false
+                        userPlacedCursor = false
+                        lockFullSelection = false
                         viewModel.clearAddressSuggestions()
                         addressValue = TextFieldValue(activeTab.url, TextRange.Zero)
                     }
                 },
                 onClearAddress = {
+                    textToolbar.hide()
                     hasTypedAddress = true
+                    userPlacedCursor = true
+                    lockFullSelection = false
                     addressValue = TextFieldValue("")
                     viewModel.refreshAddressSuggestions("")
                 },
@@ -362,7 +462,10 @@ fun BrowserScreen(
             )
 
             if (refreshTargetDownloadId != null) {
-                BrowserRefreshLinkBanner(onCancel = { viewModel.cancelRefreshLinkFlow() })
+                BrowserRefreshLinkBanner(
+                    targetFileName = refreshTargetFileName,
+                    onCancel = { viewModel.cancelRefreshLinkFlow() }
+                )
             }
 
             TempAllowStatusBanner(
@@ -776,170 +879,34 @@ fun BrowserScreen(
         }
     }
 
-    longPressTarget?.let { target ->
-        fun cleanActionUrl(raw: String): String {
-            val unwrapped = viewModel.adBlockEngine.unwrapSearchClickUrl(raw) ?: raw
-            val enabledLists = viewModel.adBlockEngine.enabledSet(settings.filterLists)
-            return if (settings.adBlocking && !activeTab.disableAdblockOnSite) {
-                viewModel.adBlockEngine.stripTrackingParams(unwrapped, enabledLists)
-            } else {
-                unwrapped
-            }
-        }
-
-        BrowserLinkContextSheet(
-            target = target,
-            onDismiss = { longPressTarget = null },
-            onOpenInNewTab = { rawUrl ->
-                val resolved = cleanActionUrl(rawUrl)
-                if (viewModel.adBlockEngine.isSearchEngineHost(activeTab.url)) {
-                    viewModel.markSearchTransitionGrace(activeTab.id, 10_000L)
-                }
-                viewModel.addBrowserTab(resolved, incognito = activeTab.incognito, switchToTab = true)
-            },
-            onOpenInBackgroundTab = { rawUrl ->
-                val resolved = cleanActionUrl(rawUrl)
-                viewModel.addBrowserTab(resolved, incognito = activeTab.incognito, switchToTab = false)
-            },
-            onCopyLink = { rawUrl ->
-                val resolved = cleanActionUrl(rawUrl)
-                copyToClipboard(context, resolved)
-                viewModel.showToast("Link copied")
-            },
-            onDownloadLink = { rawUrl ->
-                val resolved = cleanActionUrl(rawUrl)
-                val cookie = runCatching { CookieManager.getInstance().getCookie(resolved) }.getOrNull().orEmpty()
-                val ua = if (activeTab.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
-                val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
-                    buildMap {
-                        if (activeTab.url.isNotBlank()) put("Referer", activeTab.url)
-                        if (cookie.isNotBlank()) put("Cookie", cookie)
-                        put("User-Agent", ua)
-                    },
-                    fallbackReferer = activeTab.url
-                )
-                val fileName = URLUtil.guessFileName(resolved, null, null)
-                viewModel.openDownloadPrompt(
-                    url = resolved,
-                    fileName = fileName,
-                    pageUrl = activeTab.url,
-                    headers = headers
-                )
-            },
-            onShareLink = { rawUrl ->
-                val resolved = cleanActionUrl(rawUrl)
-                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_TEXT, resolved)
-                }
-                runCatching {
-                    context.startActivity(Intent.createChooser(sendIntent, "Share link"))
-                }
-            }
-        )
-    }
-
-    if (showFilesDialog) {
-        DetectedFilesDialog(
-            detectedItems = detectedMedia,
-            settings = settings,
-            isRefreshLinkMode = refreshTargetDownloadId != null,
-            currentPageUrl = activeTab.url,
-            initialCategoryOverride = filesDialogCategoryOverride,
-            onDismiss = { showFilesDialog = false },
-            onDownload = { media ->
-                showFilesDialog = false
-                if (refreshTargetDownloadId != null) {
-                    viewModel.applyRefreshedMedia(media)
-                } else {
-                    viewModel.openDownloadPrompt(
-                        url = media.url,
-                        fileName = media.name,
-                        pageUrl = media.pageUrl,
-                        headers = media.headers,
-                        isHls = media.isHls,
-                        knownSizeBytes = media.sizeBytes
-                    )
-                }
-            }
-        )
-    }
-
-    if (showHistoryDialog) {
-        BrowserHistoryDialog(
-            history = history,
-            viewModel = viewModel,
-            onDismiss = { showHistoryDialog = false },
-            onLongPressEntry = { selectedHistoryMenuEntry = it }
-        )
-    }
-
-    selectedHistoryMenuEntry?.let { entry ->
-        BrowserHistoryItemMenuDialog(
-            entry = entry,
-            activeTabIncognito = activeTab.incognito,
-            viewModel = viewModel,
-            onDismiss = { selectedHistoryMenuEntry = null },
-            onCloseHistoryModal = { showHistoryDialog = false }
-        )
-    }
-
-    if (showPasswordDialog) {
-        BrowserPasswordManagerDialog(
-            activeTabUrl = activeTab.url,
-            credentials = credentials,
-            viewModel = viewModel,
-            onDismiss = { showPasswordDialog = false }
-        )
-    }
-
-    if (showSiteShieldSheet) {
-        val siteHost = BrowserProtectionPolicy.normalizeHost(activeTab.url)
-        BrowserSiteProtectionSheet(
-            tabId = activeTab.id,
-            host = siteHost,
-            globalMode = settings.protectionMode,
-            effective = effectiveSite,
-            statsSnapshot = protectionStats,
-            tempAllowRemainingSec = tempAllowRemainingSec,
-            globalAdBlockingEnabled = settings.adBlocking,
-            globalPopupBlockingEnabled = settings.protectionMode != ProtectionMode.DISABLED &&
-                settings.blockPopups && settings.popupPolicy != PopupPolicy.ALWAYS_ALLOW,
-            globalRedirectBlockingEnabled = settings.redirectProtectionMode != RedirectProtectionMode.DISABLED,
-            onGrantTempAllow = { viewModel.grantTemporaryAllow(activeTab.id, activeTab.url) },
-            onRevokeTempAllow = { viewModel.revokeTemporaryAllow(activeTab.id) },
-            onUpdateSiteConfig = { ad, tracker, cosmetic, popup, redirect, cookies ->
-                viewModel.updateSiteProtectionConfig(siteHost) { cur: SiteProtectionConfig ->
-                    cur.copy(
-                        adBlocking = ad ?: cur.adBlocking,
-                        trackerBlocking = tracker ?: cur.trackerBlocking,
-                        cosmeticFiltering = cosmetic ?: cur.cosmeticFiltering,
-                        popupBlocking = popup ?: cur.popupBlocking,
-                        redirectBlocking = redirect ?: cur.redirectBlocking,
-                        thirdPartyCookies = cookies ?: cur.thirdPartyCookies
-                    )
-                }
-            },
-            onResetSiteDefaults = { viewModel.resetSiteProtection(siteHost, activeTab.id) },
-            onDismiss = { showSiteShieldSheet = false }
-        )
-    }
-
-    if (showBookmarkManager) {
-        BrowserBookmarkManagerDialog(
-            bookmarks = bookmarks,
-            folders = bookmarkFolders,
-            activePageTitle = if (hasPage) activeTab.title else "",
-            activePageUrl = if (hasPage) activeTab.url else "",
-            onOpenUrl = { url -> viewModel.openUrlInActiveOrNewTab(url) },
-            onSaveBookmark = { id, title, url, folderId ->
-                viewModel.saveOrUpdateBookmark(id, title, url, folderId)
-            },
-            onDeleteBookmark = { id -> viewModel.deleteBookmark(id) },
-            onCreateFolder = { name -> viewModel.createBookmarkFolder(name) },
-            onRenameFolder = { id, name -> viewModel.renameBookmarkFolder(id, name) },
-            onDeleteFolder = { id -> viewModel.deleteBookmarkFolder(id) },
-            onDismiss = { showBookmarkManager = false }
-        )
-    }
+    BrowserScreenModals(
+        activeTab = activeTab,
+        hasPage = hasPage,
+        settings = settings,
+        viewModel = viewModel,
+        detectedMedia = detectedMedia,
+        bookmarks = bookmarks,
+        bookmarkFolders = bookmarkFolders,
+        history = history,
+        credentials = credentials,
+        effectiveSite = effectiveSite,
+        protectionStats = protectionStats,
+        tempAllowRemainingSec = tempAllowRemainingSec,
+        refreshTargetDownloadId = refreshTargetDownloadId,
+        longPressTarget = longPressTarget,
+        onDismissLongPress = { longPressTarget = null },
+        showFilesDialog = showFilesDialog,
+        filesDialogCategoryOverride = filesDialogCategoryOverride,
+        onDismissFilesDialog = { showFilesDialog = false },
+        showHistoryDialog = showHistoryDialog,
+        onDismissHistoryDialog = { showHistoryDialog = false },
+        selectedHistoryMenuEntry = selectedHistoryMenuEntry,
+        onSelectHistoryMenuEntry = { selectedHistoryMenuEntry = it },
+        showPasswordDialog = showPasswordDialog,
+        onDismissPasswordDialog = { showPasswordDialog = false },
+        showSiteShieldSheet = showSiteShieldSheet,
+        onDismissSiteShieldSheet = { showSiteShieldSheet = false },
+        showBookmarkManager = showBookmarkManager,
+        onDismissBookmarkManager = { showBookmarkManager = false }
+    )
 }

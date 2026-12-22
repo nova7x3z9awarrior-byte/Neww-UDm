@@ -2,9 +2,11 @@ package com.example.ui.browser
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,8 +53,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -69,6 +74,7 @@ import com.example.ui.components.HairlineDivider
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun BrowserTopAddressBar(
     activeTab: BrowserTab,
@@ -82,6 +88,8 @@ internal fun BrowserTopAddressBar(
     addressFocusRequester: FocusRequester,
     onOpenTabs: () -> Unit,
     onFocusAddress: () -> Unit,
+    onLongPressAddress: () -> Unit = onFocusAddress,
+    onAddressBarBoundsChanged: (Rect) -> Unit = {},
     onAddressValueChange: (TextFieldValue) -> Unit,
     onAddressFocusChanged: (Boolean) -> Unit,
     onClearAddress: () -> Unit,
@@ -138,44 +146,42 @@ internal fun BrowserTopAddressBar(
             }
         }
 
-        BentoCard(
-            shape = CircleShape,
-            backgroundColor = p.surface,
-            borderColor = if (isAddressFocused) p.accent else p.borderSubtle,
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .height(40.dp)
+                .height(48.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Row(
+            BentoCard(
+                shape = CircleShape,
+                backgroundColor = p.surface,
+                borderColor = if (isAddressFocused) p.accent else p.borderSubtle,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = 10.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .fillMaxWidth()
+                    .height(40.dp)
+                    .onGloballyPositioned { onAddressBarBoundsChanged(it.boundsInRoot()) }
             ) {
-                if (hasPage || isAddressFocused) {
-                    val statusTint = when {
-                        hasError -> p.danger
-                        hasActiveTempAllow -> p.accent
-                        isHttpsPage -> Color(0xFF4ADE80)
-                        isAddressFocused -> p.accent
-                        else -> p.textSecondary
-                    }
-                    val statusIcon = when {
-                        hasActiveTempAllow -> Icons.Rounded.Shield
-                        isHttpsPage -> Icons.Rounded.Lock
-                        hasPage -> Icons.Rounded.Language
-                        else -> Icons.Rounded.Search
-                    }
-                    val statusMod = if (hasPage && !isAddressFocused) {
-                        Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(CircleShape)
-                            .clickable(onClick = onOpenSiteShield)
-                            .padding(2.dp)
-                            .testTag("browser_site_shield_btn")
-                    } else Modifier
-                    Box(modifier = statusMod, contentAlignment = Alignment.Center) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 12.dp, end = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hasPage || isAddressFocused) {
+                        val statusTint = when {
+                            hasError -> p.danger
+                            hasActiveTempAllow -> p.accent
+                            isHttpsPage -> Color(0xFF22C55E)
+                            isAddressFocused -> p.accent
+                            else -> p.textSecondary
+                        }
+                        val statusIcon = when {
+                            hasActiveTempAllow -> Icons.Rounded.Shield
+                            isHttpsPage -> Icons.Rounded.Lock
+                            hasPage -> Icons.Rounded.Language
+                            else -> Icons.Rounded.Search
+                        }
                         Icon(
                             imageVector = statusIcon,
                             contentDescription = if (hasPage) "Site protection and security" else null,
@@ -183,74 +189,67 @@ internal fun BrowserTopAddressBar(
                             modifier = Modifier.size(16.dp)
                         )
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .then(
-                            if (!isAddressFocused) {
-                                Modifier.clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onClick = onFocusAddress
-                                )
-                            } else {
-                                Modifier
-                            }
-                        ),
-                    contentAlignment = Alignment.CenterStart
-                ) {
-                    if (!isAddressFocused) {
-                        Text(
-                            text = if (hasPage) activeTab.url else "Search",
-                            color = if (hasPage) p.textPrimary else p.textSecondary,
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("browser_address_input")
-                        )
-                    } else {
-                        if (addressValue.text.isEmpty()) {
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .then(
+                                if (!isAddressFocused) {
+                                    Modifier.combinedClickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = onFocusAddress,
+                                        onLongClick = onLongPressAddress
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            ),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (!isAddressFocused) {
                             Text(
-                                text = "Search with $searchEngineName or type address",
-                                color = p.textSecondary,
+                                text = if (hasPage) activeTab.url else "Search",
+                                color = if (hasPage) p.textPrimary else p.textSecondary,
                                 fontSize = 14.sp,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("browser_address_input")
+                            )
+                        } else {
+                            if (addressValue.text.isEmpty()) {
+                                Text(
+                                    text = "Search with $searchEngineName or type address",
+                                    color = p.textSecondary,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            BasicTextField(
+                                value = addressValue,
+                                onValueChange = onAddressValueChange,
+                                singleLine = true,
+                                textStyle = TextStyle(color = p.textPrimary, fontSize = 14.sp),
+                                cursorBrush = if (isAllSelected) SolidColor(Color.Transparent) else SolidColor(p.accent),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(
+                                    onGo = { onSubmitAddress(addressValue.text.trim()) }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(addressFocusRequester)
+                                    .onFocusChanged { onAddressFocusChanged(it.isFocused) }
+                                    .testTag("browser_address_input")
                             )
                         }
-                        BasicTextField(
-                            value = addressValue,
-                            onValueChange = onAddressValueChange,
-                            singleLine = true,
-                            textStyle = TextStyle(color = p.textPrimary, fontSize = 14.sp),
-                            cursorBrush = if (isAllSelected) SolidColor(Color.Transparent) else SolidColor(p.accent),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                            keyboardActions = KeyboardActions(
-                                onGo = { onSubmitAddress(addressValue.text.trim()) }
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(addressFocusRequester)
-                                .onFocusChanged { onAddressFocusChanged(it.isFocused) }
-                                .testTag("browser_address_input")
-                        )
                     }
-                }
 
-                if (isAddressFocused) {
-                    if (addressValue.text.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onClearAddress),
-                            contentAlignment = Alignment.Center
-                        ) {
+                    if (isAddressFocused) {
+                        if (addressValue.text.isNotEmpty()) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Clear address",
@@ -258,42 +257,64 @@ internal fun BrowserTopAddressBar(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
-                    }
-                } else if (hasPage && (activeTab.isLoading || isPullRefreshing)) {
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onStopLoading)
-                            .testTag("browser_stop_btn"),
-                        contentAlignment = Alignment.Center
-                    ) {
+                    } else if (hasPage && (activeTab.isLoading || isPullRefreshing)) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Stop loading",
                             tint = p.accent,
                             modifier = Modifier.size(18.dp)
                         )
-                    }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable(onClick = onRefreshPage)
-                            .testTag("browser_refresh_btn"),
-                        contentAlignment = Alignment.Center
-                    ) {
+                    } else {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Refresh page",
                             tint = p.textSecondary,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
+            }
+
+            if (hasPage && !isAddressFocused) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .size(width = 40.dp, height = 48.dp)
+                        .minimumInteractiveComponentSize()
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenSiteShield)
+                        .testTag("browser_site_shield_btn")
+                )
+            }
+            if (isAddressFocused) {
+                if (addressValue.text.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onClearAddress)
+                            .testTag("browser_clear_address_btn")
+                    )
+                }
+            } else if (hasPage && (activeTab.isLoading || isPullRefreshing)) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onStopLoading)
+                        .testTag("browser_stop_btn")
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onRefreshPage)
+                        .testTag("browser_refresh_btn")
+                )
             }
         }
 
@@ -360,8 +381,16 @@ internal fun BrowserTopAddressBar(
 }
 
 @Composable
-internal fun BrowserRefreshLinkBanner(onCancel: () -> Unit) {
+internal fun BrowserRefreshLinkBanner(
+    targetFileName: String? = null,
+    onCancel: () -> Unit
+) {
     val p = LocalUdmPalette.current
+    val bannerText = if (!targetFileName.isNullOrBlank()) {
+        "Refresh Link: $targetFileName — play media, then tap Files"
+    } else {
+        "Refresh Link Mode: Play media, then tap Files icon"
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -372,10 +401,12 @@ internal fun BrowserRefreshLinkBanner(onCancel: () -> Unit) {
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(
-            text = "Refresh Link Mode: Play media, then tap Files icon",
+            text = bannerText,
             color = p.accent,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
         Text(
