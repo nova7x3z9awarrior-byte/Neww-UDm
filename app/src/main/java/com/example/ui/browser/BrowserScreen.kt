@@ -21,11 +21,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
-import androidx.compose.material3.pulltorefresh.pullToRefresh
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.Surface
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -186,7 +197,8 @@ fun BrowserScreen(
     var fullscreenCustomView by remember { mutableStateOf<View?>(null) }
     var fullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     var isPullRefreshing by remember { mutableStateOf(false) }
-    var webScrollY by remember(activeTab.id) { mutableIntStateOf(activeTab.scrollY) }
+    var pullOffsetPx by remember(activeTab.id) { mutableFloatStateOf(0f) }
+    var pullReady by remember(activeTab.id) { mutableStateOf(false) }
     var longPressTarget by remember { mutableStateOf<BrowserLongPressTarget?>(null) }
     var selectedHistoryMenuEntry by remember { mutableStateOf<HistoryEntity?>(null) }
 
@@ -218,9 +230,19 @@ fun BrowserScreen(
 
     LaunchedEffect(activeTab.id) {
         isPullRefreshing = false
+        pullOffsetPx = 0f
+        pullReady = false
         showFindBar = false
         findQuery = ""
         findMatchSummary = "0/0"
+    }
+
+    LaunchedEffect(activeTab.pageError) {
+        if (activeTab.pageError != null) {
+            isPullRefreshing = false
+            pullOffsetPx = 0f
+            pullReady = false
+        }
     }
 
     LaunchedEffect(activeTab.id, showFindBar, findQuery.isNotBlank(), hasPage, activeTab.pageError) {
@@ -247,10 +269,15 @@ fun BrowserScreen(
         }
     }
 
-    LaunchedEffect(isPullRefreshing) {
+    LaunchedEffect(isPullRefreshing, activeTab.isLoading) {
         if (isPullRefreshing) {
-            delay(8000L)
-            isPullRefreshing = false
+            if (!activeTab.isLoading) {
+                delay(600L)
+                if (!activeTab.isLoading) isPullRefreshing = false
+            } else {
+                delay(10_000L)
+                isPullRefreshing = false
+            }
         }
     }
 
@@ -441,6 +468,8 @@ fun BrowserScreen(
                 onStopLoading = {
                     viewModel.getWebView(activeTab.id)?.stopLoading()
                     isPullRefreshing = false
+                    pullOffsetPx = 0f
+                    pullReady = false
                     viewModel.updateTab(activeTab.id) { it.copy(isLoading = false, loadProgress = 0) }
                 },
                 onRefreshPage = {
@@ -561,33 +590,30 @@ fun BrowserScreen(
                         onTapBlank = { if (isAddressFocused) dismissAddressEdit() }
                     )
                 } else {
-                    val ptrState = rememberPullToRefreshState()
+                    val density = LocalDensity.current
+                    val triggerThresholdPx = remember(density) { with(density) { 96.dp.toPx() } }
+                    val restingRefreshOffsetPx = remember(density) { with(density) { 64.dp.toPx() } }
+                    val hiddenOffsetPx = remember(density) { with(density) { (-52).dp.toPx() } }
                     val ptrEnabled = settings.pullToRefresh &&
                         hasPage &&
                         pageError == null &&
-                        webScrollY <= 2 &&
                         !activeTab.isLoading &&
                         !isPullRefreshing
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pullToRefresh(
-                                isRefreshing = isPullRefreshing,
-                                state = ptrState,
-                                enabled = ptrEnabled,
-                                onRefresh = {
-                                    if (!isPullRefreshing && !activeTab.isLoading) {
-                                        isPullRefreshing = true
-                                        viewModel.markUserInitiatedHistoryNav(activeTab.id)
-                                        viewModel.updateTab(activeTab.id) {
-                                            it.copy(isLoading = true, loadProgress = 10, slowLoading = false, pageError = null)
-                                        }
-                                        viewModel.getWebView(activeTab.id)?.reload()
-                                    }
-                                }
-                            )
-                    ) {
+                    val indicatorTargetY = when {
+                        isPullRefreshing -> restingRefreshOffsetPx
+                        pullOffsetPx > 0f -> (pullOffsetPx * 0.78f).coerceAtMost(with(density) { 104.dp.toPx() })
+                        else -> hiddenOffsetPx
+                    }
+                    val animatedIndicatorY by animateFloatAsState(
+                        targetValue = indicatorTargetY,
+                        animationSpec = tween(durationMillis = if (pullOffsetPx > 0f && !isPullRefreshing) 0 else 180),
+                        label = "ptrIndicatorOffset"
+                    )
+                    val pullFraction = (pullOffsetPx / triggerThresholdPx).coerceIn(0f, 1f)
+                    val showIndicator = isPullRefreshing || pullOffsetPx > 4f || animatedIndicatorY > hiddenOffsetPx + 2f
+
+                    Box(modifier = Modifier.fillMaxSize()) {
                         if (hasPage && pageError !is BrowserPageError.RendererCrash) {
                             key(activeTab.id) {
                                 UdmWebViewContainer(
@@ -618,15 +644,33 @@ fun BrowserScreen(
                                     },
                                     onLoadFinished = {
                                         isPullRefreshing = false
+                                        pullOffsetPx = 0f
+                                        pullReady = false
                                         if (showFindBar && findQuery.isNotBlank()) {
                                             viewModel.getWebView(activeTab.id)?.findAllAsync(findQuery)
                                         }
                                     },
                                     onLongPressTarget = { target -> longPressTarget = target },
-                                    onScrollYChanged = { y -> webScrollY = y },
                                     onFindDomChanged = {
                                         if (showFindBar && findQuery.isNotBlank()) {
                                             findDomRevision += 1
+                                        }
+                                    },
+                                    isPullToRefreshEnabled = { ptrEnabled },
+                                    onPullStateChanged = { offsetPx, ready ->
+                                        pullOffsetPx = offsetPx
+                                        pullReady = ready
+                                    },
+                                    onPullRefreshTriggered = {
+                                        if (!isPullRefreshing && !activeTab.isLoading && hasPage && pageError == null) {
+                                            pullOffsetPx = 0f
+                                            pullReady = false
+                                            isPullRefreshing = true
+                                            viewModel.markUserInitiatedHistoryNav(activeTab.id)
+                                            viewModel.updateTab(activeTab.id) {
+                                                it.copy(isLoading = true, loadProgress = 10, slowLoading = false, pageError = null)
+                                            }
+                                            viewModel.getWebView(activeTab.id)?.reload()
                                         }
                                     }
                                 )
@@ -659,11 +703,46 @@ fun BrowserScreen(
                             )
                         }
 
-                        PullToRefreshDefaults.Indicator(
-                            state = ptrState,
-                            isRefreshing = isPullRefreshing,
-                            modifier = Modifier.align(Alignment.TopCenter)
-                        )
+                        if (showIndicator) {
+                            Surface(
+                                shape = CircleShape,
+                                color = p.surface2,
+                                border = BorderStroke(
+                                    width = if (pullReady || isPullRefreshing) 1.5.dp else 1.dp,
+                                    color = if (pullReady || isPullRefreshing) p.accent else p.borderStrong
+                                ),
+                                shadowElevation = 6.dp,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .offset { IntOffset(0, animatedIndicatorY.roundToInt()) }
+                                    .size(40.dp)
+                                    .alpha(if (isPullRefreshing) 1f else (0.35f + 0.65f * pullFraction))
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    if (isPullRefreshing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            color = p.accent,
+                                            strokeWidth = 2.2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = if (pullReady) "Release to refresh" else "Pull to refresh",
+                                            tint = if (pullReady) p.accent else p.textSecondary,
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .graphicsLayer {
+                                                    rotationZ = pullFraction * 270f
+                                                    val s = 0.85f + (0.15f * pullFraction)
+                                                    scaleX = s
+                                                    scaleY = s
+                                                }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     var edgeDrag by remember { mutableFloatStateOf(0f) }
@@ -817,7 +896,21 @@ fun BrowserScreen(
                 (context as? Activity)?.finish()
             },
             effectiveSiteProtection = effectiveSite,
-            onOpenSiteShields = { showSiteShieldSheet = true }
+            onOpenSiteShields = { showSiteShieldSheet = true },
+            bookmarks = bookmarks,
+            bookmarkFolders = bookmarkFolders,
+            onOpenBookmarkUrl = { url -> viewModel.openUrlInActiveOrNewTab(url) },
+            onOpenBookmarkInNewTab = { url -> viewModel.addBrowserTab(url, incognito = activeTab.incognito, switchToTab = true) },
+            onOpenBookmarkInBackgroundTab = { url -> viewModel.addBrowserTab(url, incognito = activeTab.incognito, switchToTab = false) },
+            onOpenBookmarkInIncognitoTab = { url -> viewModel.addBrowserTab(url, incognito = true, switchToTab = true) },
+            onCopyBookmarkLink = { url ->
+                copyToClipboard(context, url)
+                viewModel.showToast("Link copied")
+            },
+            onSaveBookmark = { id, title, url, folderId ->
+                viewModel.saveOrUpdateBookmark(id, title, url, folderId)
+            },
+            onDeleteBookmark = { id -> viewModel.deleteBookmark(id) }
         )
 
         LaunchedEffect(activeTab.id) {

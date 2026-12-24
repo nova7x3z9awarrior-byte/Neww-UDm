@@ -70,6 +70,7 @@ class DownloadEngine(
     private val dashMuxer = DashMuxer(clientProvider)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val cancellingIds = ConcurrentHashMap.newKeySet<String>()
+    private val refreshingIds = ConcurrentHashMap.newKeySet<String>()
     private val downloadLocks = ConcurrentHashMap<String, Mutex>()
     private val autoPausedForNetwork = ConcurrentHashMap.newKeySet<String>()
     private val liveStopFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -724,6 +725,7 @@ class DownloadEngine(
                 return
             }
             if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED || item.status == DownloadStatus.MUXING) {
+                progressTracker.markPausing(id, item.downloadedBytes, item.totalBytes)
                 val msg = if (item.status == DownloadStatus.MUXING) "Merge paused — tap Resume" else ""
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED, msg)
                 cancelAndJoinJob(id)
@@ -776,6 +778,7 @@ class DownloadEngine(
                 if (activeLiveIds.contains(id)) {
                     liveStopFlags.getOrPut(id) { AtomicBoolean(false) }.set(true)
                 }
+                progressTracker.markPausing(id, item.downloadedBytes, item.totalBytes)
                 val pauseMsg = if (item.status == DownloadStatus.MUXING) "Merge paused — tap Resume" else ""
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED, pauseMsg)
                 FfmpegMediaEngine.cancelSession(id)
@@ -894,10 +897,15 @@ class DownloadEngine(
 
     fun resumeDownload(id: String) {
         scope.launch {
-            if (id in cancellingIds) return@launch
+            if (id in cancellingIds || id in refreshingIds) return@launch
             val item = downloadDao.getById(id) ?: return@launch
             if (item.status == DownloadStatus.FINISHED) return@launch
-            if (activeJobs[id]?.isActive == true && item.status == DownloadStatus.DOWNLOADING) return@launch
+            if (activeJobs[id]?.isActive == true && (
+                    item.status == DownloadStatus.DOWNLOADING ||
+                        item.status == DownloadStatus.QUEUED ||
+                        item.status == DownloadStatus.MUXING
+                    )
+            ) return@launch
             autoPausedForNetwork.remove(id)
             downloadDao.updateStatus(id, DownloadStatus.QUEUED, "")
             scheduleNextFromQueue()
@@ -965,6 +973,239 @@ class DownloadEngine(
         }
     }
 
+    private fun hasSavedWorkingFiles(id: String): Boolean {
+        val singlePart = File(activeDir, "$id.part")
+        if (singlePart.exists() && singlePart.length() > 0L) return true
+        val partsDir = DownloadPartStore.partsDirFor(activeDir, id)
+        if (partsDir.exists() && partsDir.listFiles()?.any { it.isFile && it.name.endsWith(".bin") && it.length() > 0L } == true) {
+            return true
+        }
+        val hlsDir = File(activeDir, "hls_$id")
+        if (hlsDir.exists() && hlsDir.listFiles()?.isNotEmpty() == true) return true
+        val dashDir = File(activeDir, "dash_$id")
+        if (dashDir.exists() && dashDir.listFiles()?.isNotEmpty() == true) return true
+        return false
+    }
+
+    private fun computeSavedHttpBytes(id: String, fallbackDbBytes: Long): Long {
+        val singlePart = File(activeDir, "$id.part")
+        val singleBytes = if (singlePart.exists()) singlePart.length().coerceAtLeast(0L) else 0L
+        val partsDir = DownloadPartStore.partsDirFor(activeDir, id)
+        val partBytes = if (partsDir.exists()) {
+            partsDir.listFiles()?.filter { it.isFile && it.name.endsWith(".bin") }?.sumOf { it.length().coerceAtLeast(0L) } ?: 0L
+        } else 0L
+        return maxOf(singleBytes, partBytes, fallbackDbBytes.coerceAtLeast(0L))
+    }
+
+    private fun isDistinctResourceFileName(existingName: String, candidateName: String?): Boolean {
+        val cand = candidateName?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        val orig = existingName.trim().takeIf { it.isNotBlank() } ?: return false
+        val cleanOrig = sanitizeFileName(orig).lowercase()
+        val cleanCand = sanitizeFileName(cand).lowercase()
+        if (cleanOrig == cleanCand) return false
+        if (cleanOrig.startsWith("download_") || cleanCand.startsWith("download_")) return false
+        if (cleanOrig.startsWith("stream_") || cleanCand.startsWith("stream_")) return false
+        if (com.example.browser.MediaExtractorEngine.isGenericOrRandomFileName(cleanOrig) ||
+            com.example.browser.MediaExtractorEngine.isGenericOrRandomFileName(cleanCand)
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun isPermanentHttpErrorMessage(msg: String): Boolean =
+        msg.contains("Link expired", ignoreCase = true) ||
+            msg.contains("HTTP 401", ignoreCase = true) ||
+            msg.contains("HTTP 403", ignoreCase = true) ||
+            msg.contains("HTTP 404", ignoreCase = true) ||
+            msg.contains("HTTP 410", ignoreCase = true) ||
+            msg.contains("File not found", ignoreCase = true)
+
+    suspend fun refreshUrlAndResumeResult(
+        id: String,
+        newUrl: String,
+        newHeaders: Map<String, String>,
+        isHlsHint: Boolean? = null,
+        isDashHint: Boolean? = null,
+        newPageUrl: String? = null,
+        allowRestartOnMismatch: Boolean = false,
+        suggestedFileName: String? = null
+    ): RefreshLinkResult {
+        val cleanNewUrl = newUrl.trim()
+        if (cleanNewUrl.isBlank() || !DownloadHelpers.isSupportedDownloadUrl(cleanNewUrl)) {
+            return RefreshLinkResult.InvalidUrl("Invalid refreshed download link.")
+        }
+        if (!refreshingIds.add(id)) {
+            return RefreshLinkResult.AlreadyRefreshing(id)
+        }
+        return try {
+            withContext(Dispatchers.IO) {
+                val initial = downloadDao.getById(id)
+                    ?: return@withContext RefreshLinkResult.MissingOrFinished(id, "Download entry no longer exists.")
+                if (initial.status == DownloadStatus.FINISHED) {
+                    return@withContext RefreshLinkResult.MissingOrFinished(id, "Download is already finished.")
+                }
+
+                autoPausedForNetwork.remove(id)
+                cancelAndJoinJob(id)
+                var shouldSchedule = false
+                var outcome: RefreshLinkResult = RefreshLinkResult.Accepted(id, restartedFromScratch = false)
+
+                lockFor(id).withLock {
+                    val existing = downloadDao.getById(id) ?: run {
+                        outcome = RefreshLinkResult.MissingOrFinished(id, "Download entry no longer exists.")
+                        return@withLock
+                    }
+                    if (existing.status == DownloadStatus.FINISHED) {
+                        outcome = RefreshLinkResult.MissingOrFinished(id, "Download is already finished.")
+                        return@withLock
+                    }
+
+                    val lowerUrl = cleanNewUrl.lowercase()
+                    val lowerPath = lowerUrl.substringBefore('?').substringBefore('#')
+                    val newIsDash = (isDashHint == true) ||
+                        lowerPath.endsWith(".mpd") ||
+                        lowerUrl.contains("format=mpd") ||
+                        lowerUrl.contains("application/dash+xml")
+                    val oldIsDash = isDashItem(existing)
+                    val newIsHls = (isHlsHint == true) ||
+                        lowerPath.endsWith(".m3u8") ||
+                        lowerUrl.contains("format=m3u8") ||
+                        lowerUrl.contains("mpegurl")
+                    val explicitDirectFile = isHlsHint == false && isDashHint == false &&
+                        (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".mkv") || lowerPath.endsWith(".webm") ||
+                            lowerPath.endsWith(".mp3") || lowerPath.endsWith(".m4a") || lowerPath.endsWith(".zip") ||
+                            lowerPath.endsWith(".apk") || lowerPath.endsWith(".pdf"))
+                    val isStream = when {
+                        newIsDash || newIsHls -> true
+                        explicitDirectFile -> false
+                        else -> existing.isHls &&
+                            !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".mkv") && !lowerPath.endsWith(".webm")
+                    }
+                    val mime = when {
+                        newIsDash -> "application/dash+xml"
+                        newIsHls -> "application/vnd.apple.mpegurl"
+                        else -> existing.mimeType.takeIf { it.isNotBlank() && !it.contains("dash+xml") && !it.contains("mpegurl") }
+                            ?: guessMimeType(inferFileName(cleanNewUrl, isStream))
+                    }
+                    // Merge previous headers beneath fresh headers so auth/cookies/tokens update without losing required Referer/UA.
+                    val mergedHeaders = LinkedHashMap<String, String>()
+                    decodeHeaders(existing.headersJson).forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
+                    }
+                    DownloadNetworkProber.sanitizeHeaders(newHeaders).forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
+                    }
+                    val resolvedPageUrl = newPageUrl?.trim().orEmpty().ifBlank { existing.pageUrl }
+                    val streamTypeChanged = existing.isHls != isStream ||
+                        (oldIsDash != newIsDash && (newIsDash || newIsHls))
+
+                    val isDirectHttp = !isStream && !FfmpegMediaEngine.isFfmpegProtocolUrl(cleanNewUrl)
+                    val savedBytes = if (isDirectHttp) computeSavedHttpBytes(id, existing.downloadedBytes) else existing.downloadedBytes.coerceAtLeast(0L)
+                    val hasSavedProgress = savedBytes > 0L || hasSavedWorkingFiles(id)
+
+                    if (isDirectHttp && !streamTypeChanged && hasSavedProgress && !allowRestartOnMismatch) {
+                        val httpClient = buildClient(existing.proxyHost, existing.proxyPort)
+                        val probe = DownloadNetworkProber.probeServer(
+                            url = cleanNewUrl,
+                            headers = mergedHeaders,
+                            httpClient = httpClient,
+                            parentJob = coroutineContext[Job]
+                        )
+                        if (probe.probeFailed) {
+                            val errMsg = when (probe.httpCode) {
+                                401, 403, 410 -> "Refreshed link rejected (HTTP ${probe.httpCode}). Existing data preserved."
+                                404 -> "Refreshed link not found (HTTP 404). Existing data preserved."
+                                in 1..999 -> "Could not verify refreshed link (HTTP ${probe.httpCode}). Existing data preserved."
+                                else -> "Could not connect to verify refreshed link. Existing data preserved."
+                            }
+                            outcome = RefreshLinkResult.Failed(id, errMsg)
+                            return@withLock
+                        }
+
+                        val remoteName = probe.suggestedName?.takeIf { it.isNotBlank() } ?: suggestedFileName
+                        val oldStrong = DownloadHelpers.isStrongEtag(existing.etag)
+                        val newStrong = DownloadHelpers.isStrongEtag(probe.etag)
+
+                        val mismatchReason: String? = when {
+                            isDistinctResourceFileName(existing.fileName, remoteName) ->
+                                "Refreshed link points to a different file name ($remoteName instead of ${existing.fileName})."
+                            existing.totalBytes > 0L && probe.contentLength > 0L && existing.totalBytes != probe.contentLength ->
+                                "File size changed on server (expected ${existing.totalBytes} B, got ${probe.contentLength} B)."
+                            oldStrong && newStrong && existing.etag.trim() != probe.etag.trim() ->
+                                "File identity changed on server (ETag mismatch)."
+                            !(oldStrong && newStrong) &&
+                                existing.lastModified.isNotBlank() && probe.lastModified.isNotBlank() &&
+                                existing.lastModified.trim() != probe.lastModified.trim() ->
+                                "File identity changed on server (Last-Modified mismatch)."
+                            oldStrong && !newStrong &&
+                                (existing.lastModified.isBlank() || probe.lastModified.isBlank()) ->
+                                "Cannot verify refreshed file matches original (missing strong ETag)."
+                            probe.contentLength <= 0L && !newStrong && probe.lastModified.isBlank() ->
+                                "Cannot verify refreshed file identity (missing size and validators)."
+                            savedBytes > 0L && !probe.acceptRanges ->
+                                "Refreshed link does not support byte-range resume."
+                            else -> null
+                        }
+
+                        if (mismatchReason != null) {
+                            outcome = RefreshLinkResult.ResourceMismatch(
+                                downloadId = id,
+                                reason = "$mismatchReason Existing progress was preserved.",
+                                existingBytes = savedBytes,
+                                newTotalBytes = probe.contentLength,
+                                suggestedFileName = remoteName
+                            )
+                            return@withLock
+                        }
+                    }
+
+                    val shouldRestart = streamTypeChanged || (allowRestartOnMismatch && isDirectHttp)
+                    if (shouldRestart) {
+                        mediaStore.cleanupWorkingFiles(id)
+                        downloadDao.deleteChunks(id)
+                        downloadDao.upsert(
+                            existing.copy(
+                                url = cleanNewUrl,
+                                pageUrl = resolvedPageUrl,
+                                headersJson = encodeHeaders(mergedHeaders),
+                                isHls = isStream,
+                                mimeType = mime,
+                                downloadedBytes = 0L,
+                                totalBytes = -1L,
+                                speedBytesPerSec = 0L,
+                                etag = "",
+                                lastModified = "",
+                                retryCount = 0,
+                                status = DownloadStatus.QUEUED,
+                                errorMessage = ""
+                            )
+                        )
+                    } else {
+                        downloadDao.refreshUrl(
+                            id = id,
+                            newUrl = cleanNewUrl,
+                            headersJson = encodeHeaders(mergedHeaders),
+                            isHls = isStream,
+                            mimeType = mime,
+                            newPageUrl = resolvedPageUrl,
+                            status = DownloadStatus.QUEUED
+                        )
+                    }
+                    outcome = RefreshLinkResult.Accepted(id, restartedFromScratch = shouldRestart)
+                    shouldSchedule = true
+                }
+
+                if (shouldSchedule) {
+                    scheduleNextFromQueue()
+                }
+                outcome
+            }
+        } finally {
+            refreshingIds.remove(id)
+        }
+    }
+
     fun refreshUrlAndResume(
         id: String,
         newUrl: String,
@@ -976,86 +1217,14 @@ class DownloadEngine(
         val cleanNewUrl = newUrl.trim()
         if (cleanNewUrl.isBlank()) return
         scope.launch {
-            autoPausedForNetwork.remove(id)
-            cancelAndJoinJob(id)
-            var shouldSchedule = false
-            lockFor(id).withLock {
-                val existing = downloadDao.getById(id) ?: return@withLock
-                if (existing.status == DownloadStatus.FINISHED) return@withLock
-                val lowerUrl = cleanNewUrl.lowercase()
-                val lowerPath = lowerUrl.substringBefore('?').substringBefore('#')
-                val newIsDash = (isDashHint == true) ||
-                    lowerPath.endsWith(".mpd") ||
-                    lowerUrl.contains("format=mpd") ||
-                    lowerUrl.contains("application/dash+xml")
-                val oldIsDash = isDashItem(existing)
-                val newIsHls = (isHlsHint == true) ||
-                    lowerPath.endsWith(".m3u8") ||
-                    lowerUrl.contains("format=m3u8") ||
-                    lowerUrl.contains("mpegurl")
-                val explicitDirectFile = isHlsHint == false && isDashHint == false &&
-                    (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".mkv") || lowerPath.endsWith(".webm") ||
-                        lowerPath.endsWith(".mp3") || lowerPath.endsWith(".m4a") || lowerPath.endsWith(".zip") ||
-                        lowerPath.endsWith(".apk") || lowerPath.endsWith(".pdf"))
-                val isStream = when {
-                    newIsDash || newIsHls -> true
-                    explicitDirectFile -> false
-                    else -> existing.isHls &&
-                        !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".mkv") && !lowerPath.endsWith(".webm")
-                }
-                val mime = when {
-                    newIsDash -> "application/dash+xml"
-                    newIsHls -> "application/vnd.apple.mpegurl"
-                    else -> existing.mimeType.takeIf { it.isNotBlank() && !it.contains("dash+xml") && !it.contains("mpegurl") }
-                        ?: guessMimeType(inferFileName(cleanNewUrl, isStream))
-                }
-                // Merge previous headers beneath fresh headers so auth/cookies/tokens update without losing required Referer/UA.
-                val mergedHeaders = LinkedHashMap<String, String>()
-                decodeHeaders(existing.headersJson).forEach { (k, v) ->
-                    if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
-                }
-                DownloadNetworkProber.sanitizeHeaders(newHeaders).forEach { (k, v) ->
-                    if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
-                }
-                val resolvedPageUrl = newPageUrl?.trim().orEmpty().ifBlank { existing.pageUrl }
-                val streamTypeChanged = existing.isHls != isStream ||
-                    (oldIsDash != newIsDash && (newIsDash || newIsHls))
-                if (streamTypeChanged) {
-                    mediaStore.cleanupWorkingFiles(id)
-                    downloadDao.deleteChunks(id)
-                    downloadDao.upsert(
-                        existing.copy(
-                            url = cleanNewUrl,
-                            pageUrl = resolvedPageUrl,
-                            headersJson = encodeHeaders(mergedHeaders),
-                            isHls = isStream,
-                            mimeType = mime,
-                            downloadedBytes = 0L,
-                            totalBytes = -1L,
-                            speedBytesPerSec = 0L,
-                            etag = "",
-                            lastModified = "",
-                            retryCount = 0,
-                            status = DownloadStatus.QUEUED,
-                            errorMessage = ""
-                        )
-                    )
-                } else {
-                    downloadDao.refreshUrl(
-                        id = id,
-                        newUrl = cleanNewUrl,
-                        headersJson = encodeHeaders(mergedHeaders),
-                        isHls = isStream,
-                        mimeType = mime,
-                        newPageUrl = resolvedPageUrl,
-                        status = DownloadStatus.QUEUED
-                    )
-                }
-                shouldSchedule = true
-            }
-            if (shouldSchedule) {
-                scheduleNextFromQueue()
-            }
+            refreshUrlAndResumeResult(
+                id = id,
+                newUrl = cleanNewUrl,
+                newHeaders = newHeaders,
+                isHlsHint = isHlsHint,
+                isDashHint = isDashHint,
+                newPageUrl = newPageUrl
+            )
         }
     }
 
@@ -1369,7 +1538,9 @@ class DownloadEngine(
                 workDir = hlsWorkDir,
                 outputFile = outputPart,
                 preferredQuality = settings.videoSiteQuality,
-                concurrency = if (item.useAdvanceMethod) item.partsCount.coerceIn(1, 10) else 1,
+                concurrency = if (item.useAdvanceMethod) {
+                    MediaMergeCoordinator.computeRecommendedStreamConcurrency(context, item.partsCount, hardMax = 8)
+                } else 1,
                 httpClient = httpClient,
                 audioOnly = audioOnly,
                 preferredLanguage = settings.subtitlesLanguage,
@@ -1458,7 +1629,8 @@ class DownloadEngine(
             val isDiskFull = msg.contains("ENOSPC", ignoreCase = true) ||
                 msg.contains("No space left", ignoreCase = true) ||
                 msg.contains("Not enough storage", ignoreCase = true)
-            if (!isDiskFull && settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()) {
+            val isPermanentHttp = isPermanentHttpErrorMessage(msg)
+            if (!isDiskFull && !isPermanentHttp && settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()) {
                 executeFfmpegStreamDownload(item, headers, settings)
                 hlsWorkDir.deleteRecursively()
             } else {
@@ -1496,7 +1668,9 @@ class DownloadEngine(
                 outputBaseFile = outputBase,
                 preferredQuality = settings.videoSiteQuality,
                 preferredLanguage = settings.subtitlesLanguage,
-                concurrency = if (item.useAdvanceMethod) item.partsCount.coerceIn(1, 8) else 1,
+                concurrency = if (item.useAdvanceMethod) {
+                    MediaMergeCoordinator.computeRecommendedStreamConcurrency(context, item.partsCount, hardMax = 6)
+                } else 1,
                 httpClient = httpClient,
                 audioOnly = audioOnly,
                 onLiveDetected = {
@@ -1584,7 +1758,8 @@ class DownloadEngine(
             val isDiskFull = msg.contains("ENOSPC", ignoreCase = true) ||
                 msg.contains("No space left", ignoreCase = true) ||
                 msg.contains("Not enough storage", ignoreCase = true)
-            if (!isDiskFull && settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()) {
+            val isPermanentHttp = isPermanentHttpErrorMessage(msg)
+            if (!isDiskFull && !isPermanentHttp && settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()) {
                 executeFfmpegStreamDownload(item, headers, settings)
                 dashWorkDir.deleteRecursively()
             } else {
@@ -1677,7 +1852,7 @@ class DownloadEngine(
         settings: UdmSettings,
         httpClient: OkHttpClient
     ) {
-        val probe = DownloadNetworkProber.probeServer(item.url, headers, httpClient)
+        val probe = DownloadNetworkProber.probeServer(item.url, headers, httpClient, coroutineContext[Job])
         val totalBytes = if (probe.contentLength > 0L) probe.contentLength else item.totalBytes
         val supportsRange = probe.acceptRanges && totalBytes > 256L * 1024L && item.useAdvanceMethod
         val probedContentType = probe.responseHeaders.entries
@@ -1729,14 +1904,19 @@ class DownloadEngine(
         val hasSavedSinglePart = partFile.exists() && partFile.length() > 0L
         val hasSavedDiskBytes = savedPartBytes > 0L || hasSavedSinglePart
 
+        if (probe.probeFailed && (probe.httpCode == 401 || probe.httpCode == 403 || probe.httpCode == 410)) {
+            val savedKb = maxOf(savedPartBytes, if (hasSavedSinglePart) partFile.length() else 0L) / 1024L
+            val preservedNote = if (savedKb > 0L) " Existing $savedKb KB preserved — tap Refresh link to resume." else " Tap Refresh link to update the URL."
+            throw IllegalStateException("Link expired (HTTP ${probe.httpCode}).$preservedNote")
+        }
+        if (probe.probeFailed && probe.httpCode == 404) {
+            val savedKb = maxOf(savedPartBytes, if (hasSavedSinglePart) partFile.length() else 0L) / 1024L
+            val preservedNote = if (savedKb > 0L) " Existing $savedKb KB preserved." else ""
+            throw IllegalStateException("File not found (HTTP 404).$preservedNote")
+        }
+
         if (savedPartBytes > 0L && !hasSavedSinglePart) {
             if (probe.probeFailed) {
-                if (probe.httpCode == 401 || probe.httpCode == 403 || probe.httpCode == 410) {
-                    throw IllegalStateException("Link expired (HTTP ${probe.httpCode}). Existing ${savedPartBytes / 1024} KB preserved — tap Refresh link to resume.")
-                }
-                if (probe.httpCode == 404) {
-                    throw IllegalStateException("File not found (HTTP 404). Existing ${savedPartBytes / 1024} KB preserved.")
-                }
                 val codeInfo = if (probe.httpCode > 0) " (HTTP ${probe.httpCode})" else ""
                 throw IllegalStateException("Could not verify server on resume$codeInfo. Existing ${savedPartBytes / 1024} KB preserved — tap Resume to retry.")
             }
@@ -1764,12 +1944,27 @@ class DownloadEngine(
 
         val resolvedFolder = resolveCategorizedFolder(item.saveFolder, resolvedName, item.isHls)
         val effectiveParts = if (supportsRange) {
-            DownloadPartStore.computeAdaptivePartCount(totalBytes, item.partsCount)
+            val cappedRequested = MediaMergeCoordinator.computeRecommendedHttpPartCap(context, item.partsCount)
+            DownloadPartStore.computeAdaptivePartCount(totalBytes, cappedRequested)
         } else {
             1
         }
         val persistedEtag = probe.etag.ifBlank { item.etag }
         val persistedLastModified = probe.lastModified.ifBlank { item.lastModified }
+
+        val remainingBytes = if (totalBytes > 0L) {
+            val existingDisk = maxOf(savedPartBytes, if (hasSavedSinglePart) partFile.length() else 0L)
+            (totalBytes - existingDisk).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val usableBytes = activeDir.usableSpace
+        val requiredBytes = if (remainingBytes > 0L) remainingBytes + (16L * 1024L * 1024L) else 0L
+        if (totalBytes > 0L && usableBytes > 0L && requiredBytes > usableBytes) {
+            val needMb = requiredBytes / (1024L * 1024L)
+            val availMb = usableBytes / (1024L * 1024L)
+            throw IllegalStateException("Not enough storage space (need ${needMb} MB, ${availMb} MB available). Existing data preserved.")
+        }
 
         val updatedItem = item.copy(
             fileName = resolvedName,

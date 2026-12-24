@@ -84,3 +84,37 @@ internal data class ProbeResult(
     val probeFailed: Boolean = false,
     val httpCode: Int = 0
 )
+
+sealed class RefreshLinkResult {
+    data class Accepted(
+        val downloadId: String,
+        val restartedFromScratch: Boolean = false
+    ) : RefreshLinkResult()
+
+    data class ResourceMismatch(
+        val downloadId: String,
+        val reason: String,
+        val existingBytes: Long,
+        val newTotalBytes: Long,
+        val suggestedFileName: String? = null
+    ) : RefreshLinkResult()
+
+    data class MissingOrFinished(
+        val downloadId: String,
+        val reason: String
+    ) : RefreshLinkResult()
+
+    data class InvalidUrl(
+        val reason: String
+    ) : RefreshLinkResult()
+
+    data class AlreadyRefreshing(
+        val downloadId: String
+    ) : RefreshLinkResult()
+
+    data class Failed(
+        val downloadId: String,
+        val reason: String
+    ) : RefreshLinkResult()
+}
+

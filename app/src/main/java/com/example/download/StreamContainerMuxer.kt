@@ -4,6 +4,8 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -130,10 +132,9 @@ object StreamContainerMuxer {
         }
 
         if (finalOutcome.success && tmpOut.exists() && tmpOut.length() > 0L) {
-            if (outputFile.exists()) outputFile.delete()
-            if (!tmpOut.renameTo(outputFile)) {
-                tmpOut.copyTo(outputFile, overwrite = true, bufferSize = 65536)
-                tmpOut.delete()
+            if (!replaceFileSafely(tmpOut, outputFile)) {
+                runCatching { tmpOut.delete() }
+                return RemuxOutcome(false, finalOutcome.container, "Failed to finalize merged output file.")
             }
             return finalOutcome
         }
@@ -205,45 +206,71 @@ object StreamContainerMuxer {
 
             muxer.start()
             started = true
-            var buffer = ByteBuffer.allocate(maxBufferSize.coerceIn(256 * 1024, 8 * 1024 * 1024))
+            // Start conservatively (256 KB..1 MB) and grow only if a frame actually needs more space.
+            var buffer = ByteBuffer.allocateDirect(maxBufferSize.coerceIn(256 * 1024, 1 * 1024 * 1024))
             val bufferInfo = MediaCodec.BufferInfo()
 
-            data class ExtractorCursor(
+            class ExtractorCursor(
                 val extractor: MediaExtractor,
                 val indexMap: Map<Int, Int>,
                 var hasSample: Boolean,
                 var sampleTimeUs: Long
             )
 
-            val cursors = extractors.mapNotNull { extractor ->
+            val cursors = ArrayList<ExtractorCursor>(extractors.size)
+            for (extractor in extractors) {
                 val mapped = trackJobs.filter { it.first === extractor }
-                if (mapped.isEmpty()) return@mapNotNull null
-                val indexMap = mapped.associate { it.second to it.third }
-                mapped.forEach { extractor.selectTrack(it.second) }
+                if (mapped.isEmpty()) continue
+                val indexMap = HashMap<Int, Int>(mapped.size)
+                for (job in mapped) {
+                    indexMap[job.second] = job.third
+                    extractor.selectTrack(job.second)
+                }
                 val initialTrack = extractor.sampleTrackIndex
                 val initialPts = extractor.sampleTime.coerceAtLeast(0L)
-                ExtractorCursor(extractor, indexMap, initialTrack >= 0, initialPts)
+                cursors.add(ExtractorCursor(extractor, indexMap, initialTrack >= 0, initialPts))
             }
 
-            // Interleave samples by lowest presentation timestamp (PTS) to preserve A/V sync.
-            val lastPtsByTrack = HashMap<Int, Long>()
+            // Normalize large initial PTS offsets (common on HLS/DASH discontinuities) to start near 0.
+            var minInitialPtsUs = Long.MAX_VALUE
+            for (i in 0 until cursors.size) {
+                val c = cursors[i]
+                if (c.hasSample && c.sampleTimeUs < minInitialPtsUs) {
+                    minInitialPtsUs = c.sampleTimeUs
+                }
+            }
+            val ptsOffsetUs = if (minInitialPtsUs != Long.MAX_VALUE && minInitialPtsUs > 0L) minInitialPtsUs else 0L
+
+            // Interleave samples by lowest presentation timestamp (PTS) with zero per-sample allocations.
+            val lastPtsByTrack = HashMap<Int, Long>(trackIsAudio.size)
             var writtenSamples = 0L
             var writtenBytes = 0L
             var lastReportMs = 0L
             var maxSeenPtsUs = 0L
+            var cancelCheckCounter = 0
             while (true) {
-                if (isCancelled()) throw CancellationException("Merge cancelled")
-                val nextCursor = cursors
-                    .filter { it.hasSample }
-                    .minByOrNull { it.sampleTimeUs }
-                    ?: break
+                if ((cancelCheckCounter++ and 0x3F) == 0 && isCancelled()) {
+                    throw CancellationException("Merge cancelled")
+                }
+                var nextCursor: ExtractorCursor? = null
+                var bestPts = Long.MAX_VALUE
+                for (i in 0 until cursors.size) {
+                    val c = cursors[i]
+                    if (c.hasSample && c.sampleTimeUs < bestPts) {
+                        bestPts = c.sampleTimeUs
+                        nextCursor = c
+                    }
+                }
+                if (nextCursor == null) break
+
                 val extractor = nextCursor.extractor
                 bufferInfo.offset = 0
+                buffer.clear()
                 var sampleSize = try {
                     extractor.readSampleData(buffer, 0)
                 } catch (_: IllegalArgumentException) {
-                    if (buffer.capacity() < 16 * 1024 * 1024) {
-                        buffer = ByteBuffer.allocate((buffer.capacity() * 2).coerceAtMost(16 * 1024 * 1024))
+                    if (buffer.capacity() < 8 * 1024 * 1024) {
+                        buffer = ByteBuffer.allocateDirect((buffer.capacity() * 2).coerceAtMost(8 * 1024 * 1024))
                         extractor.readSampleData(buffer, 0)
                     } else {
                         -1
@@ -254,29 +281,27 @@ object StreamContainerMuxer {
                     continue
                 }
                 bufferInfo.size = sampleSize
-                val rawPts = extractor.sampleTime.coerceAtLeast(0L)
+                val normalizedPts = (extractor.sampleTime.coerceAtLeast(0L) - ptsOffsetUs).coerceAtLeast(0L)
                 bufferInfo.flags = extractor.sampleFlags
                 val dstTrack = nextCursor.indexMap[extractor.sampleTrackIndex]
                 if (dstTrack != null) {
-                    val isAudio = trackIsAudio[dstTrack] == true
                     val prevPts = lastPtsByTrack[dstTrack]
-                    val targetPts = if (isAudio && prevPts != null && rawPts <= prevPts) {
-                        prevPts + 1L
-                    } else if (!isAudio && prevPts != null && rawPts == prevPts) {
+                    // Enforce strictly monotonic PTS per track across HLS/DASH discontinuities.
+                    val targetPts = if (prevPts != null && normalizedPts <= prevPts) {
                         prevPts + 1L
                     } else {
-                        rawPts
+                        normalizedPts
                     }
-                    lastPtsByTrack[dstTrack] = maxOf(prevPts ?: Long.MIN_VALUE, targetPts)
+                    lastPtsByTrack[dstTrack] = targetPts
                     bufferInfo.presentationTimeUs = targetPts
                     muxer.writeSampleData(dstTrack, buffer, bufferInfo)
                     writtenSamples++
                     writtenBytes += sampleSize.toLong()
-                    if (rawPts > maxSeenPtsUs) maxSeenPtsUs = rawPts
+                    if (targetPts > maxSeenPtsUs) maxSeenPtsUs = targetPts
 
                     if (onProgress != null) {
                         val now = System.currentTimeMillis()
-                        if (now - lastReportMs >= 250L) {
+                        if (now - lastReportMs >= 300L) {
                             lastReportMs = now
                             val pct = if (maxDurationUs > 0L) {
                                 ((maxSeenPtsUs * 100L) / maxDurationUs).toInt().coerceIn(0, 99)
@@ -324,7 +349,7 @@ object StreamContainerMuxer {
 
     /**
      * Streams an optional initialization segment followed by ordered media segment files
-     * into [outputFile] using a constant 64 KB buffer (safe for low-RAM devices).
+     * into [outputFile] using a constant 256 KB buffered stream (safe for low-RAM devices).
      */
     fun concatenateFilesStreaming(
         initFile: File?,
@@ -336,7 +361,7 @@ object StreamContainerMuxer {
         val initSize = if (initFile != null && initFile.exists() && initFile.length() > 0L) initFile.length() else 0L
         val expectedTotal = initSize + segmentFiles.sumOf { if (it.exists()) it.length().coerceAtLeast(0L) else 0L }
         val reportStep = (expectedTotal / 100L).coerceIn(128L * 1024L, 2L * 1024L * 1024L)
-        val buf = ByteArray(64 * 1024)
+        val buf = ByteArray(256 * 1024)
         var total = 0L
         var lastReported = 0L
         val tmpOutput = File(outputFile.parentFile ?: File("."), "${outputFile.name}.assembling")
@@ -344,10 +369,14 @@ object StreamContainerMuxer {
 
         onProgress?.invoke(0L, expectedTotal)
         try {
-            FileOutputStream(tmpOutput).use { out ->
+            BufferedOutputStream(FileOutputStream(tmpOutput), 256 * 1024).use { out ->
                 if (initFile != null && initFile.exists() && initFile.length() > 0L) {
-                    FileInputStream(initFile).use { input ->
-                        total = copyBuffered(input, out, buf, total, expectedTotal, reportStep, onProgress, isCancelled) { lastReported = it }
+                    BufferedInputStream(FileInputStream(initFile), 256 * 1024).use { input ->
+                        val (nextTotal, nextReported) = copyBuffered(
+                            input, out, buf, total, lastReported, expectedTotal, reportStep, onProgress, isCancelled
+                        )
+                        total = nextTotal
+                        lastReported = nextReported
                     }
                 }
                 for (seg in segmentFiles) {
@@ -355,8 +384,12 @@ object StreamContainerMuxer {
                     if (!seg.exists() || seg.length() <= 0L) {
                         throw IllegalStateException("Missing or empty media segment: ${seg.name}")
                     }
-                    FileInputStream(seg).use { input ->
-                        total = copyBuffered(input, out, buf, total, expectedTotal, reportStep, onProgress, isCancelled) { lastReported = it }
+                    BufferedInputStream(FileInputStream(seg), 256 * 1024).use { input ->
+                        val (nextTotal, nextReported) = copyBuffered(
+                            input, out, buf, total, lastReported, expectedTotal, reportStep, onProgress, isCancelled
+                        )
+                        total = nextTotal
+                        lastReported = nextReported
                     }
                 }
                 out.flush()
@@ -365,10 +398,9 @@ object StreamContainerMuxer {
                 runCatching { tmpOutput.delete() }
                 throw CancellationException("Segment assembly cancelled")
             }
-            if (outputFile.exists()) outputFile.delete()
-            if (!tmpOutput.renameTo(outputFile)) {
-                tmpOutput.copyTo(outputFile, overwrite = true, bufferSize = 65536)
-                tmpOutput.delete()
+            if (!replaceFileSafely(tmpOutput, outputFile)) {
+                runCatching { tmpOutput.delete() }
+                throw IllegalStateException("Failed to finalize assembled segment file: ${outputFile.name}")
             }
             if (lastReported != total || expectedTotal > 0L) {
                 onProgress?.invoke(total, expectedTotal.coerceAtLeast(total))
@@ -384,18 +416,18 @@ object StreamContainerMuxer {
     }
 
     private fun copyBuffered(
-        input: FileInputStream,
-        out: FileOutputStream,
+        input: BufferedInputStream,
+        out: BufferedOutputStream,
         buf: ByteArray,
         initialTotal: Long,
+        initialLastReported: Long,
         expectedTotal: Long,
         reportStep: Long,
         onProgress: ((processedBytes: Long, totalBytes: Long) -> Unit)?,
-        isCancelled: () -> Boolean,
-        onLastReported: (Long) -> Unit
-    ): Long {
+        isCancelled: () -> Boolean
+    ): Pair<Long, Long> {
         var total = initialTotal
-        var lastReported = initialTotal
+        var lastReported = initialLastReported
         while (true) {
             if (isCancelled()) throw CancellationException("Segment assembly cancelled")
             val read = input.read(buf)
@@ -404,11 +436,50 @@ object StreamContainerMuxer {
             total += read
             if (onProgress != null && (total - lastReported >= reportStep || (expectedTotal > 0L && total >= expectedTotal))) {
                 lastReported = total
-                onLastReported(lastReported)
                 onProgress(total, expectedTotal)
             }
         }
-        return total
+        return total to lastReported
+    }
+
+    /**
+     * Atomically replaces [destination] with [tempFile] without deleting [destination] first,
+     * falling back to a verified buffered copy only if cross-filesystem rename fails.
+     */
+    internal fun replaceFileSafely(tempFile: File, destination: File): Boolean {
+        if (!tempFile.exists() || tempFile.length() <= 0L) return false
+        val expectedLen = tempFile.length()
+        if (tempFile.renameTo(destination)) {
+            return destination.exists() && destination.length() == expectedLen
+        }
+        val backup = if (destination.exists()) {
+            File(destination.parentFile ?: File("."), "${destination.name}.bak").also {
+                if (it.exists()) it.delete()
+                destination.renameTo(it)
+            }
+        } else null
+        return try {
+            if (tempFile.renameTo(destination) && destination.length() == expectedLen) {
+                backup?.delete()
+                true
+            } else {
+                tempFile.copyTo(destination, overwrite = true, bufferSize = 256 * 1024)
+                val ok = destination.exists() && destination.length() == expectedLen
+                if (ok) {
+                    backup?.delete()
+                    tempFile.delete()
+                } else if (backup != null && backup.exists()) {
+                    destination.delete()
+                    backup.renameTo(destination)
+                }
+                ok
+            }
+        } catch (_: Exception) {
+            if (backup != null && backup.exists() && !destination.exists()) {
+                runCatching { backup.renameTo(destination) }
+            }
+            false
+        }
     }
 
     fun looksLikeMp4(file: File): Boolean {

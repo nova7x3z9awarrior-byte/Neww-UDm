@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
  */
 enum class TransferStage(val label: String) {
     DOWNLOADING("Downloading"),
+    PAUSING("Pausing"),
     ASSEMBLING("Assembling"),
     MERGING("Merging"),
     REMUXING("Remuxing"),
@@ -204,6 +205,24 @@ class DownloadProgressTracker(
                 )
             )
         }
+    }
+
+    /**
+     * Immediately marks [downloadId] as pausing and drops its network speed contribution while
+     * active sockets/workers finish draining and flushing state off the main thread.
+     */
+    fun markPausing(downloadId: String, processedBytes: Long = 0L, totalBytes: Long = -1L) {
+        val prev = _telemetryById.value[downloadId]
+        val safeProcessed = processedBytes.coerceAtLeast(prev?.processedBytes ?: 0L)
+        val safeTotal = if (totalBytes > 0L) totalBytes else (prev?.totalBytes ?: -1L)
+        updateFinalizationProgress(
+            downloadId = downloadId,
+            stage = TransferStage.PAUSING,
+            processedBytes = safeProcessed,
+            totalBytes = safeTotal,
+            percent = prev?.percent,
+            detailText = "Pausing"
+        )
     }
 
     fun getSpeedBps(downloadId: String): Long =

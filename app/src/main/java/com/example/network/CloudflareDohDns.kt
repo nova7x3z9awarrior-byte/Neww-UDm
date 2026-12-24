@@ -50,6 +50,16 @@ class CloudflareDohDns(
         bypassedHosts[clean] = System.currentTimeMillis() + bypassDurationMs
     }
 
+    fun trimCache() {
+        val now = System.currentTimeMillis()
+        cache.entries.removeIf { it.value.expiresAtMs <= now }
+        bypassedHosts.entries.removeIf { it.value <= now }
+        if (cache.size > MAX_CACHE_ENTRIES / 2) {
+            val dropCount = cache.size - (MAX_CACHE_ENTRIES / 2)
+            cache.entries.sortedBy { it.value.expiresAtMs }.take(dropCount).forEach { cache.remove(it.key) }
+        }
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         val normalized = hostname.trim().lowercase()
         if (!isEnabledProvider() || normalized == "1.1.1.1" || normalized == "cloudflare-dns.com") {

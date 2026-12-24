@@ -657,6 +657,10 @@ internal fun createUdmWebViewClient(
                 }
                 return true
             }
+            val scheme = runCatching { Uri.parse(targetUrl).scheme?.lowercase() }.getOrNull().orEmpty()
+            if (scheme !in ALLOWED_EXTERNAL_SCHEMES) {
+                return true
+            }
             runCatching {
                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
             }
@@ -1001,3 +1005,6 @@ private fun applyControlledScrollRestore(
         }
     }, if (attemptsLeft == 4) 120L else 280L)
 }
+
+internal val ALLOWED_EXTERNAL_SCHEMES = setOf("mailto", "tel", "sms", "market", "geo")
+

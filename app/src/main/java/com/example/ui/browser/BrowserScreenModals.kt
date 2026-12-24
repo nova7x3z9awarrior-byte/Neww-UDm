@@ -128,7 +128,7 @@ internal fun BrowserScreenModals(
             onDismiss = onDismissFilesDialog,
             onDownload = { media ->
                 onDismissFilesDialog()
-                if (refreshTargetDownloadId != null) {
+                if (viewModel.refreshTargetDownloadId.value != null || refreshTargetDownloadId != null) {
                     viewModel.applyRefreshedMedia(media)
                 } else {
                     viewModel.openDownloadPrompt(

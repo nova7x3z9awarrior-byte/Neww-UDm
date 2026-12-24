@@ -1,21 +1,20 @@
 package com.example.download
 
 import android.os.StatFs
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -239,16 +238,27 @@ class DashMuxer(
             ?: (if (initDone > 0) (initBytes / initDone) * totalCount else 450_000L * totalCount)
         onProgress(DashProgress(initDone, totalCount, initBytes, estInitial.coerceAtLeast(initBytes)))
 
-        val semaphore = Semaphore(concurrency.coerceIn(1, 8))
+        val maxWorkers = concurrency.coerceIn(1, 8)
         val lastEmitMs = AtomicLong(0L)
 
         suspend fun downloadSegmentList(segments: List<DashManifestParser.DashSegment>, prefix: String) = coroutineScope {
-            val jobs = segments.mapIndexed { idx, seg ->
-                async {
-                    val segFile = File(workDir, "${prefix}_%05d.bin".format(idx))
-                    if (segFile.exists() && segFile.length() > 0L) return@async
-                    semaphore.withPermit {
+            val pending = segments.withIndex().filter { (idx, _) ->
+                val segFile = File(workDir, "${prefix}_%05d.bin".format(idx))
+                !(segFile.exists() && segFile.length() > 0L)
+            }
+            if (pending.isEmpty()) return@coroutineScope
+            val workerCount = minOf(maxWorkers, pending.size)
+            val nextPos = AtomicInteger(0)
+            val workers = (0 until workerCount).map {
+                launch {
+                    while (true) {
                         coroutineContext.ensureActive()
+                        if (isCancelled()) throw CancellationException("DASH download cancelled")
+                        val pos = nextPos.getAndIncrement()
+                        if (pos >= pending.size) break
+                        val (idx, seg) = pending[pos]
+                        val segFile = File(workDir, "${prefix}_%05d.bin".format(idx))
+                        if (segFile.exists() && segFile.length() > 0L) continue
                         if (DownloadHelpers.isDisallowedPlaylistSubUrl(seg.url, mpdUrl)) {
                             throw IllegalStateException("Blocked unsafe DASH segment URL")
                         }
@@ -262,9 +272,9 @@ class DashMuxer(
                             httpClient = httpClient
                         ) ?: throw IllegalStateException("Failed downloading DASH $prefix segment $idx")
 
-                        if (!tmp.renameTo(segFile)) {
-                            tmp.copyTo(segFile, overwrite = true, bufferSize = 65536)
-                            tmp.delete()
+                        if (!StreamContainerMuxer.replaceFileSafely(tmp, segFile)) {
+                            runCatching { tmp.delete() }
+                            throw IllegalStateException("Failed finalizing DASH $prefix segment $idx")
                         }
                         val done = completedCount.incrementAndGet().toInt()
                         val bytes = downloadedBytes.addAndGet(written)
@@ -273,7 +283,7 @@ class DashMuxer(
                         }
                         val now = System.currentTimeMillis()
                         val prev = lastEmitMs.get()
-                        if (done == totalCount || (now - prev > 250L && lastEmitMs.compareAndSet(prev, now))) {
+                        if (done == totalCount || (now - prev > 300L && lastEmitMs.compareAndSet(prev, now))) {
                             val est = initialParsed.estimatedTotalBytes.takeIf { it > 0L }
                                 ?: ((bytes / done.coerceAtLeast(1)) * totalCount)
                             onProgress(DashProgress(done, totalCount, bytes, est.coerceAtLeast(bytes)))
@@ -281,7 +291,7 @@ class DashMuxer(
                     }
                 }
             }
-            jobs.awaitAll()
+            workers.forEach { it.join() }
         }
 
         if (videoSegments.isNotEmpty()) downloadSegmentList(videoSegments, "vseg")
@@ -527,7 +537,7 @@ class DashMuxer(
         )
     }
 
-    private fun finalizeTracks(
+    private suspend fun finalizeTracks(
         workDir: File,
         outputBaseFile: File,
         initVideoFile: File?,
@@ -541,7 +551,7 @@ class DashMuxer(
         recordedDurationSec: Double,
         onStageProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
         isCancelled: () -> Boolean = { false }
-    ): DashMuxResult {
+    ): DashMuxResult = MediaMergeCoordinator.withMergePermit {
         val isVideoWebm = videoMime.contains("webm", ignoreCase = true)
         val isAudioWebm = audioMime.contains("webm", ignoreCase = true)
         val totalSegBytes = (if (initVideoFile?.exists() == true) initVideoFile.length() else 0L) +
@@ -550,99 +560,104 @@ class DashMuxer(
             audioFiles.sumOf { if (it.exists()) it.length().coerceAtLeast(0L) else 0L }
         var assembledBase = 0L
 
-        val combinedVideo = if (videoFiles.isNotEmpty()) {
-            val ext = if (isVideoWebm) "webm" else "mp4"
-            val out = File(workDir, "combined_video.$ext")
-            val written = StreamContainerMuxer.concatenateFilesStreaming(
-                initFile = initVideoFile,
-                segmentFiles = videoFiles,
-                outputFile = out,
-                onProgress = { processed, _ ->
-                    val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
-                    onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
-                },
-                isCancelled = isCancelled
-            )
-            assembledBase += written
-            out
-        } else null
-
-        val combinedAudio = if (audioFiles.isNotEmpty()) {
-            val ext = if (isAudioWebm) "webm" else "m4a"
-            val out = File(workDir, "combined_audio.$ext")
-            StreamContainerMuxer.concatenateFilesStreaming(
-                initFile = initAudioFile,
-                segmentFiles = audioFiles,
-                outputFile = out,
-                onProgress = { processed, _ ->
-                    val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
-                    onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
-                },
-                isCancelled = isCancelled
-            )
-            out
-        } else null
-
-        if (isCancelled()) throw CancellationException("DASH merge cancelled")
-
-        val parent = outputBaseFile.parentFile ?: workDir
-        val stem = outputBaseFile.nameWithoutExtension
-
-        val result = when {
-            combinedVideo != null && combinedAudio != null -> {
-                val targetContainer = if (isVideoWebm && isAudioWebm) {
-                    StreamContainerMuxer.MuxContainer.WEBM
-                } else {
-                    StreamContainerMuxer.MuxContainer.MP4
-                }
-                val dst = File(parent, "$stem.${targetContainer.extension}")
-                val muxOutcome = StreamContainerMuxer.remuxTracks(
-                    inputFiles = listOf(combinedVideo, combinedAudio),
-                    outputFile = dst,
-                    audioOnly = false,
-                    onProgress = onStageProgress,
+        var combinedVideo: File? = null
+        var combinedAudio: File? = null
+        try {
+            if (videoFiles.isNotEmpty()) {
+                val ext = if (isVideoWebm) "webm" else "mp4"
+                val out = File(workDir, "combined_video.$ext")
+                val written = StreamContainerMuxer.concatenateFilesStreaming(
+                    initFile = initVideoFile,
+                    segmentFiles = videoFiles,
+                    outputFile = out,
+                    onProgress = { processed, _ ->
+                        val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
+                        onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
+                    },
                     isCancelled = isCancelled
                 )
-                if (!muxOutcome.success || !dst.exists() || dst.length() <= 0L) {
-                    throw IllegalStateException(
-                        muxOutcome.errorMessage
-                            ?: "Failed to merge DASH video and audio tracks. Segments preserved — tap Resume to retry."
+                assembledBase += written
+                combinedVideo = out
+            }
+
+            if (audioFiles.isNotEmpty()) {
+                val ext = if (isAudioWebm) "webm" else "m4a"
+                val out = File(workDir, "combined_audio.$ext")
+                StreamContainerMuxer.concatenateFilesStreaming(
+                    initFile = initAudioFile,
+                    segmentFiles = audioFiles,
+                    outputFile = out,
+                    onProgress = { processed, _ ->
+                        val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
+                        onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
+                    },
+                    isCancelled = isCancelled
+                )
+                combinedAudio = out
+            }
+
+            if (isCancelled()) throw CancellationException("DASH merge cancelled")
+
+            val parent = outputBaseFile.parentFile ?: workDir
+            val stem = outputBaseFile.nameWithoutExtension
+
+            val result = when {
+                combinedVideo != null && combinedAudio != null -> {
+                    val targetContainer = if (isVideoWebm && isAudioWebm) {
+                        StreamContainerMuxer.MuxContainer.WEBM
+                    } else {
+                        StreamContainerMuxer.MuxContainer.MP4
+                    }
+                    val dst = File(parent, "$stem.${targetContainer.extension}")
+                    val muxOutcome = StreamContainerMuxer.remuxTracks(
+                        inputFiles = listOf(combinedVideo, combinedAudio),
+                        outputFile = dst,
+                        audioOnly = false,
+                        onProgress = onStageProgress,
+                        isCancelled = isCancelled
+                    )
+                    if (!muxOutcome.success || !dst.exists() || dst.length() <= 0L) {
+                        throw IllegalStateException(
+                            muxOutcome.errorMessage
+                                ?: "Failed to merge DASH video and audio tracks. Segments preserved — tap Resume to retry."
+                        )
+                    }
+                    DashMuxResult(
+                        file = dst,
+                        extension = muxOutcome.container.extension,
+                        mimeType = muxOutcome.container.mimeType,
+                        isLiveRecording = isLiveRecording,
+                        recordedDurationSec = recordedDurationSec
                     )
                 }
-                DashMuxResult(
-                    file = dst,
-                    extension = muxOutcome.container.extension,
-                    mimeType = muxOutcome.container.mimeType,
-                    isLiveRecording = isLiveRecording,
-                    recordedDurationSec = recordedDurationSec
-                )
-            }
-            combinedVideo != null -> {
-                val ext = if (isVideoWebm) "webm" else "mp4"
-                val mime = if (isVideoWebm) "video/webm" else "video/mp4"
-                val dst = File(parent, "$stem.$ext")
-                if (!combinedVideo.renameTo(dst)) {
-                    combinedVideo.copyTo(dst, overwrite = true, bufferSize = 65536)
+                combinedVideo != null -> {
+                    val ext = if (isVideoWebm) "webm" else "mp4"
+                    val mime = if (isVideoWebm) "video/webm" else "video/mp4"
+                    val dst = File(parent, "$stem.$ext")
+                    if (!StreamContainerMuxer.replaceFileSafely(combinedVideo, dst)) {
+                        throw IllegalStateException("Failed to finalize DASH video output. Segments preserved.")
+                    }
+                    DashMuxResult(dst, ext, mime, isLiveRecording, recordedDurationSec)
                 }
-                DashMuxResult(dst, ext, mime, isLiveRecording, recordedDurationSec)
-            }
-            combinedAudio != null -> {
-                val ext = if (isAudioWebm) "webm" else "m4a"
-                val mime = if (isAudioWebm) "audio/webm" else "audio/mp4"
-                val dst = File(parent, "$stem.$ext")
-                if (!combinedAudio.renameTo(dst)) {
-                    combinedAudio.copyTo(dst, overwrite = true, bufferSize = 65536)
+                combinedAudio != null -> {
+                    val ext = if (isAudioWebm) "webm" else "m4a"
+                    val mime = if (isAudioWebm) "audio/webm" else "audio/mp4"
+                    val dst = File(parent, "$stem.$ext")
+                    if (!StreamContainerMuxer.replaceFileSafely(combinedAudio, dst)) {
+                        throw IllegalStateException("Failed to finalize DASH audio output. Segments preserved.")
+                    }
+                    DashMuxResult(dst, ext, mime, isLiveRecording, recordedDurationSec)
                 }
-                DashMuxResult(dst, ext, mime, isLiveRecording, recordedDurationSec)
+                else -> throw IllegalStateException("No DASH media tracks available to finalize.")
             }
-            else -> throw IllegalStateException("No DASH media tracks available to finalize.")
+            if (!StreamContainerMuxer.isPlausibleMediaOutput(result.file, "out.${result.extension}")) {
+                throw IllegalStateException("Merged DASH output failed validation. Original segments preserved — tap Resume to retry.")
+            }
+            result
+        } finally {
+            runCatching { combinedVideo?.delete() }
+            runCatching { combinedAudio?.delete() }
         }
-
-        if (result.file.exists() && result.file.length() > 0L) {
-            combinedVideo?.delete()
-            combinedAudio?.delete()
-        }
-        return result
     }
 
     private suspend fun delayWithStopCheck(totalMs: Long, shouldStop: () -> Boolean) {
@@ -698,7 +713,13 @@ class DashMuxer(
             runCatching { destTmp.delete() }
             if (!outcome.retryable) return null
             if (attempt < retries - 1) {
-                delay(outcome.retryAfterMs ?: (350L * (1L shl attempt.coerceAtMost(3))).coerceAtMost(5_000L))
+                val backoffMs = MediaMergeCoordinator.computeRetryBackoffMs(
+                    attempt = attempt,
+                    retryAfterMs = outcome.retryAfterMs,
+                    baseMs = 350L,
+                    maxMs = 6_000L
+                )
+                delay(backoffMs)
             }
         }
         return null
@@ -730,7 +751,7 @@ class DashMuxer(
             call.execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) {
                     val transient = resp.code == 408 || resp.code == 429 || resp.code in 500..504
-                    val retryAfter = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)?.times(1000L)
+                    val retryAfter = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After"), maxMs = 8_000L)
                     return@use AttemptOutcome(null, retryable = transient, retryAfterMs = retryAfter)
                 }
                 val ct = resp.header("Content-Type")?.lowercase().orEmpty()
@@ -744,24 +765,27 @@ class DashMuxer(
                 var totalWritten = 0L
                 val buf = ByteArray(64 * 1024)
                 var checkedFirstChunk = false
-                FileOutputStream(destTmp).use { out ->
-                    stream.use { input ->
-                        while (true) {
-                            if (parentJob?.isActive == false) throw CancellationException("DASH segment cancelled")
-                            val read = input.read(buf)
-                            if (read == -1) break
-                            if (!checkedFirstChunk) {
-                                checkedFirstChunk = true
-                                if (looksLikeHtmlResponse(buf, read)) {
-                                    runCatching { destTmp.delete() }
-                                    return@use AttemptOutcome(null, retryable = false)
+                BufferedOutputStream(FileOutputStream(destTmp), 256 * 1024).use { out ->
+                    try {
+                        stream.use { input ->
+                            while (true) {
+                                if (parentJob?.isActive == false) throw CancellationException("DASH segment cancelled")
+                                val read = input.read(buf)
+                                if (read == -1) break
+                                if (!checkedFirstChunk) {
+                                    checkedFirstChunk = true
+                                    if (looksLikeHtmlResponse(buf, read)) {
+                                        runCatching { destTmp.delete() }
+                                        return@use AttemptOutcome(null, retryable = false)
+                                    }
                                 }
+                                out.write(buf, 0, read)
+                                totalWritten += read
                             }
-                            out.write(buf, 0, read)
-                            totalWritten += read
                         }
+                    } finally {
+                        runCatching { out.flush() }
                     }
-                    out.flush()
                 }
                 if (totalWritten <= 0L || (expectedLen > 0L && totalWritten < expectedLen)) {
                     runCatching { destTmp.delete() }
@@ -797,26 +821,38 @@ class DashMuxer(
     }
 
     private suspend fun fetchText(url: String, headers: Map<String, String>, httpClient: OkHttpClient): String? {
+        val parentJob = coroutineContext[Job]
         repeat(3) { attempt ->
             coroutineContext.ensureActive()
-            val outcome = runCatching {
-                val b = Request.Builder().url(url).get()
-                headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
-                b.header("Accept-Encoding", "identity")
-                httpClient.newCall(b.build()).execute().use { resp ->
+            var retryDelayMs = -1L
+            val b = Request.Builder().url(url).get()
+            headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
+            b.header("Accept-Encoding", "identity")
+            val call = httpClient.newCall(b.build())
+            val cancelHandle = parentJob?.invokeOnCompletion { cause ->
+                if (cause != null) runCatching { call.cancel() }
+            }
+            try {
+                call.execute().use { resp ->
                     when {
-                        resp.isSuccessful -> resp.body?.string() to 0L
-                        resp.code == 429 || resp.code == 502 || resp.code == 503 || resp.code == 504 -> {
-                            val retrySec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)
-                            null to (retrySec?.times(1000L) ?: (400L * (1 shl attempt)))
+                        resp.isSuccessful -> return resp.body?.string()
+                        resp.code == 408 || resp.code == 429 || resp.code in 500..504 -> {
+                            val retryAfter = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After"), maxMs = 8_000L)
+                            retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(attempt, retryAfterMs = retryAfter, baseMs = 400L, maxMs = 8_000L)
                         }
-                        else -> null to -1L
+                        else -> return null
                     }
                 }
-            }.getOrElse { null to (350L * (attempt + 1)) }
-            if (outcome.first != null) return outcome.first
-            if (outcome.second < 0L) return null
-            if (attempt < 2) delay(outcome.second)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                if (parentJob?.isActive == false) throw CancellationException("DASH manifest fetch cancelled")
+                retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(attempt, baseMs = 350L, maxMs = 4_000L)
+            } finally {
+                cancelHandle?.dispose()
+            }
+            if (retryDelayMs < 0L) return null
+            if (attempt < 2) delay(retryDelayMs)
         }
         return null
     }

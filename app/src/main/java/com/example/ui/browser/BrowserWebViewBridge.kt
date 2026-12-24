@@ -119,6 +119,9 @@ internal class WebViewUiCallbacks(
     var onSitePermissionPrompt: (PendingSitePermission) -> Unit = {},
     var onScrollYChanged: (Int) -> Unit = {},
     var onFindDomChanged: () -> Unit = {},
+    var isPullToRefreshEnabled: () -> Boolean = { false },
+    var onPullStateChanged: (Float, Boolean) -> Unit = { _, _ -> },
+    var onPullRefreshTriggered: () -> Unit = {},
     @Volatile var lastUserTouchTs: Long = 0L,
     @Volatile var currentMainUrl: String = "",
     @Volatile var lastLegacyInjectedUrl: String = "",
@@ -173,41 +176,59 @@ internal fun isSiteShieldExempt(
 internal class UdmJsBridge(
     private val tabId: String,
     private val initialTab: BrowserTab,
-    private val context: Context,
+    context: Context,
     private val viewModel: UdmViewModel,
     private val webView: WebView,
     private val tapTargetState: TapTargetState
 ) {
+    private val appContext: Context = context.applicationContext ?: context
+
     private fun latestTab(): BrowserTab =
         viewModel.browserTabs.value.firstOrNull { it.id == tabId } ?: initialTab
 
     private fun latestSettings(): UdmSettings = viewModel.settings.value
 
+    private fun isSafeHttpUrl(url: String): Boolean {
+        if (url.isBlank() || url.length > MAX_BRIDGE_URL_LENGTH) return false
+        return url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+    }
+
+    private fun isSameBaseDomainOrBlank(currentUrl: String, candidateUrl: String): Boolean {
+        if (currentUrl.isBlank()) return true
+        val curHost = viewModel.adBlockEngine.extractHost(currentUrl) ?: return false
+        val newHost = viewModel.adBlockEngine.extractHost(candidateUrl) ?: return false
+        return viewModel.adBlockEngine.extractBaseDomain(curHost) ==
+            viewModel.adBlockEngine.extractBaseDomain(newHost)
+    }
+
     @JavascriptInterface
     fun onPageUrlChanged(newUrl: String) {
-        if (newUrl.startsWith("http://", true) || newUrl.startsWith("https://", true)) {
-            (webView.tag as? WebViewUiCallbacks)?.currentMainUrl = newUrl
-            viewModel.mediaExtractor.onPageNavigated(tabId, newUrl)
-            webView.post {
-                val t = latestTab()
-                if (t.incognito) viewModel.recordIncognitoOrigin(newUrl)
-                viewModel.updateTab(tabId) {
-                    it.copy(
-                        url = newUrl,
-                        subtitle = newUrl,
-                        canGoBack = webView.canGoBack(),
-                        canGoForward = webView.canGoForward(),
-                        pageError = null
-                    )
-                }
+        if (!isSafeHttpUrl(newUrl)) return
+        val current = (webView.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: latestTab().url
+        if (!isSameBaseDomainOrBlank(current, newUrl)) return
+        (webView.tag as? WebViewUiCallbacks)?.currentMainUrl = newUrl
+        viewModel.mediaExtractor.onPageNavigated(tabId, newUrl)
+        webView.post {
+            val t = latestTab()
+            if (t.incognito) viewModel.recordIncognitoOrigin(newUrl)
+            viewModel.updateTab(tabId) {
+                it.copy(
+                    url = newUrl,
+                    subtitle = newUrl,
+                    canGoBack = webView.canGoBack(),
+                    canGoForward = webView.canGoForward(),
+                    pageError = null
+                )
             }
         }
     }
 
     @JavascriptInterface
     fun onSpaHistoryChanged(newUrl: String) {
-        if (!newUrl.startsWith("http://", true) && !newUrl.startsWith("https://", true)) return
+        if (!isSafeHttpUrl(newUrl)) return
         val t = latestTab()
+        val current = (webView.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
+        if (!isSameBaseDomainOrBlank(current, newUrl)) return
         val curHost = viewModel.adBlockEngine.extractHost(t.url)
         val newHost = viewModel.adBlockEngine.extractHost(newUrl)
         if (curHost != null && newHost != null &&
@@ -234,8 +255,10 @@ internal class UdmJsBridge(
 
     @JavascriptInterface
     fun onAntiAdblockDetected(reason: String) {
+        val safeReason = reason.trim().take(MAX_REASON_LENGTH)
+        if (safeReason.isBlank()) return
         webView.post {
-            viewModel.onAntiAdblockDetected(tabId, reason)
+            viewModel.onAntiAdblockDetected(tabId, safeReason)
         }
     }
 
@@ -291,7 +314,7 @@ internal class UdmJsBridge(
             CookieManager.getInstance().getCookie(url)
                 ?: CookieManager.getInstance().getCookie(effectiveReferer)
         }.getOrNull().orEmpty()
-        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(appContext)
         val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
             buildMap {
                 if (effectiveReferer.isNotBlank()) put("Referer", effectiveReferer)
@@ -338,7 +361,7 @@ internal class UdmJsBridge(
         val s = latestSettings()
         val page = (webView.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: t.url
         val cookie = runCatching { CookieManager.getInstance().getCookie(page) }.getOrNull().orEmpty()
-        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(appContext)
         val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
             buildMap {
                 if (page.isNotBlank()) put("Referer", page)
@@ -415,7 +438,7 @@ internal class UdmJsBridge(
         val cookie = runCatching {
             CookieManager.getInstance().getCookie(frameUrl) ?: CookieManager.getInstance().getCookie(page)
         }.getOrNull().orEmpty()
-        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(context)
+        val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(appContext)
         val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
             buildMap {
                 if (frameUrl.isNotBlank()) put("Referer", frameUrl)
@@ -625,9 +648,15 @@ internal class UdmJsBridge(
 
     @JavascriptInterface
     fun onElementHidden(tagName: String) {
-        webView.post { viewModel.showToast("Hidden <${tagName.lowercase()}> element") }
+        val clean = tagName.trim().lowercase()
+        if (!SAFE_TAG_NAME_REGEX.matches(clean)) return
+        webView.post { viewModel.showToast("Hidden <$clean> element") }
     }
 }
+
+internal const val MAX_BRIDGE_URL_LENGTH = 4096
+internal const val MAX_REASON_LENGTH = 160
+internal val SAFE_TAG_NAME_REGEX = Regex("^[a-z0-9_-]{1,24}$")
 
 private fun isPrivateOrLoopbackHost(host: String): Boolean {
     val clean = host.trim().lowercase().removePrefix("[").removeSuffix("]")

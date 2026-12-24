@@ -854,8 +854,6 @@ class StreamingEngineIntegrationTest {
                     isHls = isHls,
                     mimeType = mimeType,
                     pageUrl = if (newPageUrl.isNotBlank()) newPageUrl else cur.pageUrl,
-                    etag = "",
-                    lastModified = "",
                     retryCount = 0,
                     speedBytesPerSec = 0L,
                     status = status,

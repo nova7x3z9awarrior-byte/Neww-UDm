@@ -73,3 +73,18 @@ data class PendingDownloadPrompt(
     val responseHeaders: Map<String, String> = emptyMap(),
     val isProbing: Boolean = false
 )
+
+data class RefreshMismatchPrompt(
+    val downloadId: String,
+    val targetFileName: String,
+    val reason: String,
+    val existingBytes: Long,
+    val newTotalBytes: Long,
+    val mediaUrl: String,
+    val headers: Map<String, String>,
+    val pageUrl: String,
+    val isHls: Boolean? = null,
+    val isDash: Boolean? = null,
+    val suggestedFileName: String? = null
+)
+

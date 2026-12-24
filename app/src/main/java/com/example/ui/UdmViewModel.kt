@@ -56,6 +56,7 @@ import com.example.download.DuplicateFileConflict
 import com.example.download.FfmpegMediaEngine
 import com.example.download.PostQueueEvent
 import com.example.download.QueueMoveAction
+import com.example.download.RefreshLinkResult
 import com.example.security.VaultCrypto
 import com.example.ui.browser.BrowserMediaHelpers
 import com.example.ui.components.MainNavTab
@@ -170,6 +171,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _refreshTargetFileName = MutableStateFlow<String?>(null)
     val refreshTargetFileName: StateFlow<String?> = _refreshTargetFileName.asStateFlow()
+
+    private val _refreshInProgress = MutableStateFlow(false)
+    val refreshInProgress: StateFlow<Boolean> = _refreshInProgress.asStateFlow()
+
+    private val _refreshMismatchPrompt = MutableStateFlow<RefreshMismatchPrompt?>(null)
+    val refreshMismatchPrompt: StateFlow<RefreshMismatchPrompt?> = _refreshMismatchPrompt.asStateFlow()
 
     // Pre-download confirmation modal ("Download file!")
     private val _pendingDownloadPrompt = MutableStateFlow<PendingDownloadPrompt?>(null)
@@ -453,6 +460,21 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun confirmDownloadPrompt(options: DownloadRequestOptions) {
         _pendingDownloadPrompt.value = null
+        val activeRefreshId = _refreshTargetDownloadId.value
+        if (activeRefreshId != null) {
+            _duplicateFileConflict.value = null
+            applyRefreshedLink(
+                targetId = activeRefreshId,
+                rawUrl = options.url,
+                rawHeaders = options.headers,
+                pageUrlHint = options.pageUrl,
+                isHlsHint = options.isHls,
+                isDashHint = DownloadHelpers.isDashUrl(options.url),
+                suggestedFileName = options.fileName,
+                allowRestartOnMismatch = false
+            )
+            return
+        }
         val folder = options.customFolder?.trim()
         if (!folder.isNullOrBlank()) {
             _recentFolders.update { list -> (listOf(folder) + list).distinct().take(6) }
@@ -460,6 +482,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val conflict = downloadEngine.findDuplicateConflict(options)
             if (conflict != null) {
+                if (_refreshTargetDownloadId.value != null) {
+                    _duplicateFileConflict.value = null
+                    return@launch
+                }
                 _duplicateFileConflict.value = conflict
                 return@launch
             }
@@ -592,6 +618,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             showToast("No source page saved for this link")
             return
         }
+        _duplicateFileConflict.value = null
+        _pendingDownloadPrompt.value = null
+        _refreshMismatchPrompt.value = null
+        _refreshInProgress.value = false
         _refreshTargetDownloadId.value = item.id
         _refreshTargetFileName.value = item.fileName
         openUrlInActiveOrNewTab(item.pageUrl, newTab = true)
@@ -602,36 +632,143 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelRefreshLinkFlow() {
         _refreshTargetDownloadId.value = null
         _refreshTargetFileName.value = null
+        _refreshMismatchPrompt.value = null
+        _refreshInProgress.value = false
+        _duplicateFileConflict.value = null
+    }
+
+    fun dismissRefreshMismatchPrompt() {
+        _refreshMismatchPrompt.value = null
+        showToast("Existing progress preserved")
+    }
+
+    fun confirmRefreshMismatchRestart() {
+        val prompt = _refreshMismatchPrompt.value ?: return
+        _refreshMismatchPrompt.value = null
+        applyRefreshedLink(
+            targetId = prompt.downloadId,
+            rawUrl = prompt.mediaUrl,
+            rawHeaders = prompt.headers,
+            pageUrlHint = prompt.pageUrl,
+            isHlsHint = prompt.isHls,
+            isDashHint = prompt.isDash,
+            suggestedFileName = prompt.suggestedFileName,
+            allowRestartOnMismatch = true
+        )
     }
 
     fun applyRefreshedMedia(media: DetectedMediaItem) {
         val targetId = _refreshTargetDownloadId.value ?: return
-        val cleanUrl = media.url.trim()
-        if (cleanUrl.isBlank()) {
+        applyRefreshedLink(
+            targetId = targetId,
+            rawUrl = media.url,
+            rawHeaders = media.headers,
+            pageUrlHint = media.pageUrl,
+            isHlsHint = media.isHls,
+            isDashHint = media.isDash,
+            suggestedFileName = media.name,
+            allowRestartOnMismatch = false
+        )
+    }
+
+    private fun applyRefreshedLink(
+        targetId: String,
+        rawUrl: String,
+        rawHeaders: Map<String, String>,
+        pageUrlHint: String,
+        isHlsHint: Boolean?,
+        isDashHint: Boolean?,
+        suggestedFileName: String?,
+        allowRestartOnMismatch: Boolean
+    ) {
+        if (_refreshInProgress.value) {
+            showToast("Refresh already in progress")
+            return
+        }
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isBlank() || !DownloadHelpers.isSupportedDownloadUrl(cleanUrl)) {
             showToast("Invalid refreshed link")
             return
         }
-        val activePageUrl = media.pageUrl.ifBlank { getActiveTab().url }
+        val activePageUrl = pageUrlHint.ifBlank { getActiveTab().url }
         val freshCookie = runCatching { android.webkit.CookieManager.getInstance().getCookie(cleanUrl) }.getOrNull().orEmpty()
-        val enrichedHeaders = LinkedHashMap<String, String>(media.headers)
+        val enrichedHeaders = LinkedHashMap<String, String>(rawHeaders)
         if (freshCookie.isNotBlank() && enrichedHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
             enrichedHeaders["Cookie"] = freshCookie
         }
         if (activePageUrl.isNotBlank() && enrichedHeaders.keys.none { it.equals("Referer", ignoreCase = true) }) {
             enrichedHeaders["Referer"] = activePageUrl
         }
-        downloadEngine.refreshUrlAndResume(
-            id = targetId,
-            newUrl = cleanUrl,
-            newHeaders = enrichedHeaders,
-            isHlsHint = media.isHls,
-            isDashHint = media.isDash,
-            newPageUrl = activePageUrl
-        )
-        _refreshTargetDownloadId.value = null
-        _refreshTargetFileName.value = null
-        _activeMainTab.value = MainNavTab.TRANSFERS
-        showToast("Link refreshed — resuming download")
+        _duplicateFileConflict.value = null
+        _refreshInProgress.value = true
+        viewModelScope.launch {
+            try {
+                when (
+                    val result = downloadEngine.refreshUrlAndResumeResult(
+                        id = targetId,
+                        newUrl = cleanUrl,
+                        newHeaders = enrichedHeaders,
+                        isHlsHint = isHlsHint,
+                        isDashHint = isDashHint,
+                        newPageUrl = activePageUrl,
+                        allowRestartOnMismatch = allowRestartOnMismatch,
+                        suggestedFileName = suggestedFileName
+                    )
+                ) {
+                    is RefreshLinkResult.Accepted -> {
+                        if (_refreshTargetDownloadId.value == targetId) {
+                            _refreshTargetDownloadId.value = null
+                            _refreshTargetFileName.value = null
+                        }
+                        _refreshMismatchPrompt.value = null
+                        _duplicateFileConflict.value = null
+                        _activeMainTab.value = MainNavTab.TRANSFERS
+                        showToast(
+                            if (result.restartedFromScratch) {
+                                "Link refreshed — restarting download"
+                            } else {
+                                "Link refreshed — resuming download"
+                            }
+                        )
+                    }
+                    is RefreshLinkResult.ResourceMismatch -> {
+                        val targetName = _refreshTargetFileName.value.orEmpty()
+                        _refreshMismatchPrompt.value = RefreshMismatchPrompt(
+                            downloadId = result.downloadId,
+                            targetFileName = targetName,
+                            reason = result.reason,
+                            existingBytes = result.existingBytes,
+                            newTotalBytes = result.newTotalBytes,
+                            mediaUrl = cleanUrl,
+                            headers = enrichedHeaders,
+                            pageUrl = activePageUrl,
+                            isHls = isHlsHint,
+                            isDash = isDashHint,
+                            suggestedFileName = result.suggestedFileName ?: suggestedFileName
+                        )
+                    }
+                    is RefreshLinkResult.MissingOrFinished -> {
+                        if (_refreshTargetDownloadId.value == targetId) {
+                            _refreshTargetDownloadId.value = null
+                            _refreshTargetFileName.value = null
+                        }
+                        _refreshMismatchPrompt.value = null
+                        showToast(result.reason)
+                    }
+                    is RefreshLinkResult.InvalidUrl -> {
+                        showToast(result.reason)
+                    }
+                    is RefreshLinkResult.AlreadyRefreshing -> {
+                        showToast("Refresh already in progress for this download")
+                    }
+                    is RefreshLinkResult.Failed -> {
+                        showToast(result.reason)
+                    }
+                }
+            } finally {
+                _refreshInProgress.value = false
+            }
+        }
     }
 
     // WebView registry & Tab management

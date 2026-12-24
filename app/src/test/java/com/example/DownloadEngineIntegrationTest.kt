@@ -1104,8 +1104,6 @@ class DownloadEngineIntegrationTest {
                     isHls = isHls,
                     mimeType = mimeType,
                     pageUrl = if (newPageUrl.isNotBlank()) newPageUrl else it.pageUrl,
-                    etag = "",
-                    lastModified = "",
                     retryCount = 0,
                     speedBytesPerSec = 0L,
                     status = status,

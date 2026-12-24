@@ -215,6 +215,7 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
     val shields by viewModel.shieldsStats.collectAsStateWithLifecycle()
     val pendingRedirect by viewModel.pendingRedirect.collectAsStateWithLifecycle()
     val refreshTargetDownloadId by viewModel.refreshTargetDownloadId.collectAsStateWithLifecycle()
+    val refreshMismatchPrompt by viewModel.refreshMismatchPrompt.collectAsStateWithLifecycle()
     val pendingDownloadPrompt by viewModel.pendingDownloadPrompt.collectAsStateWithLifecycle()
     val duplicateConflict by viewModel.duplicateFileConflict.collectAsStateWithLifecycle()
     val recentFolders by viewModel.recentFolders.collectAsStateWithLifecycle()
@@ -431,13 +432,73 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
                 )
             }
 
-            duplicateConflict?.let { conflict ->
-                com.example.ui.transfers.DuplicateFileDialog(
-                    conflict = conflict,
-                    onKeepBoth = { viewModel.resolveDuplicateKeepBoth() },
-                    onRename = { newName -> viewModel.resolveDuplicateRename(newName) },
-                    onOverwrite = { viewModel.resolveDuplicateOverwrite() },
-                    onDismiss = { viewModel.dismissDuplicateConflict() }
+            if (refreshTargetDownloadId == null) {
+                duplicateConflict?.let { conflict ->
+                    com.example.ui.transfers.DuplicateFileDialog(
+                        conflict = conflict,
+                        onKeepBoth = { viewModel.resolveDuplicateKeepBoth() },
+                        onRename = { newName -> viewModel.resolveDuplicateRename(newName) },
+                        onOverwrite = { viewModel.resolveDuplicateOverwrite() },
+                        onDismiss = { viewModel.dismissDuplicateConflict() }
+                    )
+                }
+            }
+
+            refreshMismatchPrompt?.let { mismatch ->
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { viewModel.dismissRefreshMismatchPrompt() },
+                    containerColor = p.surface2,
+                    titleContentColor = p.textPrimary,
+                    textContentColor = p.textSecondary,
+                    title = {
+                        Text(
+                            text = "Refreshed link mismatch",
+                            fontSize = 16.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        val sizeLine = buildString {
+                            if (mismatch.existingBytes > 0L) {
+                                append("Saved: ${com.example.ui.transfers.formatBytes(mismatch.existingBytes)}")
+                            }
+                            if (mismatch.newTotalBytes > 0L) {
+                                if (isNotEmpty()) append(" • ")
+                                append("New size: ${com.example.ui.transfers.formatBytes(mismatch.newTotalBytes)}")
+                            }
+                        }
+                        Column {
+                            Text(text = mismatch.reason, fontSize = 13.sp, color = p.textSecondary)
+                            if (sizeLine.isNotBlank()) {
+                                Text(
+                                    text = sizeLine,
+                                    fontSize = 12.sp,
+                                    color = p.textPrimary,
+                                    modifier = Modifier.padding(top = 8.dp)
+                                )
+                            }
+                            Text(
+                                text = "Keep existing partial data or safely restart this same download entry from scratch.",
+                                fontSize = 12.sp,
+                                color = p.textSecondary,
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { viewModel.confirmRefreshMismatchRestart() }
+                        ) {
+                            Text("Restart safely", color = p.accent, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { viewModel.dismissRefreshMismatchPrompt() }
+                        ) {
+                            Text("Cancel", color = p.textPrimary)
+                        }
+                    }
                 )
             }
         }

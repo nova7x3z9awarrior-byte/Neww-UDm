@@ -73,8 +73,8 @@ class DownloadForegroundService : Service() {
                     releaseWakeLock()
                     clearItemNotifications()
                     withContext(Dispatchers.Main.immediate) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        runCatching { stopSelf() }
                     }
                 } else {
                     ensureWakeLock()
@@ -88,9 +88,10 @@ class DownloadForegroundService : Service() {
         val engine = (application as UdmApplication).downloadEngine
         when (intent?.action) {
             ACTION_STOP -> {
+                releaseWakeLock()
                 clearItemNotifications()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                runCatching { stopSelf() }
                 return START_NOT_STICKY
             }
             ACTION_PAUSE_ALL -> {
@@ -170,7 +171,11 @@ class DownloadForegroundService : Service() {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else 0
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+        runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
+        }.onFailure {
+            runCatching { stopSelf() }
+        }
     }
 
     private fun updateGroupedNotifications(
@@ -179,7 +184,12 @@ class DownloadForegroundService : Service() {
         telemetryMap: Map<String, DownloadLiveTelemetry>
     ) {
         if (!hasNotificationPermission()) {
-            scope.launch(Dispatchers.Main.immediate) { stopSelf() }
+            releaseWakeLock()
+            clearItemNotifications()
+            scope.launch(Dispatchers.Main.immediate) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                runCatching { stopSelf() }
+            }
             return
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -344,6 +354,19 @@ class DownloadForegroundService : Service() {
             .addAction(0, "Pause", pauseIntent)
             .addAction(0, "Cancel", cancelIntent)
             .build()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ (API 35) enforces time limits on dataSync foreground services.
+        // Pause active downloads gracefully instead of letting the system crash the app.
+        runCatching {
+            val engine = (application as? UdmApplication)?.downloadEngine
+            engine?.pauseAll()
+        }
+        releaseWakeLock()
+        clearItemNotifications()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching { stopSelf(startId) }
     }
 
     override fun onDestroy() {

@@ -13,6 +13,7 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.UnknownHostException
 import java.util.Calendar
+import kotlinx.coroutines.Job
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -274,7 +275,8 @@ internal object DownloadNetworkProber {
     fun probeServer(
         url: String,
         headers: Map<String, String>,
-        httpClient: OkHttpClient
+        httpClient: OkHttpClient,
+        parentJob: Job? = null
     ): ProbeResult {
         val safeHeaders = sanitizeHeaders(headers)
         val headReq = Request.Builder().url(url).head().apply {
@@ -282,23 +284,47 @@ internal object DownloadNetworkProber {
             header("Accept-Encoding", "identity")
         }.build()
 
-        runCatching {
-            httpClient.newCall(headReq).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                    val ranges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-                    val etag = resp.header("ETag") ?: ""
-                    val lastMod = resp.header("Last-Modified") ?: ""
-                    val disp = resp.header("Content-Disposition")
-                    val name = parseContentDispositionFileName(disp)
-                    val respMap = buildMap {
-                        for (i in 0 until resp.headers.size) {
-                            put(resp.headers.name(i), resp.headers.value(i))
-                        }
+        val headCall = httpClient.newCall(headReq)
+        val headCancelHandle = parentJob?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { headCall.cancel() }
+        }
+        try {
+            val headOutcome = runCatching {
+                headCall.execute().use { resp ->
+                    if (resp.code == 401 || resp.code == 403 || resp.code == 404 || resp.code == 410) {
+                        return@use ProbeResult(
+                            contentLength = -1L,
+                            acceptRanges = false,
+                            etag = "",
+                            suggestedName = null,
+                            probeFailed = true,
+                            httpCode = resp.code
+                        )
                     }
-                    if (len > 0L && ranges) return ProbeResult(len, true, etag, name, respMap, lastMod)
+                    if (resp.isSuccessful) {
+                        val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                        val ranges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                        val etag = resp.header("ETag") ?: ""
+                        val lastMod = resp.header("Last-Modified") ?: ""
+                        val disp = resp.header("Content-Disposition")
+                        val name = parseContentDispositionFileName(disp)
+                        val respMap = buildMap {
+                            for (i in 0 until resp.headers.size) {
+                                put(resp.headers.name(i), resp.headers.value(i))
+                            }
+                        }
+                        if (len > 0L && ranges) return@use ProbeResult(len, true, etag, name, respMap, lastMod, httpCode = resp.code)
+                    }
+                    null
                 }
-            }
+            }.getOrNull()
+            if (headOutcome != null) return headOutcome
+        } finally {
+            headCancelHandle?.dispose()
+        }
+
+        if (parentJob?.isCancelled == true) {
+            return ProbeResult(-1L, false, "", null, probeFailed = true)
         }
 
         val rangeReq = Request.Builder().url(url)
@@ -309,43 +335,56 @@ internal object DownloadNetworkProber {
             .header("Accept-Encoding", "identity")
             .build()
 
-        return runCatching {
-            httpClient.newCall(rangeReq).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206 && resp.code != 416) {
-                    return@use ProbeResult(
-                        contentLength = -1L,
-                        acceptRanges = false,
-                        etag = "",
-                        suggestedName = null,
-                        probeFailed = true,
+        val rangeCall = httpClient.newCall(rangeReq)
+        val rangeCancelHandle = parentJob?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { rangeCall.cancel() }
+        }
+        return try {
+            runCatching {
+                rangeCall.execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206 && resp.code != 416) {
+                        return@use ProbeResult(
+                            contentLength = -1L,
+                            acceptRanges = false,
+                            etag = "",
+                            suggestedName = null,
+                            probeFailed = true,
+                            httpCode = resp.code
+                        )
+                    }
+                    val cr = resp.header("Content-Range")
+                    val crDetails = DownloadHelpers.parseContentRangeDetails(cr)
+                    val total = crDetails.total
+                        ?: resp.header("Content-Length")?.toLongOrNull()
+                        ?: -1L
+                    val validPartialRange = resp.code == 206 &&
+                        crDetails.start == 0L &&
+                        (crDetails.end == null || crDetails.end >= crDetails.start) &&
+                        (crDetails.total == null || crDetails.total > 0L)
+                    val acceptRanges = validPartialRange ||
+                        (resp.code != 206 && resp.header("Accept-Ranges")?.contains("bytes", true) == true)
+                    val disp = resp.header("Content-Disposition")
+                    val name = parseContentDispositionFileName(disp)
+                    val respMap = buildMap {
+                        for (i in 0 until resp.headers.size) {
+                            put(resp.headers.name(i), resp.headers.value(i))
+                        }
+                    }
+                    ProbeResult(
+                        contentLength = total,
+                        acceptRanges = acceptRanges,
+                        etag = resp.header("ETag") ?: "",
+                        suggestedName = name,
+                        responseHeaders = respMap,
+                        lastModified = resp.header("Last-Modified") ?: "",
+                        probeFailed = false,
                         httpCode = resp.code
                     )
                 }
-                val cr = resp.header("Content-Range")
-                val crDetails = DownloadHelpers.parseContentRangeDetails(cr)
-                val total = crDetails.total
-                    ?: resp.header("Content-Length")?.toLongOrNull()
-                    ?: -1L
-                val acceptRanges = resp.code == 206 || resp.header("Accept-Ranges")?.contains("bytes", true) == true
-                val disp = resp.header("Content-Disposition")
-                val name = parseContentDispositionFileName(disp)
-                val respMap = buildMap {
-                    for (i in 0 until resp.headers.size) {
-                        put(resp.headers.name(i), resp.headers.value(i))
-                    }
-                }
-                ProbeResult(
-                    contentLength = total,
-                    acceptRanges = acceptRanges,
-                    etag = resp.header("ETag") ?: "",
-                    suggestedName = name,
-                    responseHeaders = respMap,
-                    lastModified = resp.header("Last-Modified") ?: "",
-                    probeFailed = false,
-                    httpCode = resp.code
-                )
-            }
-        }.getOrDefault(ProbeResult(-1L, false, "", null, probeFailed = true))
+            }.getOrDefault(ProbeResult(-1L, false, "", null, probeFailed = true))
+        } finally {
+            rangeCancelHandle?.dispose()
+        }
     }
 
     fun parseContentDispositionFileName(disposition: String?): String? {

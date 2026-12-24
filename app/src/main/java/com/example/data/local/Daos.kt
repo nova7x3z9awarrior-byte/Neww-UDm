@@ -82,7 +82,7 @@ interface DownloadDao {
     @Query(
         "UPDATE downloads SET url = :newUrl, headersJson = :headersJson, isHls = :isHls, mimeType = :mimeType, " +
             "pageUrl = CASE WHEN :newPageUrl != '' THEN :newPageUrl ELSE pageUrl END, " +
-            "etag = '', lastModified = '', retryCount = 0, speedBytesPerSec = 0, " +
+            "retryCount = 0, speedBytesPerSec = 0, " +
             "status = :status, errorMessage = '' WHERE id = :id"
     )
     suspend fun refreshUrl(

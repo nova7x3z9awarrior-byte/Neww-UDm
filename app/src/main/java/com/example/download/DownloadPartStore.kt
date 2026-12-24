@@ -280,10 +280,9 @@ object DownloadPartStore {
                 tmpOutput.delete()
                 return false
             }
-            if (destinationFile.exists()) destinationFile.delete()
-            if (!tmpOutput.renameTo(destinationFile)) {
-                tmpOutput.copyTo(destinationFile, overwrite = true, bufferSize = 65536)
-                tmpOutput.delete()
+            if (!StreamContainerMuxer.replaceFileSafely(tmpOutput, destinationFile)) {
+                runCatching { tmpOutput.delete() }
+                return false
             }
             val ok = destinationFile.exists() && destinationFile.length() == totalBytes
             if (ok) onProgress?.invoke(totalBytes, totalBytes)
@@ -334,10 +333,9 @@ object DownloadPartStore {
                 }
             }
             if (contiguousBytes > 0L) {
-                if (singleStreamPartFile.exists()) singleStreamPartFile.delete()
-                if (!tmpFile.renameTo(singleStreamPartFile)) {
-                    tmpFile.copyTo(singleStreamPartFile, overwrite = true, bufferSize = 65536)
-                    tmpFile.delete()
+                if (!StreamContainerMuxer.replaceFileSafely(tmpFile, singleStreamPartFile)) {
+                    runCatching { tmpFile.delete() }
+                    contiguousBytes = 0L
                 }
             } else {
                 tmpFile.delete()

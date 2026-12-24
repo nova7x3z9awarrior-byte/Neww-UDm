@@ -53,6 +53,7 @@ import com.example.download.DownloadHelpers
 import com.example.download.DownloadLiveTelemetry
 import com.example.download.DownloadProgressTracker
 import com.example.download.FfmpegMediaEngine
+import com.example.download.TransferStage
 import com.example.ui.UdmViewModel
 import com.example.ui.components.BentoCard
 import com.example.ui.components.HatchedProgressBar
@@ -85,8 +86,9 @@ internal fun TransferItemCard(
         isNetworkDownloading && telemetry != null && telemetry.totalBytes > 0L -> telemetry.totalBytes
         else -> item.totalBytes
     }
+    val isPausing = isNetworkDownloading && telemetry?.stage == TransferStage.PAUSING
     val displaySpeedBps = when {
-        isMuxing -> 0L
+        isMuxing || isPausing -> 0L
         isNetworkDownloading && telemetry != null && telemetry.isNetworkActive -> telemetry.networkSpeedBps
         else -> item.speedBytesPerSec
     }
@@ -147,7 +149,9 @@ internal fun TransferItemCard(
         }
     }
 
-    val leftMeta = if (settings.downloadPageStyle == DownloadPageStyle.COMPACT) {
+    val leftMeta = if (isPausing) {
+        "$sizeProgressStr • Pausing..."
+    } else if (settings.downloadPageStyle == DownloadPageStyle.COMPACT) {
         when (item.status) {
             DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
             DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(displaySpeedBps)} • ${formatEta(displayDownloadedBytes, displayTotalBytes, displaySpeedBps)}"

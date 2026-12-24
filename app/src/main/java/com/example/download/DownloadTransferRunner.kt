@@ -258,6 +258,7 @@ internal class DownloadTransferRunner(
                     val workers = (0 until workerCount).map {
                         async {
                             while (true) {
+                                coroutineContext.ensureActive()
                                 val nextTask = splitMutex.withLock {
                                     if (pendingQueue.isNotEmpty()) {
                                         val idx = pendingQueue.removeFirst()
@@ -513,8 +514,12 @@ internal class DownloadTransferRunner(
                             throw IllegalStateException("File not found (HTTP 404).")
                         }
                         if (resp.code == 429 || resp.code == 503) {
-                            retryDelayMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After"))
-                                ?: (800L * attempt).coerceAtMost(8_000L)
+                            retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(
+                                attempt = attempt,
+                                retryAfterMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After")),
+                                baseMs = 800L,
+                                maxMs = 8_000L
+                            )
                             throw IllegalStateException("Server busy (HTTP ${resp.code})")
                         }
                         if (resp.code == 200) {
@@ -630,7 +635,7 @@ internal class DownloadTransferRunner(
                     break
                 } else {
                     if (attempt >= maxAttempts) throw IllegalStateException("Stream ended early on part ${chunk.chunkIndex}")
-                    delay(450L * attempt)
+                    delay(MediaMergeCoordinator.computeRetryBackoffMs(attempt = attempt, baseMs = 450L, maxMs = 4_000L))
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -651,7 +656,7 @@ internal class DownloadTransferRunner(
                     msg.contains("No space left", ignoreCase = true) ||
                     msg.contains("Not enough storage", ignoreCase = true)
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
-                delay(retryDelayMs ?: (600L * attempt).coerceAtMost(4_000L))
+                delay(retryDelayMs ?: MediaMergeCoordinator.computeRetryBackoffMs(attempt = attempt, baseMs = 600L, maxMs = 4_000L))
             }
         }
     }
@@ -731,8 +736,12 @@ internal class DownloadTransferRunner(
                             throw IllegalStateException("File not found (HTTP 404).")
                         }
                         if (resp.code == 429 || resp.code == 503) {
-                            retryDelayMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After"))
-                                ?: (800L * attempt).coerceAtMost(8_000L)
+                            retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(
+                                attempt = attempt,
+                                retryAfterMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After")),
+                                baseMs = 800L,
+                                maxMs = 8_000L
+                            )
                             throw IllegalStateException("Server busy (HTTP ${resp.code})")
                         }
                         if (!resp.isSuccessful && resp.code != 206) {
@@ -905,7 +914,7 @@ internal class DownloadTransferRunner(
                     msg.contains("No space left", ignoreCase = true) ||
                     msg.contains("Not enough storage", ignoreCase = true)
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
-                delay(retryDelayMs ?: (600L * attempt).coerceAtMost(4_000L))
+                delay(retryDelayMs ?: MediaMergeCoordinator.computeRetryBackoffMs(attempt = attempt, baseMs = 600L, maxMs = 4_000L))
             }
         }
     }

@@ -815,7 +815,7 @@ class DownloadStabilizationTest {
     }
 
     @Test
-    fun refreshUrlAndResume_resumesWithChangedEtagAndMergesHeaders(): Unit = runBlocking {
+    fun refreshUrlAndResume_rejectsChangedEtagAndResumesMatchingValidators(): Unit = runBlocking {
         val payload = ByteArray(192 * 1024) { idx -> (idx * 29 + 7).toByte() }
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         servers.add(server)
@@ -827,6 +827,14 @@ class DownloadStabilizationTest {
             ex.sendResponseHeaders(403, -1)
             ex.close()
         }
+        server.createContext("/changed") { ex ->
+            ex.responseHeaders.add("Accept-Ranges", "bytes")
+            ex.responseHeaders.add("ETag", "\"new-cdn-etag\"")
+            ex.responseHeaders.add("Last-Modified", "Wed, 21 Oct 2026 10:00:00 GMT")
+            ex.responseHeaders.add("Content-Length", payload.size.toString())
+            ex.sendResponseHeaders(200, -1)
+            ex.close()
+        }
         server.createContext("/fresh") { ex ->
             if (ex.requestHeaders.getFirst("Cookie")?.contains("token=fresh") == true) {
                 seenFreshCookie.incrementAndGet()
@@ -835,8 +843,8 @@ class DownloadStabilizationTest {
                 seenReferer.incrementAndGet()
             }
             ex.responseHeaders.add("Accept-Ranges", "bytes")
-            ex.responseHeaders.add("ETag", "\"new-cdn-etag\"")
-            ex.responseHeaders.add("Last-Modified", "Wed, 21 Oct 2026 10:00:00 GMT")
+            ex.responseHeaders.add("ETag", "\"old-expired-etag\"")
+            ex.responseHeaders.add("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT")
             if (ex.requestMethod.equals("HEAD", ignoreCase = true)) {
                 ex.responseHeaders.add("Content-Length", payload.size.toString())
                 ex.sendResponseHeaders(200, -1)
@@ -886,7 +894,19 @@ class DownloadStabilizationTest {
             )
         )
 
-        engine.refreshUrlAndResume(
+        val mismatch = engine.refreshUrlAndResumeResult(
+            id = id,
+            newUrl = "http://127.0.0.1:${server.address.port}/changed",
+            newHeaders = mapOf("Cookie" to "token=fresh"),
+            isHlsHint = false,
+            isDashHint = false,
+            newPageUrl = "https://example.com/watch"
+        )
+        assertTrue("Expected ResourceMismatch when ETag changes, got $mismatch", mismatch is RefreshLinkResult.ResourceMismatch)
+        assertEquals(64L * 1024L, partFile.length())
+        assertEquals("\"old-expired-etag\"", dao.getById(id)?.etag)
+
+        val accepted = engine.refreshUrlAndResumeResult(
             id = id,
             newUrl = "http://127.0.0.1:${server.address.port}/fresh",
             newHeaders = mapOf("Cookie" to "token=fresh"),
@@ -894,6 +914,7 @@ class DownloadStabilizationTest {
             isDashHint = false,
             newPageUrl = "https://example.com/watch"
         )
+        assertTrue("Expected Accepted when validators match, got $accepted", accepted is RefreshLinkResult.Accepted)
 
         waitUntil(15_000L) { dao.getById(id)?.status == DownloadStatus.FINISHED }
         val completed = dao.getById(id)!!
@@ -952,8 +973,8 @@ class DownloadStabilizationTest {
             status = DownloadStatus.QUEUED
         )
         val updated = dao.getById(streamId)!!
-        assertEquals("", updated.etag)
-        assertEquals("", updated.lastModified)
+        assertEquals("\"old\"", updated.etag)
+        assertEquals("Mon, 01 Jan 2024 00:00:00 GMT", updated.lastModified)
         assertEquals(0, updated.retryCount)
         assertEquals("https://example.com/new-page", updated.pageUrl)
         assertTrue(updated.isHls)
@@ -1054,8 +1075,6 @@ class DownloadStabilizationTest {
                     isHls = isHls,
                     mimeType = mimeType,
                     pageUrl = if (newPageUrl.isNotBlank()) newPageUrl else it.pageUrl,
-                    etag = "",
-                    lastModified = "",
                     retryCount = 0,
                     speedBytesPerSec = 0L,
                     status = status,

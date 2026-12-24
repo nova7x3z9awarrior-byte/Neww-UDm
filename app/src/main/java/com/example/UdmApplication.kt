@@ -16,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 
 class UdmApplication : Application() {
@@ -53,7 +54,12 @@ class UdmApplication : Application() {
         redirectProtectionEngine = RedirectProtectionEngine(adBlockEngine)
         cloudflareDohDns = CloudflareDohDns { cloudflareDnsEnabled }
 
+        val baseDispatcher = Dispatcher().apply {
+            maxRequests = 24
+            maxRequestsPerHost = 6
+        }
         okHttpClient = OkHttpClient.Builder()
+            .dispatcher(baseDispatcher)
             .dns(cloudflareDohDns)
             .addInterceptor { chain ->
                 val original = chain.request()
@@ -64,9 +70,10 @@ class UdmApplication : Application() {
                 chain.proceed(reqBuilder.build())
             }
             .retryOnConnectionFailure(true)
-            .connectionPool(ConnectionPool(40, 5, TimeUnit.MINUTES))
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -113,8 +120,9 @@ class UdmApplication : Application() {
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             runCatching { adBlockEngine.trimCaches() }
             runCatching { redirectProtectionEngine.clearCaches() }
+            runCatching { cloudflareDohDns.trimCache() }
         }
-        if (level >= TRIM_MEMORY_BACKGROUND) {
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND) {
             runCatching { okHttpClient.connectionPool.evictAll() }
             runCatching { downloadEngine.clearProxyClientCache() }
         }
@@ -124,6 +132,7 @@ class UdmApplication : Application() {
         super.onLowMemory()
         runCatching { adBlockEngine.trimCaches() }
         runCatching { redirectProtectionEngine.clearCaches() }
+        runCatching { cloudflareDohDns.trimCache() }
         runCatching { okHttpClient.connectionPool.evictAll() }
         runCatching { downloadEngine.clearProxyClientCache() }
     }

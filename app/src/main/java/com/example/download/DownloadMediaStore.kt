@@ -48,7 +48,7 @@ internal class DownloadMediaStore(
             val outStream = resolver.openOutputStream(uri)
                 ?: throw IOException("Failed to open MediaStore output stream")
             outStream.use { out ->
-                FileInputStream(srcFile).use { input -> input.copyTo(out, bufferSize = 65536) }
+                FileInputStream(srcFile).use { input -> input.copyTo(out, bufferSize = 256 * 1024) }
                 out.flush()
             }
             values.clear()

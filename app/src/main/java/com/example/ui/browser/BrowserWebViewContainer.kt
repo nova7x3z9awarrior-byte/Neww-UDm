@@ -107,7 +107,10 @@ internal fun UdmWebViewContainer(
     onLoadFinished: () -> Unit,
     onLongPressTarget: (BrowserLongPressTarget) -> Unit,
     onScrollYChanged: (Int) -> Unit = {},
-    onFindDomChanged: () -> Unit = {}
+    onFindDomChanged: () -> Unit = {},
+    isPullToRefreshEnabled: () -> Boolean = { false },
+    onPullStateChanged: (Float, Boolean) -> Unit = { _, _ -> },
+    onPullRefreshTriggered: () -> Unit = {}
 ) {
     val p = LocalUdmPalette.current
     val context = LocalContext.current
@@ -183,6 +186,9 @@ internal fun UdmWebViewContainer(
                 },
                 onScrollYChanged = onScrollYChanged,
                 onFindDomChanged = onFindDomChanged,
+                isPullToRefreshEnabled = isPullToRefreshEnabled,
+                onPullStateChanged = onPullStateChanged,
+                onPullRefreshTriggered = onPullRefreshTriggered,
                 currentMainUrl = tab.url
             )
             val tapTargetState = TapTargetState()
@@ -206,6 +212,10 @@ internal fun UdmWebViewContainer(
                     databaseEnabled = !tab.incognito
                     mediaPlaybackRequiresUserGesture = false
                     allowFileAccess = false
+                    @Suppress("DEPRECATION")
+                    allowFileAccessFromFileURLs = false
+                    @Suppress("DEPRECATION")
+                    allowUniversalAccessFromFileURLs = false
                     allowContentAccess = true
                     setSupportMultipleWindows(true)
                     javaScriptCanOpenWindowsAutomatically = true
@@ -235,17 +245,81 @@ internal fun UdmWebViewContainer(
 
                 var lastTouchCssX = -1f
                 var lastTouchCssY = -1f
+                val viewConfig = android.view.ViewConfiguration.get(wrappedContext)
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                val pullController = PullToRefreshController(
+                    activationSlopPx = viewConfig.scaledTouchSlop * 1.6f,
+                    triggerThresholdPx = 96f * density,
+                    maxPullPx = 152f * density
+                )
                 setOnTouchListener { v, ev ->
-                    if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-                        val wv = v as? WebView
-                        viewModel.clearPendingScrollRestore(tabId)
-                        (wv?.tag as? WebViewUiCallbacks)?.lastUserTouchTs = System.currentTimeMillis()
-                        @Suppress("DEPRECATION")
-                        val scale = (wv?.scale?.takeIf { it > 0.1f } ?: v.resources.displayMetrics.density).coerceAtLeast(0.5f)
-                        lastTouchCssX = ev.x / scale
-                        lastTouchCssY = ev.y / scale
+                    val wv = v as? WebView
+                    val cb = wv?.tag as? WebViewUiCallbacks
+                    val scrollY = wv?.scrollY ?: 0
+                    val ptrEnabled = cb?.isPullToRefreshEnabled?.invoke() == true
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            viewModel.clearPendingScrollRestore(tabId)
+                            cb?.lastUserTouchTs = System.currentTimeMillis()
+                            @Suppress("DEPRECATION")
+                            val scale = (wv?.scale?.takeIf { it > 0.1f } ?: v.resources.displayMetrics.density).coerceAtLeast(0.5f)
+                            lastTouchCssX = ev.x / scale
+                            lastTouchCssY = ev.y / scale
+                            pullController.onDown(ev.rawX, ev.rawY, scrollY, ptrEnabled)
+                            false
+                        }
+                        MotionEvent.ACTION_POINTER_DOWN -> {
+                            if (pullController.isEngaged) {
+                                pullController.onCancel()
+                                cb?.onPullStateChanged?.invoke(0f, false)
+                            }
+                            false
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val result = pullController.onMove(
+                                rawX = ev.rawX,
+                                rawY = ev.rawY,
+                                scrollY = scrollY,
+                                pointerCount = ev.pointerCount,
+                                enabled = ptrEnabled
+                            )
+                            if (result.justEngaged && wv != null) {
+                                val cancelEv = MotionEvent.obtain(ev).apply {
+                                    action = MotionEvent.ACTION_CANCEL
+                                }
+                                wv.onTouchEvent(cancelEv)
+                                cancelEv.recycle()
+                            }
+                            if (result.consumed) {
+                                cb?.onPullStateChanged?.invoke(result.offsetPx, result.isReady)
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            val wasEngaged = pullController.isEngaged
+                            val shouldRefresh = pullController.onUp()
+                            if (wasEngaged) {
+                                cb?.onPullStateChanged?.invoke(0f, false)
+                                if (shouldRefresh && ptrEnabled) {
+                                    cb?.onPullRefreshTriggered?.invoke()
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            val wasEngaged = pullController.isEngaged
+                            pullController.onCancel()
+                            if (wasEngaged) {
+                                cb?.onPullStateChanged?.invoke(0f, false)
+                            }
+                            false
+                        }
+                        else -> false
                     }
-                    false
                 }
 
                 setOnLongClickListener { v ->
@@ -331,7 +405,7 @@ internal fun UdmWebViewContainer(
                     UdmJsBridge(
                         tabId = tabId,
                         initialTab = tab,
-                        context = context,
+                        context = context.applicationContext ?: context,
                         viewModel = viewModel,
                         webView = this,
                         tapTargetState = tapTargetState
@@ -442,7 +516,8 @@ internal fun UdmWebViewContainer(
     LaunchedEffect(
         webView, tab.url, settings.textSizePct, settings.darkPages, tab.desktopSite, tab.incognito,
         effectiveSite.thirdPartyCookies, p.isDark, onFindMatches, onFullscreenShow, onFullscreenHide,
-        onLoadFinished, onLongPressTarget, onScrollYChanged, onFindDomChanged
+        onLoadFinished, onLongPressTarget, onScrollYChanged, onFindDomChanged,
+        isPullToRefreshEnabled, onPullStateChanged, onPullRefreshTriggered
     ) {
         (webView.tag as? WebViewUiCallbacks)?.let { cb ->
             cb.onFindMatches = onFindMatches
@@ -452,6 +527,9 @@ internal fun UdmWebViewContainer(
             cb.onLongPressTarget = onLongPressTarget
             cb.onScrollYChanged = onScrollYChanged
             cb.onFindDomChanged = onFindDomChanged
+            cb.isPullToRefreshEnabled = isPullToRefreshEnabled
+            cb.onPullStateChanged = onPullStateChanged
+            cb.onPullRefreshTriggered = onPullRefreshTriggered
             cb.isDarkTheme = p.isDark
             if (tab.url.isNotBlank()) {
                 cb.currentMainUrl = tab.url

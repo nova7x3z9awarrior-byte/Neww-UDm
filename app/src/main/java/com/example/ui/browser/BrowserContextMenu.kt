@@ -194,29 +194,56 @@ fun BrowserLinkContextSheet(
 
                     HairlineDivider()
 
-                    if (target.hasDownloadableVideo) {
-                        val vid = target.videoUrl.orEmpty()
+                    if (target.hasLink) {
+                        val link = target.linkUrl.orEmpty()
                         ContextMenuActionRow(
-                            icon = Icons.Rounded.PlayArrow,
-                            label = "Open video in new tab",
+                            icon = Icons.Rounded.Add,
+                            label = "Open in new tab",
                             accented = true,
-                            testTag = "context_open_video_new_tab",
+                            testTag = "context_open_new_tab",
                             onClick = {
                                 onDismiss()
-                                onOpenInNewTab(vid)
+                                onOpenInNewTab(link)
                             }
                         )
                         HairlineDivider()
                         ContextMenuActionRow(
                             icon = Icons.AutoMirrored.Rounded.OpenInNew,
-                            label = "Open video in background tab",
-                            testTag = "context_open_video_background_tab",
+                            label = "Open in background tab",
+                            testTag = "context_open_background_tab",
                             onClick = {
                                 onDismiss()
-                                onOpenInBackgroundTab(vid)
+                                onOpenInBackgroundTab(link)
                             }
                         )
                         HairlineDivider()
+                    }
+
+                    if (target.hasDownloadableVideo) {
+                        val vid = target.videoUrl.orEmpty()
+                        if (!target.hasLink) {
+                            ContextMenuActionRow(
+                                icon = Icons.Rounded.PlayArrow,
+                                label = "Open in new tab",
+                                accented = true,
+                                testTag = "context_open_video_new_tab",
+                                onClick = {
+                                    onDismiss()
+                                    onOpenInNewTab(vid)
+                                }
+                            )
+                            HairlineDivider()
+                            ContextMenuActionRow(
+                                icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                                label = "Open in background tab",
+                                testTag = "context_open_video_background_tab",
+                                onClick = {
+                                    onDismiss()
+                                    onOpenInBackgroundTab(vid)
+                                }
+                            )
+                            HairlineDivider()
+                        }
                         ContextMenuActionRow(
                             icon = Icons.Rounded.Download,
                             label = "Download video",
@@ -278,27 +305,6 @@ fun BrowserLinkContextSheet(
 
                     if (target.hasLink) {
                         val link = target.linkUrl.orEmpty()
-                        ContextMenuActionRow(
-                            icon = Icons.Rounded.Add,
-                            label = "Open in new tab",
-                            accented = !target.hasDownloadableVideo,
-                            testTag = "context_open_new_tab",
-                            onClick = {
-                                onDismiss()
-                                onOpenInNewTab(link)
-                            }
-                        )
-                        HairlineDivider()
-                        ContextMenuActionRow(
-                            icon = Icons.AutoMirrored.Rounded.OpenInNew,
-                            label = "Open in background tab",
-                            testTag = "context_open_background_tab",
-                            onClick = {
-                                onDismiss()
-                                onOpenInBackgroundTab(link)
-                            }
-                        )
-                        HairlineDivider()
                         ContextMenuActionRow(
                             icon = Icons.Rounded.ContentCopy,
                             label = "Copy link",

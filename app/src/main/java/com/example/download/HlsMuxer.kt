@@ -1,9 +1,11 @@
 package com.example.download
 
 import android.os.StatFs
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.io.InputStream
 import org.json.JSONArray
@@ -21,8 +23,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -240,7 +241,7 @@ class HlsMuxer(
             }
         }
 
-        val semaphore = Semaphore(concurrency.coerceIn(1, 10))
+        val maxWorkers = concurrency.coerceIn(1, 8)
         val lastEmitMs = AtomicLong(0L)
 
         val initDone = completedCount.get().toInt()
@@ -250,14 +251,23 @@ class HlsMuxer(
         onProgress(HlsProgress(initDone, totalCount, initBytes, initEstTotal))
 
         suspend fun downloadSegmentList(segments: List<SegmentTask>, prefix: String) = coroutineScope {
-            val jobs = segments.map { seg ->
-                async {
-                    val segFile = File(workDir, "${prefix}_%05d.bin".format(seg.index))
-                    if (segFile.exists() && segFile.length() > 0L) {
-                        return@async
-                    }
-                    semaphore.withPermit {
+            val pending = segments.filter { seg ->
+                val segFile = File(workDir, "${prefix}_%05d.bin".format(seg.index))
+                !(segFile.exists() && segFile.length() > 0L)
+            }
+            if (pending.isEmpty()) return@coroutineScope
+            val workerCount = minOf(maxWorkers, pending.size)
+            val nextIdx = AtomicInteger(0)
+            val workers = (0 until workerCount).map {
+                launch {
+                    while (true) {
                         coroutineContext.ensureActive()
+                        if (isCancelled()) throw CancellationException("HLS download cancelled")
+                        val i = nextIdx.getAndIncrement()
+                        if (i >= pending.size) break
+                        val seg = pending[i]
+                        val segFile = File(workDir, "${prefix}_%05d.bin".format(seg.index))
+                        if (segFile.exists() && segFile.length() > 0L) continue
                         if (DownloadHelpers.isDisallowedPlaylistSubUrl(seg.url, playlistUrl)) {
                             throw IllegalStateException("Blocked unsafe HLS segment URL")
                         }
@@ -275,9 +285,9 @@ class HlsMuxer(
                             httpClient = httpClient
                         ) ?: throw IllegalStateException("Failed downloading segment ${seg.index}")
 
-                        if (!tmp.renameTo(segFile)) {
-                            tmp.copyTo(segFile, overwrite = true)
-                            tmp.delete()
+                        if (!StreamContainerMuxer.replaceFileSafely(tmp, segFile)) {
+                            runCatching { tmp.delete() }
+                            throw IllegalStateException("Failed finalizing HLS segment ${seg.index}")
                         }
 
                         val done = completedCount.incrementAndGet().toInt()
@@ -287,7 +297,7 @@ class HlsMuxer(
                         }
                         val now = System.currentTimeMillis()
                         val prev = lastEmitMs.get()
-                        if (done == totalCount || (now - prev > 250L && lastEmitMs.compareAndSet(prev, now))) {
+                        if (done == totalCount || (now - prev > 300L && lastEmitMs.compareAndSet(prev, now))) {
                             val avgSegBytes = if (done > 0) bytes / done else 0L
                             val estTotal = (avgSegBytes * totalCount).coerceAtLeast(bytes)
                             onProgress(HlsProgress(done, totalCount, bytes, estTotal))
@@ -295,7 +305,7 @@ class HlsMuxer(
                     }
                 }
             }
-            jobs.awaitAll()
+            workers.forEach { it.join() }
         }
 
         if (videoSegments.isNotEmpty()) {
@@ -548,7 +558,7 @@ class HlsMuxer(
         )
     }
 
-    private fun finalizeHlsTracks(
+    private suspend fun finalizeHlsTracks(
         workDir: File,
         outputFile: File,
         videoMapFile: File?,
@@ -561,7 +571,7 @@ class HlsMuxer(
         recordedDurationSec: Double,
         onStageProgress: ((stage: TransferStage, processedBytes: Long, totalBytes: Long, percent: Int?) -> Unit)? = null,
         isCancelled: () -> Boolean = { false }
-    ): MuxResult {
+    ): MuxResult = MediaMergeCoordinator.withMergePermit {
         val totalSegBytes = (if (videoMapFile?.exists() == true) videoMapFile.length() else 0L) +
             (if (audioMapFile?.exists() == true) audioMapFile.length() else 0L) +
             videoFiles.sumOf { if (it.exists()) it.length().coerceAtLeast(0L) else 0L } +
@@ -569,97 +579,109 @@ class HlsMuxer(
         var assembledBase = 0L
 
         var combinedVideo: File? = null
-        if (videoFiles.isNotEmpty()) {
-            val videoFile = File(workDir, "combined_video.ts")
-            val written = StreamContainerMuxer.concatenateFilesStreaming(
-                initFile = videoMapFile,
-                segmentFiles = videoFiles,
-                outputFile = videoFile,
-                onProgress = { processed, _ ->
-                    val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
-                    onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
-                },
-                isCancelled = isCancelled
-            )
-            assembledBase += written
-            combinedVideo = videoFile
-        }
-
         var combinedAudio: File? = null
-        if (audioFiles.isNotEmpty()) {
-            val audioFile = File(workDir, "combined_audio.ts")
-            StreamContainerMuxer.concatenateFilesStreaming(
-                initFile = audioMapFile,
-                segmentFiles = audioFiles,
-                outputFile = audioFile,
-                onProgress = { processed, _ ->
-                    val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
-                    onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
-                },
-                isCancelled = isCancelled
-            )
-            combinedAudio = audioFile
-        }
-
-        if (isCancelled()) throw CancellationException("HLS merge cancelled")
-
-        val result = when {
-            downloadAudioOnlyStream && combinedAudio != null && audioMapFile != null && audioMapFile.exists() -> {
-                if (!combinedAudio.renameTo(outputFile)) {
-                    combinedAudio.copyTo(outputFile, overwrite = true, bufferSize = 65536)
-                }
-                MuxResult(outputFile, isMp4Container = true, isAudioOnly = true, isLiveRecording = isLiveRecording, recordedDurationSec = recordedDurationSec)
-            }
-            combinedAudio == null && combinedVideo != null && videoMapFile != null && videoMapFile.exists() -> {
-                if (!combinedVideo.renameTo(outputFile)) {
-                    combinedVideo.copyTo(outputFile, overwrite = true, bufferSize = 65536)
-                }
-                MuxResult(outputFile, isMp4Container = true, isAudioOnly = false, isLiveRecording = isLiveRecording, recordedDurationSec = recordedDurationSec)
-            }
-            else -> {
-                val inputs = listOfNotNull(combinedVideo, combinedAudio)
-                val outcome = StreamContainerMuxer.remuxTracks(
-                    inputFiles = inputs,
-                    outputFile = outputFile,
-                    audioOnly = effectiveAudioOnly,
-                    onProgress = onStageProgress,
+        try {
+            if (videoFiles.isNotEmpty()) {
+                val videoFile = File(workDir, "combined_video.ts")
+                val written = StreamContainerMuxer.concatenateFilesStreaming(
+                    initFile = videoMapFile,
+                    segmentFiles = videoFiles,
+                    outputFile = videoFile,
+                    onProgress = { processed, _ ->
+                        val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
+                        onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
+                    },
                     isCancelled = isCancelled
                 )
-                if (outcome.success && outputFile.exists() && outputFile.length() > 0L) {
-                    MuxResult(
-                        file = outputFile,
-                        isMp4Container = outcome.container != StreamContainerMuxer.MuxContainer.WEBM,
-                        isAudioOnly = effectiveAudioOnly,
-                        extension = outcome.container.extension,
-                        mimeType = outcome.container.mimeType,
-                        isLiveRecording = isLiveRecording,
-                        recordedDurationSec = recordedDurationSec
+                assembledBase += written
+                combinedVideo = videoFile
+            }
+
+            if (audioFiles.isNotEmpty()) {
+                val audioFile = File(workDir, "combined_audio.ts")
+                StreamContainerMuxer.concatenateFilesStreaming(
+                    initFile = audioMapFile,
+                    segmentFiles = audioFiles,
+                    outputFile = audioFile,
+                    onProgress = { processed, _ ->
+                        val pct = if (totalSegBytes > 0L) (((assembledBase + processed) * 100L) / totalSegBytes).toInt().coerceIn(0, 99) else null
+                        onStageProgress?.invoke(TransferStage.ASSEMBLING, assembledBase + processed, totalSegBytes, pct)
+                    },
+                    isCancelled = isCancelled
+                )
+                combinedAudio = audioFile
+            }
+
+            if (isCancelled()) throw CancellationException("HLS merge cancelled")
+
+            val result = when {
+                downloadAudioOnlyStream && combinedAudio != null && audioMapFile != null && audioMapFile.exists() -> {
+                    if (!StreamContainerMuxer.replaceFileSafely(combinedAudio, outputFile)) {
+                        throw IllegalStateException("Failed to finalize HLS audio output. Segments preserved.")
+                    }
+                    MuxResult(outputFile, isMp4Container = true, isAudioOnly = true, isLiveRecording = isLiveRecording, recordedDurationSec = recordedDurationSec)
+                }
+                combinedAudio == null && combinedVideo != null && videoMapFile != null && videoMapFile.exists() -> {
+                    if (!StreamContainerMuxer.replaceFileSafely(combinedVideo, outputFile)) {
+                        throw IllegalStateException("Failed to finalize HLS video output. Segments preserved.")
+                    }
+                    MuxResult(outputFile, isMp4Container = true, isAudioOnly = false, isLiveRecording = isLiveRecording, recordedDurationSec = recordedDurationSec)
+                }
+                else -> {
+                    val inputs = listOfNotNull(combinedVideo, combinedAudio)
+                    val outcome = StreamContainerMuxer.remuxTracks(
+                        inputFiles = inputs,
+                        outputFile = outputFile,
+                        audioOnly = effectiveAudioOnly,
+                        onProgress = onStageProgress,
+                        isCancelled = isCancelled
                     )
-                } else if (!downloadAudioOnlyStream && combinedVideo != null && combinedAudio != null) {
-                    throw IllegalStateException(
-                        outcome.errorMessage
-                            ?: "Failed to merge video and audio tracks into MP4. Segments preserved — tap Resume to retry."
-                    )
-                } else {
-                    val fallbackSource = if (downloadAudioOnlyStream) combinedAudio else (combinedVideo ?: combinedAudio)
-                    fallbackSource?.copyTo(outputFile, overwrite = true, bufferSize = 65536)
-                    MuxResult(
-                        file = outputFile,
-                        isMp4Container = false,
-                        isAudioOnly = downloadAudioOnlyStream,
-                        extension = "ts",
-                        mimeType = "video/mp2t",
-                        isLiveRecording = isLiveRecording,
-                        recordedDurationSec = recordedDurationSec
-                    )
+                    if (outcome.success && outputFile.exists() && outputFile.length() > 0L) {
+                        MuxResult(
+                            file = outputFile,
+                            isMp4Container = outcome.container != StreamContainerMuxer.MuxContainer.WEBM,
+                            isAudioOnly = effectiveAudioOnly,
+                            extension = outcome.container.extension,
+                            mimeType = outcome.container.mimeType,
+                            isLiveRecording = isLiveRecording,
+                            recordedDurationSec = recordedDurationSec
+                        )
+                    } else if (!downloadAudioOnlyStream && combinedVideo != null && combinedAudio != null) {
+                        throw IllegalStateException(
+                            outcome.errorMessage
+                                ?: "Failed to merge video and audio tracks into MP4. Segments preserved — tap Resume to retry."
+                        )
+                    } else {
+                        val fallbackSource = if (downloadAudioOnlyStream) combinedAudio else (combinedVideo ?: combinedAudio)
+                        if (fallbackSource == null || !fallbackSource.exists() || fallbackSource.length() <= 0L) {
+                            throw IllegalStateException("No HLS media data available to finalize. Segments preserved.")
+                        }
+                        if (isCancelled()) throw CancellationException("HLS merge cancelled")
+                        if (!StreamContainerMuxer.replaceFileSafely(fallbackSource, outputFile)) {
+                            throw IllegalStateException("Failed to write HLS fallback output. Segments preserved.")
+                        }
+                        MuxResult(
+                            file = outputFile,
+                            isMp4Container = false,
+                            isAudioOnly = downloadAudioOnlyStream,
+                            extension = "ts",
+                            mimeType = "video/mp2t",
+                            isLiveRecording = isLiveRecording,
+                            recordedDurationSec = recordedDurationSec
+                        )
+                    }
                 }
             }
+            val verified = StreamContainerMuxer.isPlausibleMediaOutput(result.file, "out.${result.extension}")
+            if (!verified) {
+                throw IllegalStateException("Merged HLS output failed validation. Original segments preserved — tap Resume to retry.")
+            }
+            result
+        } finally {
+            // Only remove temporary combined files — original vseg_/aseg_ segments stay intact until caller finishes export.
+            runCatching { combinedVideo?.delete() }
+            runCatching { combinedAudio?.delete() }
         }
-        if (result.file.exists() && result.file.length() > 0L) {
-            combinedVideo?.delete()
-            combinedAudio?.delete()
-        }
-        return result
     }
 
     private suspend fun delayWithStopCheck(totalMs: Long, shouldStop: () -> Boolean) {
@@ -710,7 +732,14 @@ class HlsMuxer(
         val rangeMatch = Regex("BYTERANGE=\"([^\"]+)\"").find(mapLine)?.groupValues?.getOrNull(1)
         val rangeHeader = rangeMatch?.let { parseByteRangeHeader(it, 0L)?.first }
         if (!outFile.exists() || outFile.length() == 0L) {
-            downloadBytes(mapUrl, headers, rangeHeader, httpClient)?.let { outFile.writeBytes(it) }
+            val tmp = File(outFile.parentFile ?: File("."), "${outFile.name}.tmp")
+            val parentJob = coroutineContext[Job]
+            val result = streamSegmentWithRetry(mapUrl, headers, rangeHeader, tmp, null, null, 3, httpClient)
+            if (result != null && result > 0L && parentJob?.isActive != false) {
+                StreamContainerMuxer.replaceFileSafely(tmp, outFile)
+            } else {
+                runCatching { tmp.delete() }
+            }
         }
         return if (outFile.exists() && outFile.length() > 0L) outFile else null
     }
@@ -916,25 +945,38 @@ class HlsMuxer(
 
 
     private suspend fun fetchText(url: String, headers: Map<String, String>, httpClient: OkHttpClient): String? {
+        val parentJob = coroutineContext[Job]
         repeat(3) { attempt ->
-            val outcome = runCatching {
-                val b = Request.Builder().url(url).get()
-                headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
-                b.header("Accept-Encoding", "identity")
-                httpClient.newCall(b.build()).execute().use { resp ->
+            coroutineContext.ensureActive()
+            var retryDelayMs = -1L
+            val b = Request.Builder().url(url).get()
+            headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
+            b.header("Accept-Encoding", "identity")
+            val call = httpClient.newCall(b.build())
+            val cancelHandle = parentJob?.invokeOnCompletion { cause ->
+                if (cause != null) runCatching { call.cancel() }
+            }
+            try {
+                call.execute().use { resp ->
                     when {
-                        resp.isSuccessful -> resp.body?.string() to 0L
-                        resp.code == 429 || resp.code == 502 || resp.code == 503 || resp.code == 504 -> {
-                            val retrySec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)
-                            null to (retrySec?.times(1000L) ?: (400L * (1 shl attempt)))
+                        resp.isSuccessful -> return resp.body?.string()
+                        resp.code == 408 || resp.code == 429 || resp.code in 500..504 -> {
+                            val retryAfter = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After"), maxMs = 8_000L)
+                            retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(attempt, retryAfterMs = retryAfter, baseMs = 400L, maxMs = 8_000L)
                         }
-                        else -> null to -1L
+                        else -> return null
                     }
                 }
-            }.getOrElse { null to (350L * (attempt + 1)) }
-            if (outcome.first != null) return outcome.first
-            if (outcome.second < 0L) return null
-            if (attempt < 2) delay(outcome.second)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                if (parentJob?.isActive == false) throw CancellationException("HLS playlist fetch cancelled")
+                retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(attempt, baseMs = 350L, maxMs = 4_000L)
+            } finally {
+                cancelHandle?.dispose()
+            }
+            if (retryDelayMs < 0L) return null
+            if (attempt < 2) delay(retryDelayMs)
         }
         return null
     }
@@ -960,8 +1002,13 @@ class HlsMuxer(
             runCatching { destTmp.delete() }
             if (!outcome.retryable) return null
             if (attempt < retries - 1) {
-                val backoffMs = outcome.retryAfterMs ?: (350L * (1L shl attempt.coerceAtMost(3)))
-                delay(backoffMs.coerceAtMost(5_000L))
+                val backoffMs = MediaMergeCoordinator.computeRetryBackoffMs(
+                    attempt = attempt,
+                    retryAfterMs = outcome.retryAfterMs,
+                    baseMs = 350L,
+                    maxMs = 6_000L
+                )
+                delay(backoffMs)
             }
         }
         return null
@@ -995,7 +1042,7 @@ class HlsMuxer(
             call.execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) {
                     val transient = resp.code == 408 || resp.code == 429 || resp.code in 500..504
-                    val retryAfterMs = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)?.times(1000L)
+                    val retryAfterMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After"), maxMs = 8_000L)
                     return@use SegmentAttemptResult(null, retryable = transient, retryAfterMs = retryAfterMs)
                 }
                 val respContentType = resp.header("Content-Type")?.lowercase().orEmpty()
@@ -1016,7 +1063,7 @@ class HlsMuxer(
                 var totalWritten = 0L
                 val buf = ByteArray(64 * 1024)
                 var checkedFirstChunk = false
-                FileOutputStream(destTmp).use { out ->
+                BufferedOutputStream(FileOutputStream(destTmp), 256 * 1024).use { out ->
                     try {
                         inputStream.use { input ->
                             while (true) {
@@ -1065,14 +1112,20 @@ class HlsMuxer(
         byteRangeHeader: String?,
         httpClient: OkHttpClient
     ): ByteArray? {
+        val parentJob = coroutineContext[Job]
         repeat(3) { attempt ->
+            coroutineContext.ensureActive()
             var retryDelayMs: Long? = null
+            val b = Request.Builder().url(url).get()
+            headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
+            b.header("Accept-Encoding", "identity")
+            if (!byteRangeHeader.isNullOrBlank()) b.header("Range", byteRangeHeader)
+            val call = httpClient.newCall(b.build())
+            val cancelHandle = parentJob?.invokeOnCompletion { cause ->
+                if (cause != null) runCatching { call.cancel() }
+            }
             try {
-                val b = Request.Builder().url(url).get()
-                headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
-                b.header("Accept-Encoding", "identity")
-                if (!byteRangeHeader.isNullOrBlank()) b.header("Range", byteRangeHeader)
-                httpClient.newCall(b.build()).execute().use { resp ->
+                call.execute().use { resp ->
                     if (resp.isSuccessful || resp.code == 206) {
                         val ct = resp.header("Content-Type")?.lowercase().orEmpty()
                         if (ct.contains("text/html")) return null
@@ -1082,13 +1135,16 @@ class HlsMuxer(
                     }
                     val transient = resp.code == 408 || resp.code == 429 || resp.code in 500..504
                     if (!transient) return null
-                    retryDelayMs = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 5L)?.times(1000L)
-                        ?: (350L * (1 shl attempt))
+                    val retryAfter = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After"), maxMs = 8_000L)
+                    retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(attempt, retryAfterMs = retryAfter, baseMs = 350L, maxMs = 8_000L)
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
-                retryDelayMs = 350L * (attempt + 1)
+                if (parentJob?.isActive == false) throw CancellationException("HLS key/map fetch cancelled")
+                retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(attempt, baseMs = 350L, maxMs = 4_000L)
+            } finally {
+                cancelHandle?.dispose()
             }
             if (attempt < 2 && retryDelayMs != null) delay(retryDelayMs!!)
         }

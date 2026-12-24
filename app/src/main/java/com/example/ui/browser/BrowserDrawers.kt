@@ -65,8 +65,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.example.data.local.BookmarkEntity
+import com.example.data.local.BookmarkFolderEntity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -344,10 +347,20 @@ fun BrowserMenuDrawer(
     onRememberAndExit: () -> Unit,
     onExitBrowser: () -> Unit,
     effectiveSiteProtection: EffectiveSiteProtection? = null,
-    onOpenSiteShields: () -> Unit = {}
+    onOpenSiteShields: () -> Unit = {},
+    bookmarks: List<BookmarkEntity> = emptyList(),
+    bookmarkFolders: List<BookmarkFolderEntity> = emptyList(),
+    onOpenBookmarkUrl: (String) -> Unit = {},
+    onOpenBookmarkInNewTab: (String) -> Unit = {},
+    onOpenBookmarkInBackgroundTab: (String) -> Unit = {},
+    onOpenBookmarkInIncognitoTab: (String) -> Unit = {},
+    onCopyBookmarkLink: (String) -> Unit = {},
+    onSaveBookmark: (id: Long?, title: String, url: String, folderId: Long) -> Unit = { _, _, _, _ -> },
+    onDeleteBookmark: (Long) -> Unit = {}
 ) {
     val p = LocalUdmPalette.current
     var dragAccum by remember { mutableFloatStateOf(0f) }
+    var showBookmarksInDrawer by remember(visible) { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedVisibility(visible = visible, enter = fadeIn(), exit = fadeOut()) {
@@ -391,6 +404,39 @@ fun BrowserMenuDrawer(
                     }
                     .testTag("browser_menu_drawer")
             ) {
+                if (showBookmarksInDrawer) {
+                    BrowserBookmarksDrawerContent(
+                        bookmarks = bookmarks,
+                        folders = bookmarkFolders,
+                        onBackToMenu = { showBookmarksInDrawer = false },
+                        onOpenUrl = { url ->
+                            onOpenBookmarkUrl(url)
+                            onCloseDrawer()
+                        },
+                        onOpenInNewTab = { url ->
+                            onOpenBookmarkInNewTab(url)
+                            onCloseDrawer()
+                        },
+                        onOpenInBackgroundTab = { url ->
+                            onOpenBookmarkInBackgroundTab(url)
+                            onCloseDrawer()
+                        },
+                        onOpenInIncognitoTab = { url ->
+                            onOpenBookmarkInIncognitoTab(url)
+                            onCloseDrawer()
+                        },
+                        onCopyLink = { url ->
+                            onCopyBookmarkLink(url)
+                        },
+                        onSaveBookmark = onSaveBookmark,
+                        onDeleteBookmark = onDeleteBookmark,
+                        onOpenFullManager = {
+                            onCloseDrawer()
+                            onShowBookmarks()
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
                 // Top quick toolbar
                 Row(
                     modifier = Modifier
@@ -463,7 +509,7 @@ fun BrowserMenuDrawer(
                 ) {
                     DrawerActionItem(Icons.Rounded.Add, "New Tab") { onNewTab(); onCloseDrawer() }
                     DrawerActionItem(Icons.Rounded.VisibilityOff, "Anonymous / Incognito Browsing", iconTint = if (activeTab.incognito) p.accent else p.textSecondary) { onNewIncognitoTab(); onCloseDrawer() }
-                    DrawerActionItem(Icons.Rounded.BookmarkBorder, "Bookmarks") { onShowBookmarks(); onCloseDrawer() }
+                    DrawerActionItem(Icons.Rounded.BookmarkBorder, "Bookmarks") { showBookmarksInDrawer = true }
                     DrawerActionItem(Icons.Rounded.History, "History") { onShowHistory(); onCloseDrawer() }
 
                     // Cloudflare
@@ -541,6 +587,7 @@ fun BrowserMenuDrawer(
 
                     DrawerActionItem(Icons.Rounded.Save, "Remember Tabs & Exit Browser/App") { onRememberAndExit(); onCloseDrawer() }
                     DrawerActionItem(Icons.AutoMirrored.Rounded.ExitToApp, "Exit Browser/App", textColor = p.danger, iconTint = p.danger) { onExitBrowser(); onCloseDrawer() }
+                }
                 }
             }
         }
