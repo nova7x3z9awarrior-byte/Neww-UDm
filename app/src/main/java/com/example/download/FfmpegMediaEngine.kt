@@ -231,8 +231,8 @@ object FfmpegMediaEngine {
             args.addAll(listOf("-i", file.absolutePath))
         }
         val hasSubtitle = !effectiveAudioOnly && subtitleFile != null && subtitleFile.exists() && subtitleFile.length() > 0L
-        if (hasSubtitle) {
-            args.addAll(listOf("-i", subtitleFile!!.absolutePath))
+        if (!effectiveAudioOnly && subtitleFile != null && subtitleFile.exists() && subtitleFile.length() > 0L) {
+            args.addAll(listOf("-i", subtitleFile.absolutePath))
         }
 
         if (effectiveAudioOnly) {

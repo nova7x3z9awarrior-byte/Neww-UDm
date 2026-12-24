@@ -415,6 +415,27 @@ object DownloadHelpers {
         }.getOrNull()
     }
 
+    const val CLEARTEXT_BLOCKED_MESSAGE =
+        "Blocked insecure HTTP link. Use an HTTPS link for this site."
+
+    fun formatUserFacingError(
+        rawMessage: String?,
+        fallback: String = "Download failed"
+    ): String {
+        val raw = rawMessage.orEmpty().trim()
+        return when {
+            raw.contains("CLEARTEXT", ignoreCase = true) &&
+                raw.contains("not permitted", ignoreCase = true) -> CLEARTEXT_BLOCKED_MESSAGE
+            raw.contains("cleartext", ignoreCase = true) &&
+                raw.contains("http", ignoreCase = true) -> CLEARTEXT_BLOCKED_MESSAGE
+            raw.contains("ENOSPC", ignoreCase = true) ||
+                raw.contains("No space left", ignoreCase = true) ||
+                raw.contains("Not enough storage", ignoreCase = true) ->
+                "Not enough storage space to continue download. Existing parts preserved."
+            else -> raw.ifBlank { fallback }
+        }
+    }
+
     fun computeSha256(file: java.io.File): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(65536)

@@ -8,15 +8,22 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.browser.MediaMetadataResolver
+import com.example.browser.MediaUrlUtils
 import com.example.data.local.AppDatabase
 import com.example.data.local.DownloadChunkEntity
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.SettingsRepository
+import com.example.data.preferences.UdmSettings
+import com.example.security.VaultCrypto
+import com.example.ui.UdmRedirectRuleHelpers
+import com.example.ui.UdmVaultController
 import com.example.ui.browser.ALLOWED_EXTERNAL_SCHEMES
+import com.example.ui.browser.BrowserLongPressTarget
 import com.example.ui.browser.MAX_BRIDGE_URL_LENGTH
 import com.example.ui.browser.PullToRefreshController
 import com.example.ui.browser.SAFE_TAG_NAME_REGEX
+import com.example.ui.normalizeSafeBookmarkUrl
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -695,5 +702,116 @@ class RefreshLinkAndReliabilityTest {
         val redacted = MediaMetadataResolver.redactSensitiveUrl("https://cdn.example.com/v.mp4?token=SECRET123&sig=ABC")
         assertFalse("Token must be redacted: $redacted", redacted.contains("SECRET123"))
         assertFalse("Signature must be redacted: $redacted", redacted.contains("ABC"))
+    }
+
+    @Test
+    fun bookmarkUrlValidation_allowsOnlyHttpAndHttpsWithValidHost() {
+        assertEquals("https://example.com/path", normalizeSafeBookmarkUrl("https://example.com/path"))
+        assertEquals("http://example.com:8080/a", normalizeSafeBookmarkUrl("http://example.com:8080/a"))
+        assertEquals("https://example.com", normalizeSafeBookmarkUrl("example.com"))
+        assertEquals("https://localhost:3000/test", normalizeSafeBookmarkUrl("localhost:3000/test"))
+        assertEquals(null, normalizeSafeBookmarkUrl(""))
+        assertEquals(null, normalizeSafeBookmarkUrl("   "))
+        assertEquals(null, normalizeSafeBookmarkUrl("javascript:alert(1)"))
+        assertEquals(null, normalizeSafeBookmarkUrl("file:///etc/passwd"))
+        assertEquals(null, normalizeSafeBookmarkUrl("content://com.android.providers/media"))
+        assertEquals(null, normalizeSafeBookmarkUrl("data:text/html,<h1>x</h1>"))
+        assertEquals(null, normalizeSafeBookmarkUrl("ftp://example.com/file"))
+        assertEquals(null, normalizeSafeBookmarkUrl("https://"))
+    }
+
+    @Test
+    fun contextMenuPrimaryUrl_prefersLinkOverVideoWhenLinkPresent() {
+        val withBoth = BrowserLongPressTarget(
+            linkUrl = "https://example.com/watch?v=123",
+            videoUrl = "https://cdn.example.com/stream.mp4"
+        )
+        assertEquals("https://example.com/watch?v=123", withBoth.primaryUrl)
+
+        val videoOnly = BrowserLongPressTarget(
+            linkUrl = null,
+            videoUrl = "https://cdn.example.com/stream.mp4"
+        )
+        assertEquals("https://cdn.example.com/stream.mp4", videoOnly.primaryUrl)
+
+        val imageOnly = BrowserLongPressTarget(
+            imageUrl = "https://cdn.example.com/poster.jpg"
+        )
+        assertEquals("https://cdn.example.com/poster.jpg", imageOnly.primaryUrl)
+    }
+
+    @Test
+    fun formatUserFacingError_translatesCleartextAndStorageMessages() {
+        assertEquals(
+            DownloadHelpers.CLEARTEXT_BLOCKED_MESSAGE,
+            DownloadHelpers.formatUserFacingError("CLEARTEXT communication to example.com not permitted by network security policy")
+        )
+        assertEquals(
+            DownloadHelpers.CLEARTEXT_BLOCKED_MESSAGE,
+            DownloadHelpers.formatUserFacingError("Cleartext HTTP traffic not permitted")
+        )
+        assertEquals(
+            "Not enough storage space to continue download. Existing parts preserved.",
+            DownloadHelpers.formatUserFacingError("write failed: ENOSPC (No space left on device)")
+        )
+        assertEquals("HTTP 403", DownloadHelpers.formatUserFacingError("HTTP 403"))
+        assertEquals("Download failed", DownloadHelpers.formatUserFacingError(""))
+    }
+
+    @Test
+    fun redirectRuleHelpers_normalizeMergeAddAndRemove() {
+        assertEquals("*", UdmRedirectRuleHelpers.normalizeRuleDomain("", allowWildcard = true) { it })
+        assertEquals(null, UdmRedirectRuleHelpers.normalizeRuleDomain("", allowWildcard = false) { it })
+        assertEquals("example.com", UdmRedirectRuleHelpers.normalizeRuleDomain("https://www.example.com/path?a=1") { it })
+
+        var settings = UdmSettings()
+        settings = UdmRedirectRuleHelpers.applyAddRule(settings, "a.com", "b.com", allow = true)
+        assertTrue(settings.allowedRedirectPairs["a.com"]?.contains("b.com") == true)
+        // Switching to block removes it from allowed
+        settings = UdmRedirectRuleHelpers.applyAddRule(settings, "a.com", "b.com", allow = false)
+        assertFalse(settings.allowedRedirectPairs.containsKey("a.com"))
+        assertTrue(settings.blockedRedirectPairs["a.com"]?.contains("b.com") == true)
+
+        val merged = UdmRedirectRuleHelpers.mergePairs(
+            persisted = mapOf("a.com" to setOf("b.com")),
+            session = mapOf("a.com" to setOf("c.com"), "x.com" to setOf("y.com"))
+        )
+        assertEquals(setOf("b.com", "c.com"), merged["a.com"])
+        assertEquals(setOf("y.com"), merged["x.com"])
+
+        settings = UdmRedirectRuleHelpers.applyRemoveRule(settings, "a.com", "b.com", allow = false)
+        assertFalse(settings.blockedRedirectPairs.containsKey("a.com"))
+    }
+
+    @Test
+    fun vaultController_locksOutAfterFiveFailedAttemptsAndUpgradesLegacyPin() {
+        var current = UdmSettings(vaultPin = "1234")
+        val controller = UdmVaultController(
+            settingsProvider = { current },
+            updateSettings = { transform -> current = transform(current) },
+            showToast = {}
+        )
+        assertTrue(controller.isVaultLocked())
+        assertTrue(controller.verifyPin("1234"))
+        assertTrue("Legacy plaintext PIN should upgrade to hash", VaultCrypto.isPinHash(current.vaultPin))
+
+        repeat(5) { assertFalse(controller.verifyPin("0000")) }
+        assertTrue("Should be locked out after 5 wrong attempts", controller.getLockoutRemainingMs() > 0L)
+        assertFalse("Correct PIN must be blocked during lockout", controller.verifyPin("1234"))
+    }
+
+    @Test
+    fun mediaUrlUtils_sanitizesHeadersAndNormalizesKeys() {
+        val cleaned = MediaUrlUtils.sanitizeReplayHeaders(
+            mapOf(
+                "Referer" to "https://example.com/",
+                "Range" to "bytes=0-100",
+                "Sec-Fetch-Mode" to "cors",
+                "Host" to "cdn.example.com"
+            )
+        )
+        assertEquals(mapOf("Referer" to "https://example.com/"), cleaned)
+        assertEquals("https://example.com/embed/1", MediaUrlUtils.normalizeFrameKey("https://EXAMPLE.com/embed/1/#top"))
+        assertEquals("My Awesome Video", MediaUrlUtils.cleanPageTitle("My Awesome Video - Watch Online | Site"))
     }
 }

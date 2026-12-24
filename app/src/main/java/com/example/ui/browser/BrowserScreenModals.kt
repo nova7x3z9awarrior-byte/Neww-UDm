@@ -37,6 +37,7 @@ internal fun BrowserScreenModals(
     protectionStats: ProtectionStatsSnapshot,
     tempAllowRemainingSec: Long,
     refreshTargetDownloadId: String?,
+    isRefreshInProgress: Boolean = false,
     longPressTarget: BrowserLongPressTarget?,
     onDismissLongPress: () -> Unit,
     showFilesDialog: Boolean,
@@ -123,12 +124,17 @@ internal fun BrowserScreenModals(
             detectedItems = detectedMedia,
             settings = settings,
             isRefreshLinkMode = refreshTargetDownloadId != null,
+            isRefreshInProgress = isRefreshInProgress,
             currentPageUrl = activeTab.url,
             initialCategoryOverride = filesDialogCategoryOverride,
             onDismiss = onDismissFilesDialog,
             onDownload = { media ->
+                val isRefreshing = viewModel.refreshTargetDownloadId.value != null || refreshTargetDownloadId != null
+                if (isRefreshing && viewModel.refreshInProgress.value) {
+                    return@DetectedFilesDialog
+                }
                 onDismissFilesDialog()
-                if (viewModel.refreshTargetDownloadId.value != null || refreshTargetDownloadId != null) {
+                if (isRefreshing) {
                     viewModel.applyRefreshedMedia(media)
                 } else {
                     viewModel.openDownloadPrompt(

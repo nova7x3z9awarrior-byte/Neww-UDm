@@ -13,47 +13,27 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.Surface
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.offset
-import androidx.compose.ui.unit.IntOffset
-import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -107,6 +87,7 @@ fun BrowserScreen(
     val protectionStats by viewModel.protectionStats.collectAsStateWithLifecycle()
     val tempAllowGrants by viewModel.tempAllowGrants.collectAsStateWithLifecycle()
     val refreshTargetFileName by viewModel.refreshTargetFileName.collectAsStateWithLifecycle()
+    val refreshInProgress by viewModel.refreshInProgress.collectAsStateWithLifecycle()
 
     var addressValue by remember(activeTab.id) { mutableStateOf(TextFieldValue(activeTab.url)) }
     var isAddressFocused by remember { mutableStateOf(false) }
@@ -493,6 +474,7 @@ fun BrowserScreen(
             if (refreshTargetDownloadId != null) {
                 BrowserRefreshLinkBanner(
                     targetFileName = refreshTargetFileName,
+                    isVerifying = refreshInProgress,
                     onCancel = { viewModel.cancelRefreshLinkFlow() }
                 )
             }
@@ -590,179 +572,68 @@ fun BrowserScreen(
                         onTapBlank = { if (isAddressFocused) dismissAddressEdit() }
                     )
                 } else {
-                    val density = LocalDensity.current
-                    val triggerThresholdPx = remember(density) { with(density) { 96.dp.toPx() } }
-                    val restingRefreshOffsetPx = remember(density) { with(density) { 64.dp.toPx() } }
-                    val hiddenOffsetPx = remember(density) { with(density) { (-52).dp.toPx() } }
-                    val ptrEnabled = settings.pullToRefresh &&
-                        hasPage &&
-                        pageError == null &&
-                        !activeTab.isLoading &&
-                        !isPullRefreshing
-
-                    val indicatorTargetY = when {
-                        isPullRefreshing -> restingRefreshOffsetPx
-                        pullOffsetPx > 0f -> (pullOffsetPx * 0.78f).coerceAtMost(with(density) { 104.dp.toPx() })
-                        else -> hiddenOffsetPx
-                    }
-                    val animatedIndicatorY by animateFloatAsState(
-                        targetValue = indicatorTargetY,
-                        animationSpec = tween(durationMillis = if (pullOffsetPx > 0f && !isPullRefreshing) 0 else 180),
-                        label = "ptrIndicatorOffset"
-                    )
-                    val pullFraction = (pullOffsetPx / triggerThresholdPx).coerceIn(0f, 1f)
-                    val showIndicator = isPullRefreshing || pullOffsetPx > 4f || animatedIndicatorY > hiddenOffsetPx + 2f
-
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        if (hasPage && pageError !is BrowserPageError.RendererCrash) {
-                            key(activeTab.id) {
-                                UdmWebViewContainer(
-                                    tab = activeTab,
-                                    settings = settings,
-                                    viewModel = viewModel,
-                                    onFindMatches = { activeIdx, total ->
-                                        findMatchSummary = if (total > 0) "${activeIdx + 1}/$total" else "0/0"
-                                    },
-                                    onFullscreenShow = { view, cb ->
-                                        val prevView = fullscreenCustomView
-                                        val prevCb = fullscreenCallback
-                                        if (prevView != null && prevView !== view) {
-                                            runCatching { (prevView.parent as? ViewGroup)?.removeView(prevView) }
-                                        }
-                                        if (prevCb != null && prevCb !== cb) {
-                                            runCatching { prevCb.onCustomViewHidden() }
-                                        }
-                                        fullscreenCustomView = view
-                                        fullscreenCallback = cb
-                                    },
-                                    onFullscreenHide = {
-                                        fullscreenCustomView?.let { v ->
-                                            runCatching { (v.parent as? ViewGroup)?.removeView(v) }
-                                        }
-                                        fullscreenCustomView = null
-                                        fullscreenCallback = null
-                                    },
-                                    onLoadFinished = {
-                                        isPullRefreshing = false
-                                        pullOffsetPx = 0f
-                                        pullReady = false
-                                        if (showFindBar && findQuery.isNotBlank()) {
-                                            viewModel.getWebView(activeTab.id)?.findAllAsync(findQuery)
-                                        }
-                                    },
-                                    onLongPressTarget = { target -> longPressTarget = target },
-                                    onFindDomChanged = {
-                                        if (showFindBar && findQuery.isNotBlank()) {
-                                            findDomRevision += 1
-                                        }
-                                    },
-                                    isPullToRefreshEnabled = { ptrEnabled },
-                                    onPullStateChanged = { offsetPx, ready ->
-                                        pullOffsetPx = offsetPx
-                                        pullReady = ready
-                                    },
-                                    onPullRefreshTriggered = {
-                                        if (!isPullRefreshing && !activeTab.isLoading && hasPage && pageError == null) {
-                                            pullOffsetPx = 0f
-                                            pullReady = false
-                                            isPullRefreshing = true
-                                            viewModel.markUserInitiatedHistoryNav(activeTab.id)
-                                            viewModel.updateTab(activeTab.id) {
-                                                it.copy(isLoading = true, loadProgress = 10, slowLoading = false, pageError = null)
-                                            }
-                                            viewModel.getWebView(activeTab.id)?.reload()
-                                        }
-                                    }
-                                )
-                            }
-                        }
-
-                        if (pageError != null) {
-                            BrowserPageErrorOverlay(
-                                error = pageError,
-                                canGoBack = activeTab.canGoBack || (viewModel.getWebView(activeTab.id)?.canGoBack() == true),
-                                onRetry = {
-                                    if (pageError is BrowserPageError.RendererCrash) {
-                                        viewModel.retryCrashedTab(activeTab.id)
-                                    } else {
-                                        val targetUrl = pageError.url.ifBlank { activeTab.url }
-                                        viewModel.markUserInitiatedHistoryNav(activeTab.id)
-                                        viewModel.updateTab(activeTab.id) {
-                                            it.copy(pageError = null, slowLoading = false, isLoading = true, loadProgress = 10)
-                                        }
-                                        val wv = viewModel.getWebView(activeTab.id)
-                                        if (wv != null && targetUrl.isNotBlank()) {
-                                            wv.loadUrl(targetUrl)
-                                        } else {
-                                            wv?.reload()
-                                        }
-                                    }
-                                },
-                                onGoBack = { viewModel.handleBrowserBack() },
-                                onOpenStartPage = { viewModel.returnTabToStartPage(activeTab.id) }
-                            )
-                        }
-
-                        if (showIndicator) {
-                            Surface(
-                                shape = CircleShape,
-                                color = p.surface2,
-                                border = BorderStroke(
-                                    width = if (pullReady || isPullRefreshing) 1.5.dp else 1.dp,
-                                    color = if (pullReady || isPullRefreshing) p.accent else p.borderStrong
-                                ),
-                                shadowElevation = 6.dp,
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .offset { IntOffset(0, animatedIndicatorY.roundToInt()) }
-                                    .size(40.dp)
-                                    .alpha(if (isPullRefreshing) 1f else (0.35f + 0.65f * pullFraction))
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    if (isPullRefreshing) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(20.dp),
-                                            color = p.accent,
-                                            strokeWidth = 2.2.dp
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Refresh,
-                                            contentDescription = if (pullReady) "Release to refresh" else "Pull to refresh",
-                                            tint = if (pullReady) p.accent else p.textSecondary,
-                                            modifier = Modifier
-                                                .size(20.dp)
-                                                .graphicsLayer {
-                                                    rotationZ = pullFraction * 270f
-                                                    val s = 0.85f + (0.15f * pullFraction)
-                                                    scaleX = s
-                                                    scaleY = s
-                                                }
-                                        )
-                                    }
+                    BrowserWebViewViewport(
+                        activeTab = activeTab,
+                        hasPage = hasPage,
+                        pageError = pageError,
+                        settings = settings,
+                        viewModel = viewModel,
+                        pullOffsetPx = pullOffsetPx,
+                        pullReady = pullReady,
+                        isPullRefreshing = isPullRefreshing,
+                        onPullStateChanged = { offsetPx, ready ->
+                            pullOffsetPx = offsetPx
+                            pullReady = ready
+                        },
+                        onPullRefreshTriggered = {
+                            if (!isPullRefreshing && !activeTab.isLoading && hasPage && pageError == null) {
+                                pullOffsetPx = 0f
+                                pullReady = false
+                                isPullRefreshing = true
+                                viewModel.markUserInitiatedHistoryNav(activeTab.id)
+                                viewModel.updateTab(activeTab.id) {
+                                    it.copy(isLoading = true, loadProgress = 10, slowLoading = false, pageError = null)
                                 }
+                                viewModel.getWebView(activeTab.id)?.reload()
                             }
-                        }
-                    }
-
-                    var edgeDrag by remember { mutableFloatStateOf(0f) }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .width(20.dp)
-                            .align(Alignment.CenterStart)
-                            .pointerInput(Unit) {
-                                detectHorizontalDragGestures(
-                                    onDragStart = { edgeDrag = 0f },
-                                    onHorizontalDrag = { _, dragAmount ->
-                                        edgeDrag += dragAmount
-                                        if (edgeDrag > 48f) {
-                                            edgeDrag = 0f
-                                            showTabsDrawer = true
-                                        }
-                                    }
-                                )
+                        },
+                        onLoadFinished = {
+                            isPullRefreshing = false
+                            pullOffsetPx = 0f
+                            pullReady = false
+                            if (showFindBar && findQuery.isNotBlank()) {
+                                viewModel.getWebView(activeTab.id)?.findAllAsync(findQuery)
                             }
+                        },
+                        onFindMatches = { activeIdx, total ->
+                            findMatchSummary = if (total > 0) "${activeIdx + 1}/$total" else "0/0"
+                        },
+                        onFindDomChanged = {
+                            if (showFindBar && findQuery.isNotBlank()) {
+                                findDomRevision += 1
+                            }
+                        },
+                        onFullscreenShow = { view, cb ->
+                            val prevView = fullscreenCustomView
+                            val prevCb = fullscreenCallback
+                            if (prevView != null && prevView !== view) {
+                                runCatching { (prevView.parent as? ViewGroup)?.removeView(prevView) }
+                            }
+                            if (prevCb != null && prevCb !== cb) {
+                                runCatching { prevCb.onCustomViewHidden() }
+                            }
+                            fullscreenCustomView = view
+                            fullscreenCallback = cb
+                        },
+                        onFullscreenHide = {
+                            fullscreenCustomView?.let { v ->
+                                runCatching { (v.parent as? ViewGroup)?.removeView(v) }
+                            }
+                            fullscreenCustomView = null
+                            fullscreenCallback = null
+                        },
+                        onLongPressTarget = { target -> longPressTarget = target },
+                        onOpenTabsDrawer = { showTabsDrawer = true }
                     )
                 }
 
@@ -910,7 +781,9 @@ fun BrowserScreen(
             onSaveBookmark = { id, title, url, folderId ->
                 viewModel.saveOrUpdateBookmark(id, title, url, folderId)
             },
-            onDeleteBookmark = { id -> viewModel.deleteBookmark(id) }
+            onDeleteBookmark = { id -> viewModel.deleteBookmark(id) },
+            activePageTitle = if (hasPage) activeTab.title else "",
+            activePageUrl = if (hasPage) activeTab.url else ""
         )
 
         LaunchedEffect(activeTab.id) {
@@ -986,6 +859,7 @@ fun BrowserScreen(
         protectionStats = protectionStats,
         tempAllowRemainingSec = tempAllowRemainingSec,
         refreshTargetDownloadId = refreshTargetDownloadId,
+        isRefreshInProgress = refreshInProgress,
         longPressTarget = longPressTarget,
         onDismissLongPress = { longPressTarget = null },
         showFilesDialog = showFilesDialog,

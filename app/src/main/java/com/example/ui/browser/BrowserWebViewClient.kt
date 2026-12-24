@@ -29,6 +29,7 @@ import com.example.browser.ShieldBlockCategory
 import com.example.data.preferences.PopupPolicy
 import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.UdmSettings
+import com.example.download.DownloadHelpers
 import com.example.ui.BrowserTab
 import com.example.ui.UdmViewModel
 import java.io.ByteArrayInputStream
@@ -149,6 +150,13 @@ internal fun createUdmWebViewClient(
             errorCode == ERROR_UNSUPPORTED_SCHEME ||
                 errorCode == ERROR_BAD_URL ||
                 errorCode == ERROR_FILE_NOT_FOUND -> BrowserPageError.InvalidUrl(url = url, errorCode = errorCode)
+            description.contains("ERR_CLEARTEXT_NOT_PERMITTED", ignoreCase = true) ||
+                (description.contains("cleartext", ignoreCase = true) && description.contains("not permitted", ignoreCase = true)) ->
+                BrowserPageError.ConnectionFailed(
+                    url = url,
+                    errorCode = errorCode,
+                    detail = DownloadHelpers.CLEARTEXT_BLOCKED_MESSAGE
+                )
             else -> BrowserPageError.ConnectionFailed(
                 url = url,
                 errorCode = errorCode,
@@ -275,7 +283,7 @@ internal fun createUdmWebViewClient(
         if (s.darkPages && (cb?.isDarkTheme == true) &&
             !WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
         ) {
-            view?.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
+            view.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
         }
         if (!hasDocStartScript) {
             view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
@@ -339,7 +347,7 @@ internal fun createUdmWebViewClient(
             val pageHost = viewModel.adBlockEngine.extractHost(safeUrl)
             val cosmeticKey = "$safeUrl|${effective.cosmeticFiltering}|${effective.isTemporarilyAllowed}"
             if (cb?.lastCosmeticInjectedKey == cosmeticKey) {
-                view?.evaluateJavascript("window.__udmSweepAdSpaces && window.__udmSweepAdSpaces();", null)
+                view.evaluateJavascript("window.__udmSweepAdSpaces && window.__udmSweepAdSpaces();", null)
             } else if (enabledLists.contains(AdBlockEngine.LIST_UBLOCK_FILTERS) ||
                 enabledLists.contains(AdBlockEngine.LIST_EASYLIST) ||
                 enabledLists.contains(AdBlockEngine.LIST_ADGUARD_MOBILE)
@@ -354,7 +362,7 @@ internal fun createUdmWebViewClient(
         if (s.darkPages && (cb?.isDarkTheme == true) &&
             !WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)
         ) {
-            view?.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
+            view.evaluateJavascript(AdBlockEngine.DARK_PAGE_CSS_JS, null)
         }
         if (!hasDocStartScript && cb?.lastLegacyInjectedUrl != safeUrl) {
             cb?.lastLegacyInjectedUrl = safeUrl

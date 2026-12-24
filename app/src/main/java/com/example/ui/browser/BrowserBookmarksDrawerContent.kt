@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Search
@@ -103,12 +104,15 @@ internal fun BrowserBookmarksDrawerContent(
     onSaveBookmark: (id: Long?, title: String, url: String, folderId: Long) -> Unit,
     onDeleteBookmark: (Long) -> Unit,
     onOpenFullManager: () -> Unit,
+    activePageTitle: String = "",
+    activePageUrl: String = "",
     modifier: Modifier = Modifier
 ) {
     val p = LocalUdmPalette.current
     val haptics = LocalHapticFeedback.current
     var showSearch by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var selectedFolderId by remember { mutableLongStateOf(-1L) } // -1L = All, 0L = Root
     var sortMode by remember { mutableStateOf(DrawerBookmarkSort.ALPHA) }
     var actionBookmark by remember { mutableStateOf<BookmarkEntity?>(null) }
     var viewBookmark by remember { mutableStateOf<BookmarkEntity?>(null) }
@@ -123,12 +127,16 @@ internal fun BrowserBookmarksDrawerContent(
         }
     }
 
-    val displayed = remember(bookmarks, searchQuery, sortMode) {
+    val displayed = remember(bookmarks, searchQuery, sortMode, selectedFolderId) {
         val q = searchQuery.trim()
+        val folderFiltered = when {
+            selectedFolderId == -1L -> bookmarks
+            else -> bookmarks.filter { it.folderId == selectedFolderId }
+        }
         val filtered = if (q.isBlank()) {
-            bookmarks
+            folderFiltered
         } else {
-            bookmarks.filter { it.title.contains(q, true) || it.url.contains(q, true) }
+            folderFiltered.filter { it.title.contains(q, true) || it.url.contains(q, true) }
         }
         when (sortMode) {
             DrawerBookmarkSort.ALPHA -> filtered.sortedBy { it.title.lowercase() }
@@ -247,6 +255,26 @@ internal fun BrowserBookmarksDrawerContent(
 
         HairlineDivider()
 
+        if (folders.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("drawer_bookmarks_folder_chips"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DrawerFolderChip("All", selectedFolderId == -1L) { selectedFolderId = -1L }
+                DrawerFolderChip("Root", selectedFolderId == 0L) { selectedFolderId = 0L }
+                folders.forEach { folder ->
+                    DrawerFolderChip(folder.name, selectedFolderId == folder.id) {
+                        selectedFolderId = folder.id
+                    }
+                }
+            }
+            HairlineDivider()
+        }
+
         if (displayed.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -353,7 +381,7 @@ internal fun BrowserBookmarksDrawerContent(
 
         HairlineDivider()
 
-        // Compact footer with sort indicator + full folder manager shortcut
+        // Compact footer with sort indicator + quick add current page + folder manager shortcut
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -368,16 +396,34 @@ internal fun BrowserBookmarksDrawerContent(
                 color = p.textSecondary,
                 fontSize = 11.sp
             )
-            IconButton(
-                onClick = onOpenFullManager,
-                modifier = Modifier.testTag("drawer_bookmarks_manage_btn")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.CreateNewFolder,
-                    contentDescription = "Manage bookmarks and folders",
-                    tint = p.accent,
-                    modifier = Modifier.size(20.dp)
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (activePageUrl.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            val targetFolder = if (selectedFolderId > 0L) selectedFolderId else 0L
+                            onSaveBookmark(null, activePageTitle.ifBlank { activePageUrl }, activePageUrl, targetFolder)
+                        },
+                        modifier = Modifier.testTag("drawer_bookmarks_add_current_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkAdd,
+                            contentDescription = "Add current page to bookmarks",
+                            tint = p.accent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onOpenFullManager,
+                    modifier = Modifier.testTag("drawer_bookmarks_manage_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CreateNewFolder,
+                        contentDescription = "Manage bookmarks and folders",
+                        tint = p.accent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }

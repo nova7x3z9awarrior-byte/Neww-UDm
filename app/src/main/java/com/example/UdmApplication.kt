@@ -117,12 +117,18 @@ class UdmApplication : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+        @Suppress("DEPRECATION")
+        val runningLow = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            level >= TRIM_MEMORY_RUNNING_LOW
+        @Suppress("DEPRECATION")
+        val runningCritical = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            level >= TRIM_MEMORY_RUNNING_CRITICAL
+        if (level >= TRIM_MEMORY_UI_HIDDEN || runningLow) {
             runCatching { adBlockEngine.trimCaches() }
             runCatching { redirectProtectionEngine.clearCaches() }
             runCatching { cloudflareDohDns.trimCache() }
         }
-        if (level >= TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND) {
+        if (level >= TRIM_MEMORY_BACKGROUND || runningCritical) {
             runCatching { okHttpClient.connectionPool.evictAll() }
             runCatching { downloadEngine.clearProxyClientCache() }
         }

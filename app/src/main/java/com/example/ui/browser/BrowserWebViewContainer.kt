@@ -303,7 +303,7 @@ internal fun UdmWebViewContainer(
                             if (wasEngaged) {
                                 cb?.onPullStateChanged?.invoke(0f, false)
                                 if (shouldRefresh && ptrEnabled) {
-                                    cb?.onPullRefreshTriggered?.invoke()
+                                    cb.onPullRefreshTriggered.invoke()
                                 }
                                 true
                             } else {

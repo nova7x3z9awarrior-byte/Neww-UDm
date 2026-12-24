@@ -364,6 +364,7 @@ class HlsMuxer(
         var nextVideoSeq = 0
         var nextAudioSeq = 0
         var totalBytes = 0L
+        var lastDiskCheckBytes = 0L
         var recordedDurationSec = 0.0
         var consecutiveErrors = 0
         var videoMapFile: File? = null
@@ -448,6 +449,10 @@ class HlsMuxer(
                     savedVideoFiles.add(dest)
                     nextVideoSeq++
                     totalBytes += written
+                    if (totalBytes - lastDiskCheckBytes >= 32L * 1024L * 1024L) {
+                        lastDiskCheckBytes = totalBytes
+                        ensureEnoughDiskSpace(workDir, maxOf(32L * 1024L * 1024L, written * 8L))
+                    }
                     recordedDurationSec += seg.durationSec.coerceAtLeast(0.0)
                     fetchedAny = true
                     consecutiveErrors = 0
@@ -484,6 +489,10 @@ class HlsMuxer(
                     savedAudioFiles.add(dest)
                     nextAudioSeq++
                     totalBytes += written
+                    if (totalBytes - lastDiskCheckBytes >= 32L * 1024L * 1024L) {
+                        lastDiskCheckBytes = totalBytes
+                        ensureEnoughDiskSpace(workDir, maxOf(32L * 1024L * 1024L, written * 8L))
+                    }
                     if (videoSegs.isEmpty()) recordedDurationSec += seg.durationSec.coerceAtLeast(0.0)
                     fetchedAny = true
                     consecutiveErrors = 0

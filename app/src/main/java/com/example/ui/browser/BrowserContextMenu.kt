@@ -65,8 +65,8 @@ data class BrowserLongPressTarget(
     val hasBlobVideo: Boolean = false
 ) {
     val primaryUrl: String
-        get() = videoUrl?.takeIf(::isDownloadableHttpUrl)
-            ?: linkUrl?.takeIf(::isDownloadableHttpUrl)
+        get() = linkUrl?.takeIf(::isDownloadableHttpUrl)
+            ?: videoUrl?.takeIf(::isDownloadableHttpUrl)
             ?: imageUrl?.takeIf(::isDownloadableHttpUrl)
             ?: posterUrl?.takeIf(::isDownloadableHttpUrl)
             ?: ""

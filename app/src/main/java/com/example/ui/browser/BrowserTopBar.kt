@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -383,13 +386,15 @@ internal fun BrowserTopAddressBar(
 @Composable
 internal fun BrowserRefreshLinkBanner(
     targetFileName: String? = null,
+    isVerifying: Boolean = false,
     onCancel: () -> Unit
 ) {
     val p = LocalUdmPalette.current
-    val bannerText = if (!targetFileName.isNullOrBlank()) {
-        "Refresh Link: $targetFileName — play media, then tap Files"
-    } else {
-        "Refresh Link Mode: Play media, then tap Files icon"
+    val bannerText = when {
+        isVerifying && !targetFileName.isNullOrBlank() -> "Verifying refreshed link for $targetFileName..."
+        isVerifying -> "Verifying refreshed link..."
+        !targetFileName.isNullOrBlank() -> "Refresh Link: $targetFileName — play media, then tap Files"
+        else -> "Refresh Link Mode: Play media, then tap Files icon"
     }
     Row(
         modifier = Modifier
@@ -400,15 +405,27 @@ internal fun BrowserRefreshLinkBanner(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(
-            text = bannerText,
-            color = p.accent,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isVerifying) {
+                CircularProgressIndicator(
+                    color = p.accent,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = bannerText,
+                color = p.accent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         Text(
             text = "Cancel",
             color = p.textPrimary,

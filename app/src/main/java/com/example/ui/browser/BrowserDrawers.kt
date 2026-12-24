@@ -356,7 +356,9 @@ fun BrowserMenuDrawer(
     onOpenBookmarkInIncognitoTab: (String) -> Unit = {},
     onCopyBookmarkLink: (String) -> Unit = {},
     onSaveBookmark: (id: Long?, title: String, url: String, folderId: Long) -> Unit = { _, _, _, _ -> },
-    onDeleteBookmark: (Long) -> Unit = {}
+    onDeleteBookmark: (Long) -> Unit = {},
+    activePageTitle: String = "",
+    activePageUrl: String = ""
 ) {
     val p = LocalUdmPalette.current
     var dragAccum by remember { mutableFloatStateOf(0f) }
@@ -434,6 +436,8 @@ fun BrowserMenuDrawer(
                             onCloseDrawer()
                             onShowBookmarks()
                         },
+                        activePageTitle = activePageTitle,
+                        activePageUrl = activePageUrl,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {

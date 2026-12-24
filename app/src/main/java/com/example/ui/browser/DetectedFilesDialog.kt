@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -57,6 +59,7 @@ fun DetectedFilesDialog(
     detectedItems: List<DetectedMediaItem>,
     settings: UdmSettings,
     isRefreshLinkMode: Boolean,
+    isRefreshInProgress: Boolean = false,
     currentPageUrl: String = "",
     initialCategoryOverride: String? = null,
     onDismiss: () -> Unit,
@@ -206,6 +209,31 @@ fun DetectedFilesDialog(
             )
         }
 
+        if (isRefreshLinkMode && isRefreshInProgress) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(p.accentSoft)
+                    .border(1.dp, p.accent, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(
+                    color = p.accent,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Verifying refreshed link...",
+                    color = p.accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
         if (visibleItems.isEmpty()) {
             BentoCard(
                 shape = RoundedCornerShape(18.dp),
@@ -250,6 +278,7 @@ fun DetectedFilesDialog(
                     DetectedMediaItemRow(
                         item = item,
                         isRefreshLinkMode = isRefreshLinkMode,
+                        isRefreshInProgress = isRefreshInProgress,
                         onDownload = onDownload
                     )
                 }
@@ -262,6 +291,7 @@ fun DetectedFilesDialog(
 private fun DetectedMediaItemRow(
     item: DetectedMediaItem,
     isRefreshLinkMode: Boolean,
+    isRefreshInProgress: Boolean,
     onDownload: (DetectedMediaItem) -> Unit
 ) {
     val p = LocalUdmPalette.current
@@ -347,6 +377,7 @@ private fun DetectedMediaItemRow(
 
             Button(
                 onClick = { onDownload(item) },
+                enabled = !(isRefreshLinkMode && isRefreshInProgress),
                 colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -355,7 +386,11 @@ private fun DetectedMediaItemRow(
                     .height(34.dp)
             ) {
                 Text(
-                    text = if (isRefreshLinkMode) "Use Link" else "Download",
+                    text = when {
+                        isRefreshLinkMode && isRefreshInProgress -> "Verifying..."
+                        isRefreshLinkMode -> "Use Link"
+                        else -> "Download"
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                 )

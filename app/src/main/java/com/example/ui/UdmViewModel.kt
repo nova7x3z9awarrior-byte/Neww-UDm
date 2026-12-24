@@ -76,8 +76,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 
 class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -186,13 +184,19 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     private val _duplicateFileConflict = MutableStateFlow<DuplicateFileConflict?>(null)
     val duplicateFileConflict: StateFlow<DuplicateFileConflict?> = _duplicateFileConflict.asStateFlow()
 
-    // Hidden downloads vault state
-    private val _showHiddenTransfers = MutableStateFlow(false)
-    val showHiddenTransfers: StateFlow<Boolean> = _showHiddenTransfers.asStateFlow()
-
-    private val _vaultFailedAttempts = MutableStateFlow(0)
-    @Volatile
-    private var vaultLockedUntilMs: Long = 0L
+    // Modular controllers & helpers
+    private val vaultController = UdmVaultController(
+        settingsProvider = { settings.value },
+        updateSettings = ::updateSettings,
+        showToast = ::showToast
+    )
+    private val backupManager = UdmBackupManager(
+        downloadDao = downloadDao,
+        browserDao = browserDao,
+        settingsRepo = settingsRepo,
+        downloadEngine = downloadEngine
+    )
+    val showHiddenTransfers: StateFlow<Boolean> = vaultController.showHiddenTransfers
 
     private val _recentFolders = MutableStateFlow(
         listOf(
@@ -1833,36 +1837,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun mergedAllowedRedirectPairs(): Map<String, Set<String>> {
-        val persisted = settings.value.allowedRedirectPairs
-        if (sessionAllowedRedirects.isEmpty()) return persisted
-        val merged = persisted.mapValues { it.value.toMutableSet() }.toMutableMap()
-        sessionAllowedRedirects.forEach { (src, targets) ->
-            merged.getOrPut(src) { mutableSetOf() }.addAll(targets)
-        }
-        return merged
-    }
+    fun mergedAllowedRedirectPairs(): Map<String, Set<String>> =
+        UdmRedirectRuleHelpers.mergePairs(settings.value.allowedRedirectPairs, sessionAllowedRedirects)
 
-    fun mergedBlockedRedirectPairs(): Map<String, Set<String>> {
-        val persisted = settings.value.blockedRedirectPairs
-        if (sessionBlockedRedirects.isEmpty()) return persisted
-        val merged = persisted.mapValues { it.value.toMutableSet() }.toMutableMap()
-        sessionBlockedRedirects.forEach { (src, targets) ->
-            merged.getOrPut(src) { mutableSetOf() }.addAll(targets)
-        }
-        return merged
-    }
+    fun mergedBlockedRedirectPairs(): Map<String, Set<String>> =
+        UdmRedirectRuleHelpers.mergePairs(settings.value.blockedRedirectPairs, sessionBlockedRedirects)
 
-    private fun normalizeRuleDomain(raw: String, allowWildcard: Boolean = false): String? {
-        val trimmed = raw.trim().lowercase()
-        if (trimmed.isBlank()) return if (allowWildcard) "*" else null
-        if (allowWildcard && trimmed == "*") return "*"
-        val noScheme = trimmed.removePrefix("https://").removePrefix("http://")
-            .substringBefore('/').substringBefore('?').substringBefore(':')
-            .removePrefix("www.")
-        if (noScheme.isBlank() || !noScheme.contains('.')) return null
-        return adBlockEngine.extractBaseDomain(noScheme).ifBlank { noScheme }
-    }
+    private fun normalizeRuleDomain(raw: String, allowWildcard: Boolean = false): String? =
+        UdmRedirectRuleHelpers.normalizeRuleDomain(raw, allowWildcard) { adBlockEngine.extractBaseDomain(it) }
 
     fun addRedirectRule(sourceInput: String, targetInput: String, allow: Boolean): Boolean {
         val trimmedSource = sourceInput.trim()
@@ -1875,36 +1857,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         redirectProtectionEngine.clearCaches()
         if (allow) {
             sessionBlockedRedirects[src]?.remove(dst)
-            sessionAllowedRedirects.getOrPut(src) { java.util.Collections.synchronizedSet(mutableSetOf()) }.add(dst)
+            sessionAllowedRedirects.getOrPut(src) { Collections.synchronizedSet(mutableSetOf()) }.add(dst)
         } else {
             sessionAllowedRedirects[src]?.remove(dst)
-            sessionBlockedRedirects.getOrPut(src) { java.util.Collections.synchronizedSet(mutableSetOf()) }.add(dst)
+            sessionBlockedRedirects.getOrPut(src) { Collections.synchronizedSet(mutableSetOf()) }.add(dst)
         }
-        if (src == "*") {
-            updateSettings { s ->
-                val newAllowed = (s.allowedRedirectDomains.filterNot { it == dst } + if (allow) listOf(dst) else emptyList()).distinct()
-                val newBlocked = (s.blockedRedirectDomains.filterNot { it == dst } + if (!allow) listOf(dst) else emptyList()).distinct()
-                s.copy(allowedRedirectDomains = newAllowed, blockedRedirectDomains = newBlocked)
-            }
-        } else {
-            updateSettings { s ->
-                val allowedMap = s.allowedRedirectPairs.mapValues { it.value.toMutableSet() }.toMutableMap()
-                val blockedMap = s.blockedRedirectPairs.mapValues { it.value.toMutableSet() }.toMutableMap()
-                if (allow) {
-                    blockedMap[src]?.remove(dst)
-                    if (blockedMap[src]?.isEmpty() == true) blockedMap.remove(src)
-                    allowedMap.getOrPut(src) { mutableSetOf() }.add(dst)
-                } else {
-                    allowedMap[src]?.remove(dst)
-                    if (allowedMap[src]?.isEmpty() == true) allowedMap.remove(src)
-                    blockedMap.getOrPut(src) { mutableSetOf() }.add(dst)
-                }
-                s.copy(
-                    allowedRedirectPairs = allowedMap.mapValues { it.value.toSet() },
-                    blockedRedirectPairs = blockedMap.mapValues { it.value.toSet() }
-                )
-            }
-        }
+        updateSettings { s -> UdmRedirectRuleHelpers.applyAddRule(s, src, dst, allow) }
         return true
     }
 
@@ -1912,21 +1870,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         val src = sourceOrWildcard.trim().ifBlank { "*" }
         redirectProtectionEngine.clearCaches()
         if (allow) sessionAllowedRedirects[src]?.remove(target) else sessionBlockedRedirects[src]?.remove(target)
-        if (src == "*") {
-            updateSettings { s ->
-                if (allow) s.copy(allowedRedirectDomains = s.allowedRedirectDomains - target)
-                else s.copy(blockedRedirectDomains = s.blockedRedirectDomains - target)
-            }
-        } else {
-            updateSettings { s ->
-                val map = (if (allow) s.allowedRedirectPairs else s.blockedRedirectPairs)
-                    .mapValues { it.value.toMutableSet() }.toMutableMap()
-                map[src]?.remove(target)
-                if (map[src]?.isEmpty() == true) map.remove(src)
-                if (allow) s.copy(allowedRedirectPairs = map.mapValues { it.value.toSet() })
-                else s.copy(blockedRedirectPairs = map.mapValues { it.value.toSet() })
-            }
-        }
+        updateSettings { s -> UdmRedirectRuleHelpers.applyRemoveRule(s, src, target, allow) }
     }
 
     fun toggleRedirectRuleDisposition(sourceOrWildcard: String, target: String, currentlyAllowed: Boolean) {
@@ -2130,12 +2074,11 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveOrUpdateBookmark(bookmarkId: Long?, titleInput: String, urlInput: String, folderId: Long = 0L) {
-        val rawUrl = urlInput.trim()
-        if (rawUrl.isBlank()) {
-            showToast("Enter a valid URL")
+        val cleanUrl = normalizeSafeBookmarkUrl(urlInput)
+        if (cleanUrl == null) {
+            showToast("Enter a valid http:// or https:// URL")
             return
         }
-        val cleanUrl = if (rawUrl.contains("://")) rawUrl else "https://$rawUrl"
         val cleanTitle = titleInput.trim().ifBlank { cleanUrl }
         viewModelScope.launch {
             val existingByUrl = browserDao.getBookmarkByUrl(cleanUrl)
@@ -2287,181 +2230,27 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setShowHiddenTransfers(show: Boolean) {
-        _showHiddenTransfers.value = show
-    }
+    fun setShowHiddenTransfers(show: Boolean) = vaultController.setShowHiddenTransfers(show)
 
-    fun getVaultPinLockoutRemainingMs(): Long {
-        val remaining = vaultLockedUntilMs - System.currentTimeMillis()
-        return if (remaining > 0L) remaining else 0L
-    }
+    fun getVaultPinLockoutRemainingMs(): Long = vaultController.getLockoutRemainingMs()
 
-    fun isVaultLocked(): Boolean = settings.value.vaultPin.isNotBlank()
+    fun isVaultLocked(): Boolean = vaultController.isVaultLocked()
 
-    fun verifyVaultPin(pin: String): Boolean {
-        if (getVaultPinLockoutRemainingMs() > 0L) return false
-        val stored = settings.value.vaultPin
-        if (stored.isBlank()) return true
-        val matched = VaultCrypto.verifyPin(pin, stored)
-        if (matched) {
-            _vaultFailedAttempts.value = 0
-            vaultLockedUntilMs = 0L
-            if (!VaultCrypto.isPinHash(stored)) {
-                updateSettings { it.copy(vaultPin = VaultCrypto.hashPin(pin.trim())) }
-            }
-        } else {
-            val fails = _vaultFailedAttempts.value + 1
-            _vaultFailedAttempts.value = fails
-            if (fails >= 5) {
-                val backoffSec = (30L * (1L shl (fails - 5).coerceAtMost(4))).coerceAtMost(300L)
-                vaultLockedUntilMs = System.currentTimeMillis() + backoffSec * 1000L
-            }
-        }
-        return matched
-    }
+    fun verifyVaultPin(pin: String): Boolean = vaultController.verifyPin(pin)
 
-    fun updateVaultPin(newPin: String, currentPin: String = ""): Boolean {
-        val stored = settings.value.vaultPin
-        if (stored.isNotBlank()) {
-            if (getVaultPinLockoutRemainingMs() > 0L) {
-                val secs = (getVaultPinLockoutRemainingMs() / 1000L).coerceAtLeast(1L)
-                showToast("Too many attempts. Try again in ${secs}s")
-                return false
-            }
-            if (!verifyVaultPin(currentPin)) {
-                showToast("Current Vault PIN is incorrect")
-                return false
-            }
-        }
-        val clean = newPin.trim()
-        val hashed = if (clean.isEmpty()) "" else VaultCrypto.hashPin(clean)
-        updateSettings { it.copy(vaultPin = hashed) }
-        if (clean.isEmpty()) {
-            _vaultFailedAttempts.value = 0
-            vaultLockedUntilMs = 0L
-        }
-        showToast(if (clean.isEmpty()) "Vault PIN removed" else "Vault PIN updated")
-        return true
-    }
+    fun updateVaultPin(newPin: String, currentPin: String = ""): Boolean =
+        vaultController.updatePin(newPin, currentPin)
 
     // Settings helper
     fun updateSettings(transform: (UdmSettings) -> UdmSettings) {
         viewModelScope.launch { settingsRepo.update(transform) }
     }
 
-    suspend fun buildBackupJson(): String {
-        // Exclude hidden vault downloads from unauthenticated backup exports
-        val dlList = downloadDao.getAllOnce().filterNot { it.hiddenFile }
-        val arr = JSONArray().apply {
-            dlList.forEach { d ->
-                put(
-                    JSONObject()
-                        .put("fileName", d.fileName)
-                        .put("url", d.url)
-                        .put("pageUrl", d.pageUrl)
-                        .put("status", d.status.name)
-                        .put("headersJson", d.headersJson)
-                        .put("isHls", d.isHls)
-                        .put("saveFolder", d.saveFolder)
-                        .put("expectedChecksum", d.expectedChecksum)
-                )
-            }
-        }
-        val folders = browserDao.getBookmarkFoldersOnce()
-        val folderNameById = folders.associate { it.id to it.name }
-        val foldersArr = JSONArray().apply {
-            folders.forEach { f -> put(JSONObject().put("name", f.name)) }
-        }
-        val bmArr = JSONArray().apply {
-            browserDao.getBookmarksOnce().forEach { bm ->
-                put(
-                    JSONObject()
-                        .put("title", bm.title)
-                        .put("url", bm.url)
-                        .put("folderName", folderNameById[bm.folderId].orEmpty())
-                )
-            }
-        }
-        val baseJson = settingsRepo.exportJson(arr)
-        return JSONObject(baseJson)
-            .put("bookmarkFolders", foldersArr)
-            .put("bookmarks", bmArr)
-            .toString(2)
-    }
+    suspend fun buildBackupJson(): String = backupManager.buildBackupJson()
 
     suspend fun restoreFromBackupJson(raw: String): Boolean {
-        val ok = settingsRepo.importJson(raw)
-        if (ok) {
-            runCatching {
-                val root = JSONObject(raw)
-                val folderIdByName = hashMapOf<String, Long>()
-                browserDao.getBookmarkFoldersOnce().forEach { folderIdByName[it.name.lowercase()] = it.id }
-                val foldersArr = root.optJSONArray("bookmarkFolders")
-                if (foldersArr != null) {
-                    for (i in 0 until foldersArr.length()) {
-                        val obj = foldersArr.optJSONObject(i) ?: continue
-                        val name = obj.optString("name").trim()
-                        if (name.isNotBlank() && !folderIdByName.containsKey(name.lowercase())) {
-                            val newId = browserDao.insertBookmarkFolder(BookmarkFolderEntity(name = name))
-                            if (newId > 0L) folderIdByName[name.lowercase()] = newId
-                        }
-                    }
-                }
-                val bmArr = root.optJSONArray("bookmarks")
-                if (bmArr != null) {
-                    val existingBmUrls = browserDao.getBookmarksOnce().map { it.url.trim().lowercase() }.toHashSet()
-                    for (i in 0 until bmArr.length()) {
-                        val obj = bmArr.optJSONObject(i) ?: continue
-                        val url = obj.optString("url").trim()
-                        if (url.isNotBlank() && existingBmUrls.add(url.lowercase())) {
-                            val fName = obj.optString("folderName").trim()
-                            val fId = if (fName.isNotBlank()) folderIdByName[fName.lowercase()] ?: 0L else 0L
-                            browserDao.insertBookmark(
-                                BookmarkEntity(
-                                    title = obj.optString("title").ifBlank { url },
-                                    url = url,
-                                    folderId = fId
-                                )
-                            )
-                        }
-                    }
-                }
-                val arr = root.optJSONArray("downloads")
-                if (arr != null && settingsRepo.getCurrent().backupIncludeDownloads) {
-                    val existingUrls = downloadDao.getAllOnce().map { it.url }.toSet()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val url = obj.optString("url").trim()
-                        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) continue
-                        if (existingUrls.contains(url)) continue
-                        val fileName = obj.optString("fileName")
-                        val pageUrl = obj.optString("pageUrl")
-                        val headersJson = obj.optString("headersJson")
-                        val headers = if (headersJson.isNotBlank()) DownloadHelpers.decodeHeaders(headersJson) else emptyMap()
-                        val isHls = obj.optBoolean("isHls", false) || DownloadHelpers.isHlsOrDashUrl(url)
-                        val saveFolder = obj.optString("saveFolder").takeIf { it.isNotBlank() }
-                        val resolvedName = fileName.takeIf { it.isNotBlank() }
-                            ?: DownloadEngine.inferFileName(url, isHls)
-                        // Never auto-start arbitrary URLs from an imported backup; restore paused for safety
-                        downloadEngine.startNewDownload(
-                            DownloadRequestOptions(
-                                url = url,
-                                fileName = resolvedName,
-                                pageUrl = pageUrl,
-                                headers = headers,
-                                isHls = isHls,
-                                customFolder = saveFolder,
-                                startImmediately = false,
-                                duplicateAction = DuplicateAction.KEEP_BOTH
-                            )
-                        )
-                    }
-                }
-            }
-            showToast("Backup restored (downloads added paused)")
-        } else {
-            showToast("Invalid backup file")
-        }
+        val ok = backupManager.restoreFromBackupJson(raw)
+        showToast(if (ok) "Backup restored (downloads added paused)" else "Invalid backup file")
         return ok
     }
 

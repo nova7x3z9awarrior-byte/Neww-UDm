@@ -220,10 +220,10 @@ object BrowserProtectionPolicy {
         nowMs: Long = System.currentTimeMillis()
     ): EffectiveSiteProtection {
         val cleanHost = normalizeHost(host)
-        val validTempAllow = tempAllow != null && !tempAllow.isExpired(nowMs) &&
+        if (tempAllow != null && !tempAllow.isExpired(nowMs) &&
             (cleanHost.isBlank() || cleanHost == normalizeHost(tempAllow.host) || cleanHost.endsWith(".${normalizeHost(tempAllow.host)}"))
-        if (validTempAllow) {
-            val remSec = ((tempAllow!!.expiresAtMs - nowMs) / 1000L).coerceAtLeast(1L)
+        ) {
+            val remSec = ((tempAllow.expiresAtMs - nowMs) / 1000L).coerceAtLeast(1L)
             return EffectiveSiteProtection(
                 host = cleanHost,
                 adBlocking = false,

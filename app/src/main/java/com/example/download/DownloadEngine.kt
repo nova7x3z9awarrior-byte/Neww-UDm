@@ -122,6 +122,27 @@ class DownloadEngine(
         fallbackDownloadsDirProvider = { fallbackDownloadsDir }
     )
 
+    private val fileManager = DownloadFileManager(
+        context = context,
+        downloadDao = downloadDao,
+        mediaStore = mediaStore,
+        activeDirProvider = { activeDir },
+        fallbackDownloadsDirProvider = { fallbackDownloadsDir }
+    )
+
+    private val finalizer = DownloadFinalizer(
+        context = context,
+        downloadDao = downloadDao,
+        settingsRepository = settingsRepository,
+        mediaStore = mediaStore,
+        progressTracker = progressTracker,
+        activeDirProvider = { activeDir },
+        onDownloadFinished = { finishedId ->
+            downloadLocks.remove(finishedId)
+            cycleCompletedCount.incrementAndGet()
+        }
+    )
+
     private val transferRunner = DownloadTransferRunner(
         context = context,
         activeDirProvider = { activeDir },
@@ -973,53 +994,16 @@ class DownloadEngine(
         }
     }
 
-    private fun hasSavedWorkingFiles(id: String): Boolean {
-        val singlePart = File(activeDir, "$id.part")
-        if (singlePart.exists() && singlePart.length() > 0L) return true
-        val partsDir = DownloadPartStore.partsDirFor(activeDir, id)
-        if (partsDir.exists() && partsDir.listFiles()?.any { it.isFile && it.name.endsWith(".bin") && it.length() > 0L } == true) {
-            return true
-        }
-        val hlsDir = File(activeDir, "hls_$id")
-        if (hlsDir.exists() && hlsDir.listFiles()?.isNotEmpty() == true) return true
-        val dashDir = File(activeDir, "dash_$id")
-        if (dashDir.exists() && dashDir.listFiles()?.isNotEmpty() == true) return true
-        return false
-    }
+    private fun hasSavedWorkingFiles(id: String): Boolean = fileManager.hasSavedWorkingFiles(id)
 
-    private fun computeSavedHttpBytes(id: String, fallbackDbBytes: Long): Long {
-        val singlePart = File(activeDir, "$id.part")
-        val singleBytes = if (singlePart.exists()) singlePart.length().coerceAtLeast(0L) else 0L
-        val partsDir = DownloadPartStore.partsDirFor(activeDir, id)
-        val partBytes = if (partsDir.exists()) {
-            partsDir.listFiles()?.filter { it.isFile && it.name.endsWith(".bin") }?.sumOf { it.length().coerceAtLeast(0L) } ?: 0L
-        } else 0L
-        return maxOf(singleBytes, partBytes, fallbackDbBytes.coerceAtLeast(0L))
-    }
+    private fun computeSavedHttpBytes(id: String, fallbackDbBytes: Long): Long =
+        fileManager.computeSavedHttpBytes(id, fallbackDbBytes)
 
-    private fun isDistinctResourceFileName(existingName: String, candidateName: String?): Boolean {
-        val cand = candidateName?.trim()?.takeIf { it.isNotBlank() } ?: return false
-        val orig = existingName.trim().takeIf { it.isNotBlank() } ?: return false
-        val cleanOrig = sanitizeFileName(orig).lowercase()
-        val cleanCand = sanitizeFileName(cand).lowercase()
-        if (cleanOrig == cleanCand) return false
-        if (cleanOrig.startsWith("download_") || cleanCand.startsWith("download_")) return false
-        if (cleanOrig.startsWith("stream_") || cleanCand.startsWith("stream_")) return false
-        if (com.example.browser.MediaExtractorEngine.isGenericOrRandomFileName(cleanOrig) ||
-            com.example.browser.MediaExtractorEngine.isGenericOrRandomFileName(cleanCand)
-        ) {
-            return false
-        }
-        return true
-    }
+    private fun isDistinctResourceFileName(existingName: String, candidateName: String?): Boolean =
+        fileManager.isDistinctResourceFileName(existingName, candidateName)
 
     private fun isPermanentHttpErrorMessage(msg: String): Boolean =
-        msg.contains("Link expired", ignoreCase = true) ||
-            msg.contains("HTTP 401", ignoreCase = true) ||
-            msg.contains("HTTP 403", ignoreCase = true) ||
-            msg.contains("HTTP 404", ignoreCase = true) ||
-            msg.contains("HTTP 410", ignoreCase = true) ||
-            msg.contains("File not found", ignoreCase = true)
+        fileManager.isPermanentHttpErrorMessage(msg)
 
     suspend fun refreshUrlAndResumeResult(
         id: String,
@@ -1229,116 +1213,17 @@ class DownloadEngine(
     }
 
     fun renameDownload(id: String, newName: String) {
-        scope.launch {
-            val item = downloadDao.getById(id) ?: return@launch
-            val sanitized = sanitizeFileName(newName)
-            var finalDisplayName = sanitized
-            var updatedLocal = item.localPath
-            val updatedUri = item.contentUri
-
-            if (item.localPath.isNotBlank()) {
-                val oldFile = File(item.localPath)
-                if (oldFile.exists()) {
-                    val dstFile = mediaStore.uniqueFile(oldFile.parentFile ?: fallbackDownloadsDir, sanitized)
-                    if (oldFile.renameTo(dstFile)) {
-                        updatedLocal = dstFile.absolutePath
-                        finalDisplayName = dstFile.name
-                    }
-                }
-            }
-            if (item.contentUri.startsWith("content://")) {
-                runCatching {
-                    val uri = Uri.parse(item.contentUri)
-                    val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, finalDisplayName)
-                        put(MediaStore.MediaColumns.MIME_TYPE, guessMimeType(finalDisplayName))
-                    }
-                    context.contentResolver.update(uri, values, null, null)
-                }
-            }
-            downloadDao.updateFileLocation(id, finalDisplayName, updatedLocal, updatedUri)
-        }
+        scope.launch { fileManager.renameDownload(id, newName) }
     }
 
-    suspend fun moveDownloadToFolder(id: String, targetFolderInput: String): Boolean = withContext(Dispatchers.IO) {
-        val item = downloadDao.getById(id) ?: return@withContext false
-        val normalizedTarget = normalizeDisplayFolder(targetFolderInput)
-        val relSub = toMediaStoreRelativeSubfolder(normalizedTarget)
-        var updatedLocal = item.localPath
-        val updatedUri = item.contentUri
-        var moved = false
+    suspend fun moveDownloadToFolder(id: String, targetFolderInput: String): Boolean =
+        fileManager.moveDownloadToFolder(id, targetFolderInput)
 
-        if (item.contentUri.startsWith("content://") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            moved = runCatching {
-                val uri = Uri.parse(item.contentUri)
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$relSub")
-                }
-                context.contentResolver.update(uri, values, null, null) > 0
-            }.getOrDefault(false)
-        }
-
-        if (item.localPath.isNotBlank()) {
-            val oldFile = File(item.localPath)
-            if (oldFile.exists()) {
-                val targetDir = mediaStore.resolveLocalDirForFolder(normalizedTarget, item.hiddenFile)
-                val dstFile = mediaStore.uniqueFile(targetDir, item.fileName)
-                if (oldFile.renameTo(dstFile) || runCatching { oldFile.copyTo(dstFile, true); oldFile.delete() }.getOrDefault(false)) {
-                    updatedLocal = dstFile.absolutePath
-                    moved = true
-                }
-            }
-        }
-
-        if (moved || item.status != DownloadStatus.FINISHED) {
-            downloadDao.upsert(item.copy(saveFolder = normalizedTarget, localPath = updatedLocal, contentUri = updatedUri))
-            true
-        } else false
-    }
-
-    suspend fun copyDownloadToFolder(id: String, targetFolderInput: String, newFileName: String? = null): Boolean = withContext(Dispatchers.IO) {
-        val item = downloadDao.getById(id) ?: return@withContext false
-        val normalizedTarget = normalizeDisplayFolder(targetFolderInput)
-        val targetName = sanitizeFileName(newFileName?.takeIf { it.isNotBlank() } ?: item.fileName)
-        val relSub = toMediaStoreRelativeSubfolder(normalizedTarget)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !item.hiddenFile) {
-            val copiedUri = runCatching {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, targetName)
-                    put(MediaStore.Downloads.MIME_TYPE, guessMimeType(targetName))
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$relSub")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val resolver = context.contentResolver
-                val dstUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
-                val inputStream = when {
-                    item.contentUri.startsWith("content://") -> resolver.openInputStream(Uri.parse(item.contentUri))
-                    item.localPath.isNotBlank() && File(item.localPath).exists() -> FileInputStream(File(item.localPath))
-                    else -> null
-                } ?: return@runCatching null
-
-                inputStream.use { input ->
-                    resolver.openOutputStream(dstUri)?.use { output -> input.copyTo(output) }
-                }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(dstUri, values, null, null)
-                dstUri.toString()
-            }.getOrNull()
-            if (copiedUri != null) return@withContext true
-        }
-
-        if (item.localPath.isNotBlank()) {
-            val srcFile = File(item.localPath)
-            if (srcFile.exists()) {
-                val targetDir = mediaStore.resolveLocalDirForFolder(normalizedTarget, item.hiddenFile)
-                val dstFile = mediaStore.uniqueFile(targetDir, targetName)
-                return@withContext runCatching { srcFile.copyTo(dstFile, overwrite = false); true }.getOrDefault(false)
-            }
-        }
-        false
-    }
+    suspend fun copyDownloadToFolder(
+        id: String,
+        targetFolderInput: String,
+        newFileName: String? = null
+    ): Boolean = fileManager.copyDownloadToFolder(id, targetFolderInput, newFileName)
 
     fun removeDownload(id: String, deleteLocalFile: Boolean) {
         scope.launch {
@@ -1478,15 +1363,7 @@ class DownloadEngine(
                 autoPausedForNetwork.add(id)
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED, "No internet — paused (will auto-resume)")
             } else {
-                val rawMsg = e.message.orEmpty()
-                val errMsg = if (rawMsg.contains("ENOSPC", ignoreCase = true) ||
-                    rawMsg.contains("No space left", ignoreCase = true) ||
-                    rawMsg.contains("Not enough storage", ignoreCase = true)
-                ) {
-                    "Not enough storage space to continue download. Existing parts preserved."
-                } else {
-                    rawMsg.ifBlank { "Download failed" }
-                }
+                val errMsg = DownloadHelpers.formatUserFacingError(e.message)
                 downloadDao.updateStatus(id, DownloadStatus.ERROR, errMsg)
                 DownloadForegroundService.notifyError(context, currentFileName, errMsg, latestSettings)
             }
@@ -2113,159 +1990,8 @@ class DownloadEngine(
         httpClient = httpClient
     )
 
-    private suspend fun finalizeCompletedFile(item: DownloadEntity, sourcePartFile: File) {
-        val settings = settingsRepository.getCurrent()
-        val latestDb = downloadDao.getById(item.id)
-        var effectiveItem = if (latestDb != null) {
-            item.copy(
-                outputContainer = latestDb.outputContainer,
-                saveFolder = latestDb.saveFolder
-            )
-        } else {
-            item
-        }
-        var effectiveSource = sourcePartFile
-
-        val desiredExt = FfmpegMediaEngine.normalizeOutputContainer(effectiveItem.outputContainer)
-        val currentExt = effectiveItem.fileName.substringAfterLast('.', "").lowercase()
-        if (desiredExt.isNotBlank() && desiredExt != currentExt && currentExt in MEDIA_EXTS &&
-            settings.ffmpegEngineEnabled && FfmpegMediaEngine.isAvailable()
-        ) {
-            val stage = if (desiredExt == "mp3") TransferStage.CONVERTING else TransferStage.REMUXING
-            val stageMsg = if (stage == TransferStage.CONVERTING) {
-                "Converting to ${desiredExt.uppercase()}"
-            } else {
-                "Remuxing to ${desiredExt.uppercase()}"
-            }
-            progressTracker.updateFinalizationProgress(
-                downloadId = item.id,
-                stage = stage,
-                processedBytes = 0L,
-                totalBytes = sourcePartFile.length(),
-                percent = null,
-                detailText = stageMsg
-            )
-            downloadDao.updateStatus(item.id, DownloadStatus.MUXING, stageMsg)
-            val remuxedFile = File(activeDir, "${item.id}_remux.$desiredExt")
-            val remuxResult = FfmpegMediaEngine.remuxWithFfmpeg(
-                downloadId = item.id,
-                inputFiles = listOf(sourcePartFile),
-                outputFile = remuxedFile,
-                targetContainer = desiredExt,
-                onProgress = { s, pct, processed, total ->
-                    progressTracker.updateFinalizationProgress(
-                        downloadId = item.id,
-                        stage = s,
-                        processedBytes = processed,
-                        totalBytes = total,
-                        percent = pct,
-                        detailText = if (s == TransferStage.CONVERTING) "Converting" else "Remuxing"
-                    )
-                }
-            )
-            if (remuxResult.success && remuxedFile.exists() && remuxedFile.length() > 0L) {
-                val baseName = item.fileName.substringBeforeLast('.')
-                val nextName = if (baseName.isNotBlank()) "$baseName.$desiredExt" else "${item.fileName}.$desiredExt"
-                effectiveItem = item.copy(
-                    fileName = nextName,
-                    mimeType = remuxResult.mimeType,
-                    outputContainer = desiredExt
-                )
-                effectiveSource = remuxedFile
-                runCatching { sourcePartFile.delete() }
-            }
-        }
-
-        val finalSize = effectiveSource.length()
-        progressTracker.updateFinalizationProgress(
-            downloadId = item.id,
-            stage = TransferStage.VERIFYING,
-            processedBytes = finalSize,
-            totalBytes = finalSize,
-            percent = 99,
-            detailText = "Verifying"
-        )
-        if (!StreamContainerMuxer.isPlausibleMediaOutput(effectiveSource, effectiveItem.fileName)) {
-            throw IllegalStateException("Downloaded file appears invalid or is an HTML error page instead of media.")
-        }
-        if (effectiveItem.expectedChecksum.isNotBlank()) {
-            val actualSha = DownloadHelpers.computeSha256(effectiveSource)
-            if (!actualSha.equals(effectiveItem.expectedChecksum.trim(), ignoreCase = true)) {
-                throw IllegalStateException("Checksum verification failed. Part files preserved — tap Resume to verify.")
-            }
-        }
-        progressTracker.updateFinalizationProgress(
-            downloadId = item.id,
-            stage = TransferStage.SAVING,
-            processedBytes = finalSize,
-            totalBytes = finalSize,
-            percent = 99,
-            detailText = "Saving"
-        )
-        val categorizedFolder = resolveCategorizedFolder(effectiveItem.saveFolder, effectiveItem.fileName, effectiveItem.isHls)
-        var finalLocalPath = ""
-        var exportedContentUri = ""
-        var savedName = effectiveItem.fileName
-
-        var mediaStoreFallbackNote = ""
-        if (!effectiveItem.hiddenFile && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val exported = mediaStore.exportToMediaStoreDownloads(
-                effectiveSource,
-                effectiveItem.fileName,
-                effectiveItem.mimeType,
-                categorizedFolder
-            )
-            if (exported != null) {
-                exportedContentUri = exported.first
-                savedName = exported.second
-                effectiveSource.delete()
-            } else {
-                mediaStoreFallbackNote = "Saved in app-private storage (public Downloads export unavailable)"
-            }
-        }
-
-        if (exportedContentUri.isBlank()) {
-            val destDir = mediaStore.resolveLocalDirForFolder(categorizedFolder, effectiveItem.hiddenFile)
-            val finalAppFile = mediaStore.uniqueFile(destDir, effectiveItem.fileName)
-            if (!effectiveSource.renameTo(finalAppFile)) {
-                effectiveSource.inputStream().use { input ->
-                    finalAppFile.outputStream().use { output ->
-                        input.copyTo(output, bufferSize = 65536)
-                    }
-                }
-                effectiveSource.delete()
-            }
-            finalLocalPath = finalAppFile.absolutePath
-            savedName = finalAppFile.name
-        }
-
-        downloadDao.upsert(
-            effectiveItem.copy(
-                fileName = savedName,
-                saveFolder = categorizedFolder,
-                localPath = finalLocalPath,
-                contentUri = exportedContentUri,
-                downloadedBytes = finalSize,
-                totalBytes = finalSize,
-                speedBytesPerSec = 0L,
-                status = DownloadStatus.FINISHED,
-                errorMessage = mediaStoreFallbackNote
-            )
-        )
-        downloadDao.deleteChunks(effectiveItem.id)
-        DownloadPartStore.deletePartsDir(activeDir, effectiveItem.id)
-        downloadLocks.remove(effectiveItem.id)
-        progressTracker.clearItem(effectiveItem.id)
-        cycleCompletedCount.incrementAndGet()
-
-        settingsRepository.update { s ->
-            s.copy(
-                totalDownloadedBytes = s.totalDownloadedBytes + finalSize,
-                completedCount = s.completedCount + 1
-            )
-        }
-        DownloadForegroundService.notifyCompletion(context, savedName, settingsRepository.getCurrent())
-    }
+    private suspend fun finalizeCompletedFile(item: DownloadEntity, sourcePartFile: File) =
+        finalizer.finalizeCompletedFile(item, sourcePartFile)
 
     fun isCurrentlyOnMeteredNetwork(): Boolean = DownloadNetworkProber.isCurrentlyOnMeteredNetwork(context)
 
@@ -2287,10 +2013,6 @@ class DownloadEngine(
     fun openFolderIntent(item: DownloadEntity): Intent = mediaStore.openFolderIntent(item)
 
     companion object {
-        private val MEDIA_EXTS = hashSetOf(
-            "mp4", "mkv", "mov", "webm", "ts", "flv", "avi", "m4v", "m4a", "mp3", "aac", "ogg", "wav"
-        )
-
         fun sanitizeFileName(name: String): String = DownloadHelpers.sanitizeFileName(name)
         fun cleanSmartFileName(raw: String): String = DownloadHelpers.cleanSmartFileName(raw)
         fun resolveCategoryForFile(fileName: String, isHls: Boolean = false): String =
