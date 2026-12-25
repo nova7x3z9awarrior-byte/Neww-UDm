@@ -35,8 +35,17 @@ internal object AdBlockThreatDetector {
         "gclid", "dclid", "gbraid", "wbraid", "gclsrc", "yclid", "ysclid", "msclkid",
         "mc_cid", "mc_eid", "igshid", "igsh", "_hsenc", "_hsmi", "hsctatracking",
         "twclid", "ttclid", "li_fat_id", "mkt_tok", "vero_id", "oly_anon_id",
-        "oly_enc_id", "wickedid", "spm", "scm", "ref_src", "ref_url", "s_cid", "gs_lcp",
+        "oly_enc_id", "wickedid", "spm", "scm", "s_cid", "gs_lcp",
         "rb_clickid", "epik", "irclickid", "cjevent", "sscid", "zanpid", "_ga", "_gl"
+    )
+
+    val PROTECTED_FUNCTIONAL_QUERY_PARAMS: Set<String> = hashSetOf(
+        "id", "go", "u", "url", "to", "link", "target", "dest", "destination", "next", "goto", "out",
+        "redir", "redirect", "redirect_uri", "redirect_url", "return", "return_url", "callback",
+        "token", "key", "hash", "sig", "signature", "code", "state", "nonce", "data", "payload",
+        "post", "p", "s", "v", "r", "q", "query", "search", "ref", "ref_url", "ref_src",
+        "si", "feature", "pp", "wpsafelink", "safelink", "verify", "captcha", "step", "page",
+        "file", "download", "dl", "get", "action", "type", "mode", "lang", "locale", "t", "ts"
     )
 
     val DISPOSABLE_AD_TLDS: Set<String> = hashSetOf(

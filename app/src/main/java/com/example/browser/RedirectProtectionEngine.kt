@@ -491,6 +491,7 @@ class RedirectProtectionEngine(
 
         // 5. Same-domain navigation is normal browsing (unless confirmed ad script/popup inside same site)
         if (context.isNewWindow &&
+            context.initiationMethod != NavigationInitiation.FORM_SUBMIT &&
             context.sourceUrl.isNotBlank() &&
             normalizeUrlForMatch(cleanUrl) == normalizeUrlForMatch(context.sourceUrl)
         ) {
@@ -587,11 +588,12 @@ class RedirectProtectionEngine(
         }
 
         // Popup / new window signal (cross-domain or same-domain JS_OPEN redirector not matching a tapped <a href>)
+        val isExpectedSameSiteTap = context.hasUserGesture &&
+            (context.tapType == "link" || context.tapType == "download")
         val isSameSiteRedirectorPopup = context.isNewWindow && !isCrossDomain &&
             context.initiationMethod == NavigationInitiation.JS_OPEN &&
             !matchesIntendedTarget &&
-            (!context.hasUserGesture || context.tapType != "link" ||
-                SAME_SITE_REDIRECTOR_REGEX.containsMatchIn(cleanUrl))
+            (!isExpectedSameSiteTap || SAME_SITE_REDIRECTOR_REGEX.containsMatchIn(cleanUrl))
         if (isSameSiteRedirectorPopup) {
             score += 48
             signals += "unexpected_new_window"

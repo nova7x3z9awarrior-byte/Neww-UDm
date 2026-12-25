@@ -2,10 +2,10 @@ package com.example.ui.browser
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.net.http.SslError
 import android.os.Handler
-import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
@@ -18,6 +18,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.example.browser.AdBlockEngine
+import com.example.browser.BlockVerdict
 import com.example.browser.BrowserProtectionPolicy
 import com.example.browser.NavigationInitiation
 import com.example.browser.RedirectAction
@@ -155,7 +157,7 @@ internal fun createUdmWebChromeClient(
                 return
             }
             if (viewModel.redirectProtectionEngine.consumeOneTimeApproval(tabId, cleanTarget)) {
-                viewModel.addBrowserTab(cleanTarget, t.incognito)
+                viewModel.addBrowserTab(cleanTarget, t.incognito, initialReferer = t.url)
                 return
             }
 
@@ -216,7 +218,7 @@ internal fun createUdmWebChromeClient(
                     if (isFromSearch || searchUnwrapped != null) {
                         viewModel.markSearchTransitionGrace(tabId, 10_000L)
                     }
-                    viewModel.addBrowserTab(decision.resolvedUrl, t.incognito)
+                    viewModel.addBrowserTab(decision.resolvedUrl, t.incognito, initialReferer = t.url)
                 }
             }
         }
@@ -238,12 +240,16 @@ internal fun createUdmWebChromeClient(
         if (transport != null && allowTransportProbe) {
             val allowProbeCookies = !t.incognito && effective.thirdPartyCookies
             val parentUa = view?.settings?.userAgentString
-            val probeWebView = WebView(wrappedContext).apply {
+            val parentDarkTheme = (view?.tag as? WebViewUiCallbacks)?.isDarkTheme ?: false
+            val childWrappedContext = MutableContextWrapper(
+                (wrappedContext as? MutableContextWrapper)?.baseContext ?: wrappedContext
+            )
+            val probeWebView = WebView(childWrappedContext).apply {
                 visibility = View.GONE
                 setWillNotDraw(true)
-                this.settings.javaScriptEnabled = isFromSearch || isUserGesture
+                this.settings.javaScriptEnabled = true
                 this.settings.javaScriptCanOpenWindowsAutomatically = false
-                this.settings.domStorageEnabled = isFromSearch || isUserGesture
+                this.settings.domStorageEnabled = true
                 this.settings.loadsImagesAutomatically = false
                 if (!parentUa.isNullOrBlank()) {
                     this.settings.userAgentString = parentUa
@@ -252,34 +258,39 @@ internal fun createUdmWebChromeClient(
                     android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, allowProbeCookies)
                 }
             }
-            var handled = false
+            val handled = java.util.concurrent.atomic.AtomicBoolean(false)
+            val promoted = java.util.concurrent.atomic.AtomicBoolean(false)
             fun disposeProbe(pv: WebView?) {
-                if (pv == null) return
+                if (pv == null || promoted.get()) return
                 sharedMainHandler.post {
-                    runCatching {
-                        pv.onPause()
-                        pv.stopLoading()
-                        pv.loadUrl("about:blank")
-                    }
-                    sharedMainHandler.postDelayed({
+                    if (!promoted.get()) {
                         runCatching {
-                            (pv.parent as? ViewGroup)?.removeView(pv)
-                            pv.destroy()
+                            pv.onPause()
+                            pv.stopLoading()
+                            pv.loadUrl("about:blank")
                         }
-                    }, 180L)
+                        sharedMainHandler.postDelayed({
+                            if (!promoted.get()) {
+                                runCatching {
+                                    (pv.parent as? ViewGroup)?.removeView(pv)
+                                    pv.destroy()
+                                }
+                            }
+                        }, 180L)
+                    }
                 }
             }
             probeWebView.webViewClient = object : WebViewClient() {
                 private fun consume(pv: WebView?, target: String?) {
-                    if (handled) return
+                    if (handled.get() || promoted.get()) return
                     if (target.isNullOrBlank() || target == "about:blank") return
                     if (target.startsWith("blob:", true) || target.startsWith("data:", true)) {
-                        handled = true
+                        handled.set(true)
                         disposeProbe(pv)
                         return
                     }
                     if (!target.startsWith("http://", true) && !target.startsWith("https://", true)) return
-                    handled = true
+                    handled.set(true)
                     handleResolvedPopupTarget(target)
                     disposeProbe(pv)
                 }
@@ -289,9 +300,113 @@ internal fun createUdmWebChromeClient(
                     req: WebResourceRequest?
                 ): WebResourceResponse? {
                     val reqUrl = req?.url?.toString().orEmpty()
+                    if (promoted.get()) {
+                        if (req?.isForMainFrame == false &&
+                            (reqUrl.startsWith("http://", true) || reqUrl.startsWith("https://", true))
+                        ) {
+                            val resType = AdBlockEngine.inferResourceType(reqUrl, req.requestHeaders, false)
+                            val subVerdict = viewModel.adBlockEngine.evaluateRequest(
+                                requestUrl = reqUrl,
+                                pageHost = viewModel.adBlockEngine.extractHost(reqUrl),
+                                adBlockingEnabled = effective.adBlocking || effective.trackerBlocking,
+                                siteDisabled = effective.allProtectionsDisabled,
+                                allowedSites = s.allowedSites,
+                                enabledLists = enabledLists,
+                                isMainFrame = false,
+                                resourceType = resType,
+                                protectionMode = s.protectionMode
+                            )
+                            if (subVerdict != BlockVerdict.ALLOW) {
+                                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(PROBE_EMPTY_BYTES))
+                            }
+                        }
+                        return null
+                    }
                     if (req?.isForMainFrame == true &&
                         (reqUrl.startsWith("http://", true) || reqUrl.startsWith("https://", true))
                     ) {
+                        if (!req.method.equals("GET", ignoreCase = true) && pv != null) {
+                            val isFreshTap = age in 0..1600L
+                            val postDecision = viewModel.redirectProtectionEngine.evaluate(
+                                context = RedirectNavigationContext(
+                                    tabId = tabId,
+                                    sourceUrl = t.url,
+                                    destinationUrl = reqUrl,
+                                    isMainFrame = true,
+                                    isNewWindow = true,
+                                    hasUserGesture = isUserGesture || isFromSearch || req.hasGesture(),
+                                    isServerRedirect = false,
+                                    initiationMethod = NavigationInitiation.FORM_SUBMIT,
+                                    intendedTargetUrl = if (isFreshTap) tapTargetState.href.takeIf { it.isNotBlank() } else null,
+                                    tapType = if (isFreshTap) tapTargetState.tapType else "",
+                                    inSearchGrace = isFromSearch || viewModel.isWithinSearchGrace(tabId)
+                                ),
+                                redirectMode = if (effective.redirectBlocking) s.redirectProtectionMode else RedirectProtectionMode.DISABLED,
+                                adProtectionMode = s.protectionMode,
+                                adBlockingEnabled = effective.adBlocking,
+                                siteDisabled = effective.allProtectionsDisabled || !effective.popupBlocking,
+                                allowedSites = s.allowedSites,
+                                allowedRedirectPairs = viewModel.mergedAllowedRedirectPairs(),
+                                blockedRedirectPairs = viewModel.mergedBlockedRedirectPairs(),
+                                allowedRedirectDomains = s.allowedRedirectDomains,
+                                blockedRedirectDomains = s.blockedRedirectDomains,
+                                popupPolicy = if (effective.popupBlocking) s.popupPolicy else PopupPolicy.ALWAYS_ALLOW,
+                                enabledLists = enabledLists
+                            )
+                            when (postDecision.action) {
+                                RedirectAction.ALLOW -> {
+                                    handled.set(true)
+                                    promoted.set(true)
+                                    sharedMainHandler.postAtFrontOfQueue {
+                                        val promotedTab = viewModel.buildPopupTabRecord(
+                                            url = reqUrl,
+                                            incognito = t.incognito,
+                                            initialReferer = t.url
+                                        )
+                                        val promotedEffective = viewModel.resolveSiteProtection(promotedTab, reqUrl)
+                                        configureUdmWebViewInstance(
+                                            webView = pv,
+                                            wrappedContext = childWrappedContext,
+                                            tabId = promotedTab.id,
+                                            tab = promotedTab,
+                                            settings = latestSettings(),
+                                            effectiveSite = promotedEffective,
+                                            viewModel = viewModel,
+                                            isDarkTheme = parentDarkTheme,
+                                            mainHandler = sharedMainHandler
+                                        )
+                                        viewModel.attachPromotedPopupTab(promotedTab, pv)
+                                    }
+                                    return null
+                                }
+                                RedirectAction.CONFIRM -> {
+                                    handled.set(true)
+                                    sharedMainHandler.post {
+                                        viewModel.requestRedirectPermission(
+                                            tabId = tabId,
+                                            targetUrl = postDecision.resolvedUrl,
+                                            isPopup = true,
+                                            sourceUrl = t.url,
+                                            reason = postDecision.reason,
+                                            riskScore = postDecision.riskScore,
+                                            category = postDecision.category,
+                                            initiationMethod = NavigationInitiation.FORM_SUBMIT
+                                        )
+                                    }
+                                    disposeProbe(pv)
+                                    return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(PROBE_EMPTY_BYTES))
+                                }
+                                RedirectAction.BLOCK -> {
+                                    handled.set(true)
+                                    sharedMainHandler.post {
+                                        viewModel.redirectProtectionEngine.recordBlockedCooldown(tabId, postDecision.resolvedUrl)
+                                        viewModel.recordShieldBlock(ShieldBlockCategory.POPUP, tabId, t.url, postDecision.resolvedUrl)
+                                    }
+                                    disposeProbe(pv)
+                                    return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(PROBE_EMPTY_BYTES))
+                                }
+                            }
+                        }
                         pv?.post { consume(pv, reqUrl) }
                         return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(PROBE_EMPTY_BYTES))
                     }
@@ -304,6 +419,7 @@ internal fun createUdmWebChromeClient(
                     pv: WebView?,
                     req: WebResourceRequest?
                 ): Boolean {
+                    if (promoted.get()) return false
                     consume(pv, req?.url?.toString())
                     return true
                 }
@@ -313,6 +429,7 @@ internal fun createUdmWebChromeClient(
                     url: String?,
                     favicon: Bitmap?
                 ) {
+                    if (promoted.get()) return
                     consume(pv, url)
                 }
 
@@ -322,22 +439,26 @@ internal fun createUdmWebChromeClient(
                     error: SslError?
                 ) {
                     handler?.cancel()
-                    handled = true
-                    disposeProbe(pv)
+                    if (!promoted.get()) {
+                        handled.set(true)
+                        disposeProbe(pv)
+                    }
                 }
 
                 override fun onRenderProcessGone(
                     pv: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
-                    handled = true
-                    disposeProbe(pv)
+                    if (!promoted.get()) {
+                        handled.set(true)
+                        disposeProbe(pv)
+                    }
                     return true
                 }
             }
             sharedMainHandler.postDelayed({
-                if (!handled) {
-                    handled = true
+                if (!handled.get() && !promoted.get()) {
+                    handled.set(true)
                     disposeProbe(probeWebView)
                 }
             }, 4000L)

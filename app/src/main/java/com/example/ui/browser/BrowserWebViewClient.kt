@@ -109,6 +109,20 @@ internal fun shouldAttemptHttpFallback(failingUrl: String, errorCode: Int): Bool
     failingUrl.startsWith("https://", ignoreCase = true) &&
         (errorCode == WebViewClient.ERROR_CONNECT || errorCode == WebViewClient.ERROR_TIMEOUT)
 
+internal fun isMainFrameSslError(
+    errorUrl: String,
+    candidateMainUrls: List<String>,
+    extractHost: (String) -> String?
+): Boolean {
+    if (errorUrl.isBlank()) return true
+    val errHost = extractHost(errorUrl)
+    return candidateMainUrls.any { candidate ->
+        if (candidate.isBlank()) return@any false
+        errorUrl.equals(candidate, ignoreCase = true) ||
+            (errHost != null && errHost.equals(extractHost(candidate), ignoreCase = true))
+    }
+}
+
 internal fun createUdmWebViewClient(
     tabId: String,
     initialTab: BrowserTab,
@@ -768,7 +782,8 @@ internal fun createUdmWebViewClient(
                     navLoopGuard.lastAllowedBase = viewModel.adBlockEngine.extractHost(decision.resolvedUrl)
                         ?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
                     navLoopGuard.lastAllowedTs = nowMs
-                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl) }
+                    val refUrl = t.url
+                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl, refererUrl = refUrl) }
                 }
             }
             return true
@@ -788,11 +803,13 @@ internal fun createUdmWebViewClient(
             navLoopGuard.lastAllowedBase = viewModel.adBlockEngine.extractHost(cleanedUrl)
                 ?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
             navLoopGuard.lastAllowedTs = nowMs
-            if (cleanedUrl != targetUrl && cleanedUrl != t.url) {
+            val isGetMethod = request.method.equals("GET", ignoreCase = true)
+            if (isGetMethod && cleanedUrl != targetUrl && cleanedUrl != t.url) {
                 viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, cleanedUrl, nowMs)
                 navLoopGuard.lastEvaluatedMainUrl = cleanedUrl
                 navLoopGuard.lastEvaluatedMainTs = nowMs
-                view?.post { navLoopGuard.loadUrlOnce(view, cleanedUrl) }
+                val refUrl = t.url
+                view?.post { navLoopGuard.loadUrlOnce(view, cleanedUrl, refererUrl = refUrl) }
                 return true
             }
             return false
@@ -882,18 +899,21 @@ internal fun createUdmWebViewClient(
                 navLoopGuard.lastAllowedBase = viewModel.adBlockEngine.extractHost(decision.resolvedUrl)
                     ?.let(viewModel.adBlockEngine::extractBaseDomain).orEmpty()
                 navLoopGuard.lastAllowedTs = nowMs
-                if (!siteExempt && unwrappedTarget != null && unwrappedTarget != t.url) {
+                val isGetMethod = request.method.equals("GET", ignoreCase = true)
+                if (!siteExempt && unwrappedTarget != null && unwrappedTarget != t.url && isGetMethod) {
                     viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, decision.resolvedUrl, nowMs)
                     navLoopGuard.lastEvaluatedMainUrl = decision.resolvedUrl
                     navLoopGuard.lastEvaluatedMainTs = nowMs
                     viewModel.recordShieldBlock(ShieldBlockCategory.REDIRECT, tabId, t.url, decision.resolvedUrl)
-                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl) }
+                    val refUrl = t.url
+                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl, refererUrl = refUrl) }
                     true
-                } else if (decision.resolvedUrl != targetUrl && decision.resolvedUrl != t.url) {
+                } else if (isGetMethod && decision.resolvedUrl != targetUrl && decision.resolvedUrl != t.url) {
                     viewModel.redirectProtectionEngine.issueOneTimeApproval(tabId, decision.resolvedUrl, nowMs)
                     navLoopGuard.lastEvaluatedMainUrl = decision.resolvedUrl
                     navLoopGuard.lastEvaluatedMainTs = nowMs
-                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl) }
+                    val refUrl = t.url
+                    view?.post { navLoopGuard.loadUrlOnce(view, decision.resolvedUrl, refererUrl = refUrl) }
                     true
                 } else {
                     false
@@ -945,14 +965,19 @@ internal fun createUdmWebViewClient(
         // STRICT SECURITY POLICY: Never bypass invalid SSL certificates automatically.
         handler?.cancel()
         val errUrl = error?.url.orEmpty()
-        val currentMain = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl?.takeIf { it.isNotBlank() } ?: latestTab().url
-        val isMainFrameSsl = errUrl.isBlank() ||
-            errUrl.equals(currentMain, ignoreCase = true) ||
-            viewModel.adBlockEngine.extractHost(errUrl)?.equals(
-                viewModel.adBlockEngine.extractHost(currentMain),
-                ignoreCase = true
-            ) == true
+        val cbMain = (view?.tag as? WebViewUiCallbacks)?.currentMainUrl.orEmpty()
+        val recentNavUrl = if ((System.currentTimeMillis() - navLoopGuard.lastEvaluatedMainTs) <= 15_000L) {
+            navLoopGuard.lastEvaluatedMainUrl
+        } else {
+            ""
+        }
+        val isMainFrameSsl = isMainFrameSslError(
+            errorUrl = errUrl,
+            candidateMainUrls = listOf(cbMain, latestTab().url, recentNavUrl, view?.url.orEmpty()),
+            extractHost = viewModel.adBlockEngine::extractHost
+        )
         if (!isMainFrameSsl) return
+        val currentMain = cbMain.ifBlank { latestTab().url }.ifBlank { recentNavUrl }
         (view?.tag as? WebViewUiCallbacks)?.onLoadFinished?.invoke()
         val primary = error?.primaryError ?: SslError.SSL_INVALID
         val cert = error?.certificate

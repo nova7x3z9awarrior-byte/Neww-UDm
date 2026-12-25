@@ -6,7 +6,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 internal object AdBlockRuleLoader {
-    const val CACHE_FORMAT_VERSION = 4
+    const val CACHE_FORMAT_VERSION = 6
     const val MAX_REMOTE_RULES_PER_LIST = 45_000
     const val SYNC_INTERVAL_MS = 24L * 60L * 60L * 1000L
 
@@ -23,6 +23,30 @@ internal object AdBlockRuleLoader {
         "iframe[src*=\"pop\"]"
     )
     private val UNSAFE_SHORT_AD_TOKEN_REGEX = Regex("^(?:ad-|ad_|adunit|exo-)$", RegexOption.IGNORE_CASE)
+    private val DANGEROUS_INTERACTIVE_SELECTOR_REGEX = Regex(
+        """(?:^|[\s>+~,(])(?:button|input|textarea|select|form|summary|label|dialog)(?:$|[\s>+~,.#:\[) ])|\[role\s*=\s*["']?button["']?\]|\[onclick|\[data-href|\[data-link|\[data-url""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EXPLICIT_AD_SELECTOR_TOKEN_REGEX = Regex(
+        """(?:adsbygoogle|div-gpt-ad|google_ads|google-query-id|data-ad-slot|data-ad-client|data-ad-format|ad-slot|ad_slot|ad-banner|ad_banner|ad-container|ad_container|ad-wrapper|ad_wrapper|ad-unit|ad_unit|adunit|ad-placeholder|taboola|outbrain|mgid|adsterra|monetag|exoclick|popads|popcash|propeller|popunder|popup-ad|interstitial-ad|sticky-ad|floating-ad|overlay-ad|bottom-ad|mobile-ad|anchor-ad|in-page-push|inpagepush|notix|propush|rollerads|evadav|smartbanner|app-install-banner|newsletter-popup|exit-intent|anti-adblock|adblock-notice|adblock-modal|disable-adblock|\d{2,4}x\d{2,4})""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GENERIC_RISKY_REMOTE_SELECTOR_REGEX = Regex(
+        """(?:^|[-_.\s#\[*"'])(?:btn|button|buttons|download|downloads|upload|generate|get-link|wpsafe|safelink|safelinks|robot|captcha|recaptcha|hcaptcha|turnstile|verify|human|countdown|timer|please-wait|wait|continue|proceed|redirect|modal|overlay|backdrop|dialog|popup|sticky|float|floating|banner|wrapper|container|card|box|slot|widget|share|social|cookie|consent|notice|href\*=)(?:$|[-_.\s\]"':])|(?:download|generate|button|wpsafe|safelink|captcha|verify|countdown|modal|overlay|popup|subscribe|newsletter)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val REMOTE_DOMAIN_INTERACTIVE_REGEX = Regex(
+        """(?:download|generate|get-link|btn-|button|wpsafe|safelink|robot|captcha|recaptcha|hcaptcha|turnstile|verify|human|countdown|timer|please-wait|wait-|continue|proceed|a\[href|\[target=|\[onclick|\[role=|\[style\*=|form|input|label)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val REMOTE_WORDPRESS_OR_SAFELINK_PATH_REGEX = Regex(
+        """(?:/wp-admin/|/wp-content/|/wp-includes/|/wp-json/|admin-ajax\.php|wpsafe|safelink|captcha|recaptcha|hcaptcha|turnstile|verify|countdown|generate-link|get-link)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EXPLICIT_AD_URL_MARKER_REGEX = Regex(
+        """(?:pagead|adsbygoogle|doubleclick|googlesyndication|googleadservices|adservice|prebid|taboola|outbrain|mgid|criteo|pubmatic|openx|rubicon|adnxs|popads|popcash|popunder|adsterra|monetag|exoclick|propeller|clickadu|hilltopads|admaven|onclicka|vast|vmap|aclk\?|adserver|ad_banner|ad-banner|ad_script|ad-script|adblock|fbevents|gtag/js|analytics\.js|gtm\.js|hotjar|clarity\.ms|mixpanel|/afu\.php|/apu\.php|/ntfc\.php)""",
+        RegexOption.IGNORE_CASE
+    )
 
     val ORDERED_LIST_IDS: List<String> = listOf(
         AdBlockEngine.LIST_EASYLIST,
@@ -77,8 +101,7 @@ internal object AdBlockRuleLoader {
         ),
         AdBlockEngine.LIST_ADGUARD_MOBILE to listOf(
             "https://filters.adtidy.org/android/filters/2.txt",
-            "https://filters.adtidy.org/extension/ublock/filters/11.txt",
-            "https://filters.adtidy.org/extension/ublock/filters/14.txt"
+            "https://filters.adtidy.org/extension/ublock/filters/11.txt"
         ),
         AdBlockEngine.LIST_PETER_LOWE to listOf(
             "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0"
@@ -111,6 +134,7 @@ internal object AdBlockRuleLoader {
         if (includeDiskCache && cacheDir != null) {
             loadCachedRulesFromDisk(cacheDir, map)
         }
+        applyBadfilters(map)
         return map
     }
 
@@ -175,7 +199,7 @@ internal object AdBlockRuleLoader {
                         if (raw.contains("<<<") || raw.contains("\u0000")) {
                             throw IllegalArgumentException("Corrupt cache file")
                         }
-                        parseRuleLine(raw, listId, bucket)
+                        parseRuleLine(raw, listId, bucket, isRemote = true)
                         parsedCount++
                     }
                 }
@@ -264,9 +288,7 @@ internal object AdBlockRuleLoader {
             return false
         }
         val lower = trimmed.lowercase()
-        if (lower.contains("\$badfilter") ||
-            lower.contains(",badfilter") ||
-            lower.contains("csp=") ||
+        if (lower.contains("csp=") ||
             lower.contains("redirect=") ||
             lower.contains("redirect-rule=") ||
             lower.contains("replace=") ||
@@ -299,18 +321,36 @@ internal object AdBlockRuleLoader {
         if (!hasDomainScope && UNSAFE_EXACT_GLOBAL_SELECTORS.contains(selector.lowercase())) {
             return true
         }
+        if (DANGEROUS_INTERACTIVE_SELECTOR_REGEX.containsMatchIn(selector)) {
+            return true
+        }
         return false
     }
 
-    internal fun sanitizeCosmeticSelectors(selector: String, hasDomainScope: Boolean): List<String> {
+    internal fun sanitizeCosmeticSelectors(
+        selector: String,
+        hasDomainScope: Boolean,
+        isRemote: Boolean = false
+    ): List<String> {
         val trimmed = selector.trim()
         if (isInvalidCosmeticSelector(trimmed, hasDomainScope)) return emptyList()
-        if (hasDomainScope) return listOf(trimmed)
+        if (isRemote && !hasDomainScope) {
+            // Remote global cosmetic rules are injected directly into CSS and bypass JS UI protection.
+            // Reject complex combinators, :has/:not pseudo-classes, and generic UI terms unless explicitly ad-targeted.
+            if (trimmed.contains(":has(", ignoreCase = true) ||
+                trimmed.contains(":not(", ignoreCase = true) ||
+                trimmed.contains('>') ||
+                trimmed.contains('+') ||
+                trimmed.contains('~')
+            ) {
+                return emptyList()
+            }
+        }
 
         // Prevent bare substring attribute rules from hiding legitimate words like
         // "download-container", "upload-wrapper", "load-banner", "read-slot", "mobile-add-btn", "nexo-btn".
         val lower = trimmed.lowercase()
-        if (lower.startsWith("[class*=\"") && lower.endsWith("\"]")) {
+        if (!hasDomainScope && lower.startsWith("[class*=\"") && lower.endsWith("\"]")) {
             val match = UNSAFE_SUBSTRING_CLASS_AD_REGEX.matchEntire(trimmed)
             if (match != null) {
                 val token = match.groupValues[1]
@@ -327,8 +367,11 @@ internal object AdBlockRuleLoader {
                 }
                 return listOf("[class^=\"$token\"]", "[class*=\" $token\"]")
             }
+            if (isRemote && !EXPLICIT_AD_SELECTOR_TOKEN_REGEX.containsMatchIn(trimmed)) {
+                return emptyList()
+            }
         }
-        if (lower.startsWith("[id*=\"") && lower.endsWith("\"]")) {
+        if (!hasDomainScope && lower.startsWith("[id*=\"") && lower.endsWith("\"]")) {
             val match = UNSAFE_SUBSTRING_ID_AD_REGEX.matchEntire(trimmed)
             if (match != null) {
                 val token = match.groupValues[1]
@@ -343,7 +386,36 @@ internal object AdBlockRuleLoader {
                 }
                 return listOf("[id^=\"$token\"]")
             }
+            if (isRemote && !EXPLICIT_AD_SELECTOR_TOKEN_REGEX.containsMatchIn(trimmed)) {
+                return emptyList()
+            }
         }
+        if (isRemote && !hasDomainScope) {
+            val isExplicitAd = EXPLICIT_AD_SELECTOR_TOKEN_REGEX.containsMatchIn(trimmed)
+            if (!isExplicitAd && GENERIC_RISKY_REMOTE_SELECTOR_REGEX.containsMatchIn(trimmed)) {
+                return emptyList()
+            }
+            if (!isExplicitAd && (lower.contains("[style*=") || lower.contains("[data-") || lower.contains("[href*="))) {
+                return emptyList()
+            }
+        }
+        if (isRemote && hasDomainScope) {
+            val isExplicitAd = EXPLICIT_AD_SELECTOR_TOKEN_REGEX.containsMatchIn(trimmed)
+            if (!isExplicitAd && (
+                    REMOTE_DOMAIN_INTERACTIVE_REGEX.containsMatchIn(trimmed) ||
+                        trimmed.contains(":first-child", ignoreCase = true) ||
+                        trimmed.contains(":nth-child", ignoreCase = true) ||
+                        trimmed.contains(":nth-of-type", ignoreCase = true) ||
+                        trimmed.contains(":last-child", ignoreCase = true) ||
+                        trimmed.contains(":has(", ignoreCase = true) ||
+                        lower.startsWith("body >") ||
+                        lower.contains("> center")
+                    )
+            ) {
+                return emptyList()
+            }
+        }
+        if (hasDomainScope) return listOf(trimmed)
         return listOf(trimmed)
     }
 
@@ -401,7 +473,7 @@ internal object AdBlockRuleLoader {
         }
     }
 
-    fun parseRuleLine(rawLine: String, listId: String, bucket: FilterBucket) {
+    fun parseRuleLine(rawLine: String, listId: String, bucket: FilterBucket, isRemote: Boolean = false) {
         val line = rawLine.trim()
         if (isCommentLine(line)) return
         if (line.contains("#$#") || line.contains("#@$#") || line.contains("#%#") ||
@@ -414,7 +486,7 @@ internal object AdBlockRuleLoader {
         if (cosmeticExcIdx != -1) {
             val domainsPart = line.substring(0, cosmeticExcIdx).trim()
             val selector = line.substring(cosmeticExcIdx + 3).trim()
-            if (!isInvalidCosmeticSelector(selector, hasDomainScope = domainsPart.isNotEmpty())) {
+            if (selector.isNotEmpty() && !selector.contains("##") && !selector.startsWith("+js(")) {
                 if (domainsPart.isEmpty()) {
                     bucket.cosmeticExceptions.add(selector)
                 } else {
@@ -442,7 +514,11 @@ internal object AdBlockRuleLoader {
             }
             val positives = tokens.filter { !it.startsWith("~") }
             val negatives = tokens.filter { it.startsWith("~") && it.length > 1 }.map { it.substring(1) }
-            val sanitized = sanitizeCosmeticSelectors(selector, hasDomainScope = positives.isNotEmpty())
+            val sanitized = sanitizeCosmeticSelectors(
+                selector = selector,
+                hasDomainScope = positives.isNotEmpty(),
+                isRemote = isRemote
+            )
             if (sanitized.isEmpty()) return
             for (safeSelector in sanitized) {
                 if (domainsPart.isEmpty()) {
@@ -465,7 +541,9 @@ internal object AdBlockRuleLoader {
 
         if (line.startsWith("\$removeparam=", ignoreCase = true)) {
             val param = line.substringAfter('=').trim().lowercase()
-            if (param.isNotEmpty() && !param.startsWith("/") && !param.startsWith("~")) {
+            if (param.isNotEmpty() && !param.startsWith("/") && !param.startsWith("~") &&
+                !AdBlockThreatDetector.PROTECTED_FUNCTIONAL_QUERY_PARAMS.contains(param)
+            ) {
                 bucket.removeParams.add(param)
             }
             return
@@ -485,6 +563,7 @@ internal object AdBlockRuleLoader {
         val domainsExc = hashSetOf<String>()
         var hasRemoveParam = false
         var isCosmeticHideMod = false
+        var isBadfilter = false
         var unsupportedModifier = false
 
         val (splitBody, modStr) = splitPatternAndModifiers(body)
@@ -527,8 +606,8 @@ internal object AdBlockRuleLoader {
                     mod == "important" || mod == "match-case" -> Unit
                     mod == "generichide" || mod == "ghide" || mod == "elemhide" || mod == "ehide" ||
                         mod == "specifichide" || mod == "shide" -> isCosmeticHideMod = true
-                    mod == "badfilter" ||
-                        mod.startsWith("csp=") ||
+                    mod == "badfilter" -> isBadfilter = true
+                    mod.startsWith("csp=") ||
                         mod.startsWith("redirect=") ||
                         mod.startsWith("redirect-rule=") ||
                         mod.startsWith("rewrite=") ||
@@ -541,9 +620,49 @@ internal object AdBlockRuleLoader {
                     }
                     mod.startsWith("removeparam=") || mod == "removeparam" -> {
                         hasRemoveParam = true
-                        val p = mod.substringAfter('=', "").trim()
+                        val p = mod.substringAfter('=', "").trim().lowercase()
                         if (p.isNotEmpty() && !p.startsWith("/") && !p.startsWith("~")) {
-                            bucket.removeParams.add(p)
+                            val cleanHostFromBody = body
+                                .removePrefix("||")
+                                .substringBefore('^')
+                                .substringBefore('/')
+                                .substringBefore('?')
+                                .trim()
+                                .lowercase()
+                                .removePrefix("www.")
+                            val isGlobalScopeBody = body.isEmpty() ||
+                                body == "*" ||
+                                body == "||*" ||
+                                body == "||*^" ||
+                                body == "^"
+                            val hasValidBodyHost = !isGlobalScopeBody &&
+                                !cleanHostFromBody.contains('*') &&
+                                !cleanHostFromBody.contains('|') &&
+                                !cleanHostFromBody.contains('=') &&
+                                cleanHostFromBody.contains('.') &&
+                                !cleanHostFromBody.startsWith(".")
+
+                            val scopedHosts = linkedSetOf<String>()
+                            if (hasValidBodyHost) scopedHosts.add(cleanHostFromBody)
+                            domainsInc.forEach { scopedHosts.add(it.lowercase().removePrefix("www.")) }
+
+                            if (isException) {
+                                if (scopedHosts.isNotEmpty()) {
+                                    scopedHosts.forEach { dom ->
+                                        bucket.domainRemoveParamExceptions.getOrPut(dom) { hashSetOf() }.add(p)
+                                    }
+                                } else if (isGlobalScopeBody) {
+                                    bucket.removeParamExceptions.add(p)
+                                }
+                            } else if (scopedHosts.isNotEmpty()) {
+                                // Respect domain-specific $removeparam rules ONLY for their target hosts
+                                scopedHosts.forEach { dom ->
+                                    bucket.domainRemoveParams.getOrPut(dom) { hashSetOf() }.add(p)
+                                }
+                            } else if (isGlobalScopeBody && !AdBlockThreatDetector.PROTECTED_FUNCTIONAL_QUERY_PARAMS.contains(p)) {
+                                // Global $removeparam must never strip functional navigation/safelink parameters
+                                bucket.removeParams.add(p)
+                            }
                         }
                     }
                     mod.startsWith("domain=") || mod.startsWith("from=") -> {
@@ -566,6 +685,24 @@ internal object AdBlockRuleLoader {
         val regexCandidate = if (body.endsWith("/i") && body.startsWith("/")) body.dropLast(1) else body
         if (regexCandidate.length >= 3 && regexCandidate.startsWith("/") && regexCandidate.endsWith("/")) {
             if (isCosmeticHideMod) return
+            if (isBadfilter) {
+                bucket.badfilterRules.add(
+                    BadfilterRule(
+                        pattern = regexCandidate,
+                        thirdPartyOnly = thirdParty,
+                        firstPartyOnly = firstParty,
+                        popupAllowed = popupAllowed,
+                        allowedTypes = allowedTypes,
+                        excludedTypes = excludedTypes,
+                        domainsInclude = domainsInc,
+                        domainsExclude = domainsExc
+                    )
+                )
+                return
+            }
+            if (isRemote && !isException && !thirdParty && !popupAllowed && domainsInc.isEmpty()) {
+                return
+            }
             val regexBody = regexCandidate.substring(1, regexCandidate.length - 1)
             val compiled = runCatching { Regex(regexBody, RegexOption.IGNORE_CASE) }.getOrNull() ?: return
             val rule = UrlPatternRule(
@@ -602,6 +739,29 @@ internal object AdBlockRuleLoader {
             if (isException && isSimpleHost) {
                 bucket.cosmeticExceptionHosts.add(strippedHostCandidate)
             }
+            return
+        }
+
+        if (isBadfilter) {
+            val cleanPat = if (isSimpleHost) {
+                strippedHostCandidate
+            } else {
+                (if (isHostAnchor) body.removePrefix("||") else body).removeSuffix("^").lowercase()
+            }
+            bucket.badfilterRules.add(
+                BadfilterRule(
+                    pattern = cleanPat,
+                    hostRule = if (isSimpleHost) strippedHostCandidate else null,
+                    isSimpleHost = isSimpleHost,
+                    thirdPartyOnly = thirdParty,
+                    firstPartyOnly = firstParty,
+                    popupAllowed = popupAllowed,
+                    allowedTypes = allowedTypes,
+                    excludedTypes = excludedTypes,
+                    domainsInclude = domainsInc,
+                    domainsExclude = domainsExc
+                )
+            )
             return
         }
 
@@ -648,6 +808,19 @@ internal object AdBlockRuleLoader {
         val hasWildcardSyntax = trimmedPattern.contains('*') || trimmedPattern.contains('^')
         if (hasWildcardSyntax && literalHint == null) return
 
+        if (isRemote && !isException) {
+            val hasExplicitMarker = EXPLICIT_AD_URL_MARKER_REGEX.containsMatchIn(trimmedPattern)
+            if (!hasExplicitMarker && REMOTE_WORDPRESS_OR_SAFELINK_PATH_REGEX.containsMatchIn(trimmedPattern)) {
+                return
+            }
+            if (!thirdParty && (!hasExplicitMarker || meaningfulLen < 10)) {
+                return
+            }
+            if (thirdParty && !hasExplicitMarker && meaningfulLen < 6 && !popupAllowed && allowedTypes.isEmpty()) {
+                return
+            }
+        }
+
         val compiledWildcard = if (hasWildcardSyntax) {
             val regexStr = buildString {
                 var i = 0
@@ -691,6 +864,52 @@ internal object AdBlockRuleLoader {
             domainsExclude = domainsExc
         )
         if (isException) bucket.exceptionUrlRules.add(rule) else bucket.urlRules.add(rule)
+    }
+
+    private fun applyBadfilters(target: Map<String, FilterBucket>) {
+        val allBadfilters = target.values.flatMap { it.badfilterRules }
+        if (allBadfilters.isEmpty()) return
+        for (bf in allBadfilters) {
+            for (bucket in target.values) {
+                if (bf.isSimpleHost && bf.hostRule != null) {
+                    val host = bf.hostRule
+                    val unconstrainted = !bf.firstPartyOnly &&
+                        bf.excludedTypes.isEmpty() &&
+                        bf.domainsInclude.isEmpty() &&
+                        bf.domainsExclude.isEmpty()
+                    if (unconstrainted) {
+                        when {
+                            bf.allowedTypes.contains(ResourceType.DOCUMENT) -> bucket.documentDomains.remove(host)
+                            bf.popupAllowed && bf.thirdPartyOnly -> bucket.thirdPartyPopupDomains.remove(host)
+                            bf.popupAllowed -> bucket.popupDomains.remove(host)
+                            bf.thirdPartyOnly -> bucket.thirdPartyDomains.remove(host)
+                            else -> {
+                                bucket.domains.remove(host)
+                                bucket.thirdPartyDomains.remove(host)
+                                bucket.popupDomains.remove(host)
+                                bucket.thirdPartyPopupDomains.remove(host)
+                                bucket.documentDomains.remove(host)
+                            }
+                        }
+                    }
+                    bucket.urlRules.removeAll { r ->
+                        r.hostRule == host &&
+                            r.thirdPartyOnly == bf.thirdPartyOnly &&
+                            r.firstPartyOnly == bf.firstPartyOnly &&
+                            r.popupAllowed == bf.popupAllowed &&
+                            r.allowedTypes == bf.allowedTypes
+                    }
+                } else {
+                    bucket.urlRules.removeAll { r ->
+                        r.pattern == bf.pattern &&
+                            r.thirdPartyOnly == bf.thirdPartyOnly &&
+                            r.firstPartyOnly == bf.firstPartyOnly &&
+                            r.popupAllowed == bf.popupAllowed &&
+                            r.allowedTypes == bf.allowedTypes
+                    }
+                }
+            }
+        }
     }
 
     private fun splitPatternAndModifiers(body: String): Pair<String, String?> {
@@ -799,7 +1018,10 @@ internal object AdBlockRuleLoader {
             "@@||gstatic.com^", "@@||googleapis.com^",
             "@@||ssl.gstatic.com^", "@@||fonts.googleapis.com^", "@@||fonts.gstatic.com^",
             "@@||youtube.com^", "@@||googlevideo.com^", "@@||github.com^",
-            "@@||cloudflare.com^", "@@||cdn.jsdelivr.net^", "@@||unpkg.com^",
+            "@@||cloudflare.com^", "@@||cdnjs.cloudflare.com^", "@@||cdn.jsdelivr.net^",
+            "@@||unpkg.com^", "@@||code.jquery.com^", "@@||ajax.googleapis.com^",
+            "@@||stackpath.bootstrapcdn.com^", "@@||maxcdn.bootstrapcdn.com^",
+            "@@||use.fontawesome.com^", "@@||kit.fontawesome.com^", "@@||cdn.tailwindcss.com^",
             "@@||recaptcha.net^", "@@||hcaptcha.com^", "@@||challenges.cloudflare.com^",
             "@@||js.stripe.com^", "@@||checkout.stripe.com^", "@@||paypal.com^",
             "@@||paypalobjects.com^", "@@||razorpay.com^", "@@||adyen.com^"

@@ -176,7 +176,11 @@ class AdBlockEngine(
                 rawRules.lineSequence().forEach { line ->
                     if (kept >= AdBlockRuleLoader.MAX_REMOTE_RULES_PER_LIST) return@forEach
                     val t = line.trim()
-                    if (t.isNotEmpty() && t.length <= 320 && !AdBlockRuleLoader.isCommentLine(t)) {
+                    if (t.isNotEmpty() &&
+                        t.length <= 320 &&
+                        !AdBlockRuleLoader.isCommentLine(t) &&
+                        AdBlockRuleLoader.isSupportedRemoteRuleLine(t)
+                    ) {
                         writer.write(t)
                         writer.newLine()
                         kept++
@@ -242,11 +246,33 @@ class AdBlockEngine(
         val fragment = if (fragIdx == -1) "" else url.substring(fragIdx)
         if (query.isBlank()) return url
 
-        val removeSet = snapshotRef.get().buckets.getValue(LIST_UBLOCK_PRIVACY).removeParams
+        val privacyBucket = snapshotRef.get().buckets.getValue(LIST_UBLOCK_PRIVACY)
+        val host = extractHost(url).orEmpty()
+        val domainRemoveSet = if (host.isNotBlank() && privacyBucket.domainRemoveParams.isNotEmpty()) {
+            buildSet {
+                privacyBucket.domainRemoveParams.forEach { (dom, params) ->
+                    if (host == dom || host.endsWith(".$dom")) addAll(params)
+                }
+            }
+        } else emptySet()
+        val domainExceptionSet = if (host.isNotBlank() && privacyBucket.domainRemoveParamExceptions.isNotEmpty()) {
+            buildSet {
+                privacyBucket.domainRemoveParamExceptions.forEach { (dom, params) ->
+                    if (host == dom || host.endsWith(".$dom")) addAll(params)
+                }
+            }
+        } else emptySet()
+
+        val globalRemoveSet = privacyBucket.removeParams
+        val globalExceptionSet = privacyBucket.removeParamExceptions
         val parts = query.split('&')
         val kept = parts.filter { part ->
             val key = part.substringBefore('=').lowercase()
-            key.isNotEmpty() && !removeSet.contains(key) && !key.startsWith("utm_")
+            if (key.isEmpty()) return@filter false
+            if (globalExceptionSet.contains(key) || domainExceptionSet.contains(key)) return@filter true
+            if (domainRemoveSet.contains(key)) return@filter false
+            if (AdBlockThreatDetector.PROTECTED_FUNCTIONAL_QUERY_PARAMS.contains(key)) return@filter true
+            !globalRemoveSet.contains(key) && !key.startsWith("utm_")
         }
         if (kept.size == parts.size) return url
         return if (kept.isEmpty()) base + fragment else "$base?${kept.joinToString("&")}$fragment"
@@ -816,8 +842,10 @@ class AdBlockEngine(
             }
         }
 
+        val normalizedExceptions = exceptions.mapTo(hashSetOf()) { it.trim().lowercase() }
+
         fun isExcludedOnHost(bucket: FilterBucket, selector: String): Boolean {
-            if (exceptions.contains(selector)) return true
+            if (exceptions.contains(selector) || normalizedExceptions.contains(selector.trim().lowercase())) return true
             if (normalizedHost.isNotBlank()) {
                 val negated = bucket.cosmeticNegatedSelectors[selector]
                 if (negated != null && AdBlockThreatDetector.matchesDomainSet(normalizedHost, negated)) return true
@@ -856,10 +884,27 @@ class AdBlockEngine(
                     lowerSel != "[data-zone]" &&
                     lowerSel != ".pum-overlay" &&
                     lowerSel != ".popup-maker" &&
+                    lowerSel != "iframe[src*=\"pop\"]" &&
                     !lowerSel.contains("[class*=\"ad-") &&
                     !lowerSel.contains("[class*=\"ad_") &&
                     !lowerSel.contains("[id*=\"ad-") &&
-                    !lowerSel.contains("[id*=\"exo-\"]")
+                    !lowerSel.contains("[id*=\"exo-\"]") &&
+                    !lowerSel.contains("[onclick") &&
+                    !lowerSel.contains("[data-href") &&
+                    !lowerSel.contains("[data-link") &&
+                    !lowerSel.contains("[data-url") &&
+                    !lowerSel.contains("[role=\"button\"") &&
+                    !lowerSel.contains("[role='button'") &&
+                    !lowerSel.contains("[class*=\"download") &&
+                    !lowerSel.contains("[class*=\"button") &&
+                    !lowerSel.contains("[id*=\"download") &&
+                    !lowerSel.contains("[id*=\"button") &&
+                    !lowerSel.contains("wpsafe") &&
+                    !lowerSel.contains("safelink") &&
+                    !lowerSel.contains("countdown") &&
+                    !lowerSel.contains("recaptcha") &&
+                    !lowerSel.contains("hcaptcha") &&
+                    !lowerSel.contains("turnstile")
             }
             .take(1500)
             .toList()

@@ -1351,8 +1351,6 @@ $removeparam=oly_enc_id
 $removeparam=wickedid
 $removeparam=spm
 $removeparam=scm
-$removeparam=ref_src
-$removeparam=ref_url
 $removeparam=s_cid
 $removeparam=gs_lcp
 $removeparam=rb_clickid
@@ -4781,8 +4779,6 @@ _970x250.$third-party
 ||*^$removeparam=_gl
 ||*^$removeparam=s_cid
 ||*^$removeparam=gs_lcp
-||*^$removeparam=ref_src
-||*^$removeparam=ref_url
 ||*^$removeparam=spm
 ||*^$removeparam=scm
 ||*^$removeparam=wt_mc
@@ -4807,9 +4803,6 @@ _970x250.$third-party
 ||*^$removeparam=hsa_net
 ||*^$removeparam=hsa_ver
 ||*^$removeparam=oly_id
-||*^$removeparam=si
-||*^$removeparam=feature
-||*^$removeparam=pp
 ||*^$removeparam=guce_referrer
 ||*^$removeparam=guce_referrer_sig
 ||*^$removeparam=ncid

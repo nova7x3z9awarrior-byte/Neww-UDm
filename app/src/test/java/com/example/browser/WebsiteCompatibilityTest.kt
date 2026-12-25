@@ -2,6 +2,7 @@ package com.example.browser
 
 import com.example.data.preferences.PopupPolicy
 import com.example.data.preferences.ProtectionMode
+import com.example.data.preferences.RedirectProtectionMode
 import com.example.data.preferences.SiteProtectionConfig
 import com.example.data.preferences.UdmSettings
 import java.io.File
@@ -445,6 +446,490 @@ class WebsiteCompatibilityTest {
             val exit = proc.waitFor()
             assertEquals("Node VM compatibility runner failed:\n$output", 0, exit)
             assertTrue("Expected NODE_VM_COMPAT_OK marker, got:\n$output", output.contains("NODE_VM_COMPAT_OK"))
+        } finally {
+            earlyFile.delete()
+            cosmeticFile.delete()
+            runnerFile.delete()
+        }
+    }
+
+    @Test
+    fun remoteFilterListUpdatesDoNotBreakButtonsOrFirstPartyApisAndSupportBadfilter() {
+        assertTrue(AdBlockRuleLoader.CACHE_FORMAT_VERSION >= 5)
+        val adgSources = AdBlockRuleLoader.REMOTE_LIST_SOURCES.getValue(AdBlockEngine.LIST_ADGUARD_MOBILE)
+        assertFalse(
+            "adguard_mobile must not pull AdGuard Annoyances 14.txt",
+            adgSources.any { it.contains("/14.txt") }
+        )
+
+        val tempCache = Files.createTempDirectory("udm_remote_update_test").toFile()
+        try {
+            val engine = AdBlockEngine(context = null, cacheDirOverride = tempCache)
+            val remoteEasyList = """
+                ! Simulated remote EasyList / Annoyances update rules
+                ##[class*="download"]
+                ##[class*="popup-container"]
+                ##[id*="modal-box"]
+                ##.downloadButton
+                ##.btn-generate
+                ##div[style*="z-index: 999"]
+                ##div:has(> button.generate)
+                ##button.red-action
+                ##[onclick*="generate"]
+                ##.adsbygoogle
+                ##.ad-banner
+                example-portal.org##.generate-link-wrap
+                /api/generate$
+                /short-link-gen
+                /pagead/ads${'$'}third-party
+                ||broken-cdn-rule.example^
+                ||broken-cdn-rule.example^${'$'}badfilter
+            """.trimIndent()
+            assertTrue(engine.saveRulesToOfflineCache(AdBlockEngine.LIST_EASYLIST, remoteEasyList))
+
+            val remoteAdg = """
+                ##.share-buttons
+                ##[class*="floating-bar"]
+                ##.adsterra-box
+                /assets/link-gen.js
+                ||ads.mopub.com^
+            """.trimIndent()
+            assertTrue(engine.saveRulesToOfflineCache(AdBlockEngine.LIST_ADGUARD_MOBILE, remoteAdg))
+
+            val css = engine.cosmeticCssFor("example-portal.org", AdBlockEngine.ALL_LIST_IDS, ProtectionMode.STANDARD)
+            val selectors = extractSelectors(css)
+
+            // Interactive & generic container rules from remote lists must be filtered out
+            assertFalse(selectors.any { it.contains("download", ignoreCase = true) && !it.contains("download-app-banner") && !it.contains("app-download-bar") })
+            assertFalse(selectors.any { it.equals("[class*=\"popup-container\"]", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains("modal-box", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains("btn-generate", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains("generate-link-wrap", ignoreCase = true) })
+            assertFalse(selectors.any { it.equals("button.red-action", ignoreCase = true) })
+            assertFalse(selectors.any { it.equals(".downloadButton", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains("[onclick", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains(":has(", ignoreCase = true) })
+            assertFalse(selectors.any { it.equals(".share-buttons", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains("floating-bar", ignoreCase = true) })
+
+            // Explicit ad selectors from remote update still work
+            assertTrue(selectors.contains(".adsbygoogle"))
+            assertTrue(selectors.contains(".ad-banner"))
+            assertTrue(selectors.contains(".adsterra-box"))
+
+            // Generic remote path rules without $third-party must not block first-party scripts or APIs
+            assertEquals(
+                BlockVerdict.ALLOW,
+                engine.evaluateRequest(
+                    requestUrl = "https://example-portal.org/api/generate-link",
+                    pageHost = "example-portal.org",
+                    adBlockingEnabled = true,
+                    siteDisabled = false,
+                    allowedSites = emptyList(),
+                    enabledLists = AdBlockEngine.ALL_LIST_IDS,
+                    isMainFrame = false,
+                    resourceType = ResourceType.XHR,
+                    protectionMode = ProtectionMode.STANDARD
+                )
+            )
+            assertEquals(
+                BlockVerdict.ALLOW,
+                engine.evaluateRequest(
+                    requestUrl = "https://example-portal.org/assets/link-gen.js",
+                    pageHost = "example-portal.org",
+                    adBlockingEnabled = true,
+                    siteDisabled = false,
+                    allowedSites = emptyList(),
+                    enabledLists = AdBlockEngine.ALL_LIST_IDS,
+                    isMainFrame = false,
+                    resourceType = ResourceType.SCRIPT,
+                    protectionMode = ProtectionMode.STANDARD
+                )
+            )
+
+            // $badfilter must cancel the matching blocking rule
+            assertEquals(
+                BlockVerdict.ALLOW,
+                engine.evaluateRequest(
+                    requestUrl = "https://broken-cdn-rule.example/lib.js",
+                    pageHost = "example-portal.org",
+                    adBlockingEnabled = true,
+                    siteDisabled = false,
+                    allowedSites = emptyList(),
+                    enabledLists = AdBlockEngine.ALL_LIST_IDS,
+                    isMainFrame = false,
+                    resourceType = ResourceType.SCRIPT,
+                    protectionMode = ProtectionMode.STANDARD
+                )
+            )
+
+            // Major CDNs remain protected by unbreak list
+            assertEquals(
+                BlockVerdict.ALLOW,
+                engine.evaluateRequest(
+                    requestUrl = "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js",
+                    pageHost = "example-portal.org",
+                    adBlockingEnabled = true,
+                    siteDisabled = false,
+                    allowedSites = emptyList(),
+                    enabledLists = AdBlockEngine.ALL_LIST_IDS,
+                    isMainFrame = false,
+                    resourceType = ResourceType.SCRIPT,
+                    protectionMode = ProtectionMode.STANDARD
+                )
+            )
+
+            // Explicit third-party ad requests from remote update remain blocked
+            assertEquals(
+                BlockVerdict.BLOCK_AD,
+                engine.evaluateRequest(
+                    requestUrl = "https://ads.mopub.com/banner.js",
+                    pageHost = "example-portal.org",
+                    adBlockingEnabled = true,
+                    siteDisabled = false,
+                    allowedSites = emptyList(),
+                    enabledLists = AdBlockEngine.ALL_LIST_IDS,
+                    isMainFrame = false,
+                    resourceType = ResourceType.SCRIPT,
+                    protectionMode = ProtectionMode.STANDARD
+                )
+            )
+        } finally {
+            tempCache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mainFrameSslErrorMatchesPendingNavigationUrlBeforePageStarted() {
+        val engine = AdBlockEngine()
+        assertTrue(
+            com.example.ui.browser.isMainFrameSslError(
+                errorUrl = "https://untrusted.example.org/login",
+                candidateMainUrls = listOf(
+                    "https://previous.example.org/",
+                    "https://untrusted.example.org/login",
+                    "",
+                    ""
+                ),
+                extractHost = engine::extractHost
+            )
+        )
+        assertFalse(
+            com.example.ui.browser.isMainFrameSslError(
+                errorUrl = "https://thirdparty-tracker.example/pixel.js",
+                candidateMainUrls = listOf(
+                    "https://trusted.example.org/",
+                    "https://trusted.example.org/",
+                    "",
+                    ""
+                ),
+                extractHost = engine::extractHost
+            )
+        )
+    }
+
+    @Test
+    fun safelinkQueryParamsAndWordPressEndpointsSurviveRemoteFilterUpdates() {
+        assertTrue(AdBlockRuleLoader.CACHE_FORMAT_VERSION >= 6)
+        val tempCache = Files.createTempDirectory("udm_safelink_rules_test").toFile()
+        try {
+            val engine = AdBlockEngine(context = null, cacheDirOverride = tempCache)
+            val remotePrivacyRules = """
+                *${'$'}removeparam=ref_url
+                *${'$'}removeparam=token
+                *${'$'}removeparam=id
+                *${'$'}removeparam=wpsafelink
+                *${'$'}removeparam=utm_source
+                ||promo-tracker.example^${'$'}removeparam=ref_code
+            """.trimIndent()
+            val remoteCosmeticAndPathRules = """
+                /wp-content/plugins/wp-safelink/safelink.js
+                /wp-admin/admin-ajax.php
+                ||thenaukriadda.com/wp-content/plugins/wp-safelink/
+                thenaukriadda.com##.wpsafe-top
+                thenaukriadda.com###robot-check
+                thenaukriadda.com##.countdown
+                thenaukriadda.com##body > div:first-child
+                thenaukriadda.com##.site-ad-unit
+            """.trimIndent()
+            assertTrue(engine.saveRulesToOfflineCache(AdBlockEngine.LIST_UBLOCK_PRIVACY, remotePrivacyRules))
+            assertTrue(engine.saveRulesToOfflineCache(AdBlockEngine.LIST_EASYLIST, remoteCosmeticAndPathRules))
+
+            val safelinkUrl =
+                "https://en.thenaukriadda.com/how-does-your-device-know/?wpsafelink=abc123&token=tok99&id=42&ref_url=https://site.example&ref_code=keepme&utm_source=promo"
+            val cleaned = engine.stripTrackingParams(safelinkUrl)
+            assertTrue("Expected wpsafelink param preserved: $cleaned", cleaned.contains("wpsafelink=abc123"))
+            assertTrue("Expected token param preserved: $cleaned", cleaned.contains("token=tok99"))
+            assertTrue("Expected id param preserved: $cleaned", cleaned.contains("id=42"))
+            assertTrue("Expected ref_url param preserved: $cleaned", cleaned.contains("ref_url="))
+            assertTrue("Expected domain-scoped ref_code param preserved on thenaukriadda.com: $cleaned", cleaned.contains("ref_code=keepme"))
+            assertFalse("Expected utm_source stripped: $cleaned", cleaned.contains("utm_source="))
+
+            assertEquals(
+                "https://promo-tracker.example/offer?id=7",
+                engine.stripTrackingParams("https://promo-tracker.example/offer?id=7&ref_code=stripme")
+            )
+
+            assertEquals(
+                BlockVerdict.ALLOW,
+                engine.evaluateRequest(
+                    requestUrl = "https://en.thenaukriadda.com/wp-content/plugins/wp-safelink/safelink.js",
+                    pageHost = "en.thenaukriadda.com",
+                    adBlockingEnabled = true,
+                    siteDisabled = false,
+                    allowedSites = emptyList(),
+                    enabledLists = AdBlockEngine.ALL_LIST_IDS,
+                    isMainFrame = false,
+                    resourceType = ResourceType.SCRIPT,
+                    protectionMode = ProtectionMode.STANDARD
+                )
+            )
+            assertEquals(
+                BlockVerdict.ALLOW,
+                engine.evaluateRequest(
+                    requestUrl = "https://en.thenaukriadda.com/wp-admin/admin-ajax.php",
+                    pageHost = "en.thenaukriadda.com",
+                    adBlockingEnabled = true,
+                    siteDisabled = false,
+                    allowedSites = emptyList(),
+                    enabledLists = AdBlockEngine.ALL_LIST_IDS,
+                    isMainFrame = false,
+                    resourceType = ResourceType.XHR,
+                    protectionMode = ProtectionMode.STANDARD
+                )
+            )
+
+            val css = engine.cosmeticCssFor("en.thenaukriadda.com", AdBlockEngine.ALL_LIST_IDS, ProtectionMode.STANDARD)
+            val selectors = extractSelectors(css)
+            assertFalse(selectors.any { it.contains("wpsafe", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains("robot", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains("countdown", ignoreCase = true) })
+            assertFalse(selectors.any { it.contains("first-child", ignoreCase = true) })
+            assertTrue("Explicit domain ad selector still applied: $selectors", selectors.contains(".site-ad-unit"))
+        } finally {
+            tempCache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun redirectEngineAllowsSafelinkPostFormAndSameSiteDownloadTaps() {
+        val adBlock = AdBlockEngine()
+        val redirectEngine = RedirectProtectionEngine(adBlock)
+        val allLists = AdBlockEngine.ALL_LIST_IDS
+
+        // 1. Same-URL POST form submission (WP Safelink step 1 -> step 2 on same article) must ALLOW
+        val sameUrlPost = redirectEngine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-safelink-1",
+                sourceUrl = "https://en.thenaukriadda.com/how-does-your-device-know/",
+                destinationUrl = "https://en.thenaukriadda.com/how-does-your-device-know/",
+                isMainFrame = true,
+                isNewWindow = true,
+                hasUserGesture = false,
+                initiationMethod = NavigationInitiation.FORM_SUBMIT,
+                intendedTargetUrl = null,
+                tapType = "download"
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = emptyMap(),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists
+        )
+        assertEquals(RedirectAction.ALLOW, sameUrlPost.action)
+
+        // 2. Same-site POST form / download tap transitioning to sibling article must ALLOW
+        val sameSiteGenerate = redirectEngine.evaluate(
+            context = RedirectNavigationContext(
+                tabId = "tab-safelink-2",
+                sourceUrl = "https://en.thenaukriadda.com/how-does-your-device-know/",
+                destinationUrl = "https://en.thenaukriadda.com/from-chips-to-cloud/",
+                isMainFrame = true,
+                isNewWindow = true,
+                hasUserGesture = true,
+                initiationMethod = NavigationInitiation.JS_OPEN,
+                intendedTargetUrl = null,
+                tapType = "download"
+            ),
+            redirectMode = RedirectProtectionMode.STANDARD,
+            adProtectionMode = ProtectionMode.STANDARD,
+            adBlockingEnabled = true,
+            siteDisabled = false,
+            allowedSites = emptyList(),
+            allowedRedirectPairs = emptyMap(),
+            popupPolicy = PopupPolicy.ASK_ME,
+            enabledLists = allLists
+        )
+        assertEquals(RedirectAction.ALLOW, sameSiteGenerate.action)
+    }
+
+    @Test
+    fun nodeVmSimulatesSafelinkRobotTapCountdownAndPostSubmitWithoutSuppressing() {
+        val nodeAvailable = runCatching {
+            ProcessBuilder("node", "-v").start().waitFor() == 0
+        }.getOrDefault(false)
+        if (!nodeAvailable) return
+
+        val earlyFile = Files.createTempFile("udm_safelink_early_", ".js").toFile()
+        val cosmeticFile = Files.createTempFile("udm_safelink_cosmetic_", ".js").toFile()
+        val runnerFile = Files.createTempFile("udm_safelink_vm_", ".js").toFile()
+        try {
+            earlyFile.writeText(AdBlockEngine.EARLY_SHIELD_JS)
+            cosmeticFile.writeText(AdBlockEngine.COSMETIC_ADBLOCK_JS)
+            runnerFile.writeText(
+                """
+                const fs = require('fs');
+                const vm = require('vm');
+                const assert = require('assert');
+
+                const earlySrc = fs.readFileSync(process.argv[2], 'utf8');
+                const cosmeticSrc = fs.readFileSync(process.argv[3], 'utf8');
+
+                let nowMs = 1000000;
+                const MockDate = { now: () => nowMs };
+
+                const formSubmits = [];
+                const anchorClicks = [];
+                const popupCalls = [];
+                const listeners = {};
+
+                function EventTarget() {}
+                EventTarget.prototype.addEventListener = function(type, fn, opts) {
+                  if (this === doc) {
+                    listeners[type] = listeners[type] || [];
+                    listeners[type].push(fn);
+                  }
+                };
+                EventTarget.prototype.dispatchEvent = function(evt) { return true; };
+                function Document() {}
+                Document.prototype = Object.create(EventTarget.prototype);
+                function HTMLAnchorElement() {}
+                HTMLAnchorElement.prototype = Object.create(EventTarget.prototype);
+                HTMLAnchorElement.prototype.click = function() { anchorClicks.push(this.href || this.getAttribute('href')); };
+                function HTMLFormElement() {}
+                HTMLFormElement.prototype.submit = function() { formSubmits.push(this.getAttribute('action') || ''); };
+                function MutationObserver() { this.observe = () => {}; this.disconnect = () => {}; }
+                function Element() {}
+
+                const robotDiv = {
+                  tagName: 'DIV',
+                  id: 'wpsafe-human-btn',
+                  className: 'wpsafe-verify-box',
+                  innerText: "I'm Not a Robot",
+                  textContent: "I'm Not a Robot",
+                  innerHTML: "I'm Not a Robot",
+                  style: { properties: {}, setProperty(k, v) { this.properties[k] = v; } },
+                  classList: { add() {}, contains() { return false; } },
+                  getAttribute(k) { return k === 'class' ? this.className : (k === 'id' ? this.id : ''); },
+                  hasAttribute() { return false; },
+                  closest() { return null; },
+                  querySelector() { return null; },
+                  querySelectorAll() { return []; },
+                  getBoundingClientRect: () => ({ width: 200, height: 48 })
+                };
+
+                const doc = Object.create(Document.prototype);
+                doc.hidden = false;
+                doc.documentElement = { tagName: 'HTML', style: { setProperty() {} } };
+                doc.body = { tagName: 'BODY', children: [robotDiv] };
+                doc.head = { appendChild() {} };
+                doc.getElementById = () => null;
+                doc.createElement = (tag) => ({ tagName: tag.toUpperCase(), style: { setProperty() {} }, classList: { add() {}, contains() { return false; } } });
+                doc.querySelector = () => null;
+                doc.querySelectorAll = (sel) => (sel.indexOf('div') >= 0 ? [robotDiv] : []);
+                doc.elementsFromPoint = () => [robotDiv];
+
+                const sandbox = {
+                  console,
+                  URL,
+                  Date: MockDate,
+                  RegExp,
+                  Object,
+                  String,
+                  Array,
+                  Math,
+                  Promise,
+                  DOMException: Error,
+                  setTimeout: () => 0,
+                  clearTimeout: () => {},
+                  getComputedStyle: () => ({ display: 'block', visibility: 'visible', position: 'static', opacity: '1', backgroundColor: '#fff', cursor: 'default' }),
+                  navigator: { userActivation: { isActive: false }, serviceWorker: { register: () => Promise.resolve() } },
+                  location: { href: 'https://en.thenaukriadda.com/how-does-your-device-know/', hostname: 'en.thenaukriadda.com' },
+                  EventTarget,
+                  Document,
+                  HTMLAnchorElement,
+                  HTMLFormElement,
+                  MutationObserver,
+                  Element,
+                  document: doc,
+                  innerWidth: 400,
+                  innerHeight: 800,
+                  UDMBridge: {
+                    isShieldActiveForUrl: () => true,
+                    onPopupAttempt: (u, allowed) => popupCalls.push({ u, allowed }),
+                    onTapClassified: () => {},
+                    onJsNavigationAttempt: () => {}
+                  },
+                  open: () => null
+                };
+                sandbox.window = sandbox;
+                vm.createContext(sandbox);
+
+                vm.runInContext(earlySrc, sandbox);
+                vm.runInContext(cosmeticSrc, sandbox);
+
+                // Cosmetic sweep must never hide the WP Safelink robot/verify node
+                assert.strictEqual(robotDiv.style.properties['display'], undefined, 'WP Safelink button must remain visible');
+
+                // Simulate user tapping "I'm Not a Robot"
+                (listeners['click'] || []).forEach(fn => fn({ type: 'click', target: robotDiv, clientX: 100, clientY: 50 }));
+                assert.strictEqual(sandbox.__udmLastTap.tapType, 'download', 'Robot button tap should be classified as download');
+                assert.strictEqual(sandbox.__udmLastTap.isButton, true, 'Robot button tap should mark isButton=true');
+
+                // Simulate 7-second countdown timer (beyond old 4.5s limit, within 30s connected limit)
+                nowMs += 7000;
+
+                // 1. Safelink POST form with target=_blank must submit normally
+                const safelinkForm = Object.create(HTMLFormElement.prototype);
+                safelinkForm.method = 'post';
+                safelinkForm.target = '_blank';
+                safelinkForm.getAttribute = (k) => (k === 'action' ? 'https://en.thenaukriadda.com/from-chips-to-cloud/' : (k === 'method' ? 'POST' : null));
+                safelinkForm.submit();
+                assert.strictEqual(formSubmits.length, 1, 'Safelink POST form must submit after countdown');
+
+                // 2. Connected Generate link <a> click after 7s countdown must succeed
+                const connectedAnchor = Object.create(HTMLAnchorElement.prototype);
+                connectedAnchor.href = 'https://files.example-cdn.org/download-page';
+                connectedAnchor.target = '_blank';
+                connectedAnchor.isConnected = true;
+                connectedAnchor.hasAttribute = () => false;
+                connectedAnchor.getAttribute = () => connectedAnchor.href;
+                connectedAnchor.click();
+                assert.strictEqual(anchorClicks.length, 1, 'Connected Generate Link anchor click after 7s countdown must succeed');
+
+                // 3. Disconnected off-DOM cross-site popunder after 7s must still be blocked
+                const popunderAnchor = Object.create(HTMLAnchorElement.prototype);
+                popunderAnchor.href = 'https://promo-popunder.example/landing';
+                popunderAnchor.target = '_blank';
+                popunderAnchor.isConnected = false;
+                popunderAnchor.hasAttribute = () => false;
+                popunderAnchor.getAttribute = () => popunderAnchor.href;
+                popunderAnchor.click();
+                assert.strictEqual(anchorClicks.length, 1, 'Disconnected off-DOM popunder after 7s must remain blocked');
+
+                console.log('SAFELINK_VM_OK');
+                """.trimIndent()
+            )
+            val proc = ProcessBuilder("node", runnerFile.absolutePath, earlyFile.absolutePath, cosmeticFile.absolutePath)
+                .redirectErrorStream(true)
+                .start()
+            val output = proc.inputStream.bufferedReader().use { it.readText() }
+            val exit = proc.waitFor()
+            assertEquals("Safelink Node VM runner failed:\n$output", 0, exit)
+            assertTrue("Expected SAFELINK_VM_OK marker, got:\n$output", output.contains("SAFELINK_VM_OK"))
         } finally {
             earlyFile.delete()
             cosmeticFile.delete()

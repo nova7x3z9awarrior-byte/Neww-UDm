@@ -1498,6 +1498,7 @@ class UdmEnginesTest {
             val realWorldRules = """
                 *${'$'}removeparam=fbclid
                 ||google.com^${'$'}removeparam=ei
+                ||tracked.example^${'$'}removeparam=ei
                 ||safe-badfilter.example^${'$'}badfilter
                 ||safe-csp.example^${'$'}script-src 'self',csp=default-src 'self'
                 ||safe-redirect.example^${'$'}script,redirect=noopjs
@@ -1508,10 +1509,10 @@ class UdmEnginesTest {
                 example.com##.box:upward(2)
                 ##div
             """.trimIndent()
-            assertTrue(upgraded.saveRulesToOfflineCache(AdBlockEngine.LIST_UBLOCK_PRIVACY, "*${'$'}removeparam=fbclid\n||google.com^${'$'}removeparam=ei"))
+            assertTrue(upgraded.saveRulesToOfflineCache(AdBlockEngine.LIST_UBLOCK_PRIVACY, "*${'$'}removeparam=fbclid\n||google.com^${'$'}removeparam=ei\n||tracked.example^${'$'}removeparam=ei"))
             assertTrue(upgraded.saveRulesToOfflineCache(AdBlockEngine.LIST_EASYLIST, realWorldRules))
 
-            // `*$removeparam=fbclid` must NOT compile `.*` to block subresources, and must still strip param
+            // `*$removeparam=fbclid` must NOT compile `.*` to block subresources, and domain-scoped $removeparam stays scoped
             assertEquals(
                 BlockVerdict.ALLOW,
                 upgraded.evaluateRequest("https://cdn.normal-site.org/app.js", "normal-site.org", true, false, emptyList())
@@ -1521,8 +1522,12 @@ class UdmEnginesTest {
                 upgraded.evaluateRequest("https://www.google.com/search?q=android&ei=abc123", "google.com", true, false, emptyList())
             )
             assertEquals(
-                "https://news.example.org/post?id=5",
+                "https://news.example.org/post?id=5&ei=999",
                 upgraded.stripTrackingParams("https://news.example.org/post?id=5&fbclid=xyz&ei=999")
+            )
+            assertEquals(
+                "https://tracked.example/post?id=5",
+                upgraded.stripTrackingParams("https://tracked.example/post?id=5&fbclid=xyz&ei=999")
             )
 
             // $badfilter / $csp= / $redirect= must not fall back to domain blocking

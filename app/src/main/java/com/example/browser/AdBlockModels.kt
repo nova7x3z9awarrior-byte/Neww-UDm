@@ -53,6 +53,19 @@ internal data class UrlPatternRule(
     val domainsExclude: Set<String> = emptySet()
 )
 
+internal data class BadfilterRule(
+    val pattern: String,
+    val hostRule: String? = null,
+    val isSimpleHost: Boolean = false,
+    val thirdPartyOnly: Boolean = false,
+    val firstPartyOnly: Boolean = false,
+    val popupAllowed: Boolean = false,
+    val allowedTypes: Set<ResourceType> = emptySet(),
+    val excludedTypes: Set<ResourceType> = emptySet(),
+    val domainsInclude: Set<String> = emptySet(),
+    val domainsExclude: Set<String> = emptySet()
+)
+
 internal class FilterBucket {
     val domains: MutableSet<String> = hashSetOf()
     val thirdPartyDomains: MutableSet<String> = hashSetOf()
@@ -63,12 +76,16 @@ internal class FilterBucket {
     val cosmeticExceptionHosts: MutableSet<String> = hashSetOf()
     val urlRules: MutableList<UrlPatternRule> = mutableListOf()
     val exceptionUrlRules: MutableList<UrlPatternRule> = mutableListOf()
+    val badfilterRules: MutableList<BadfilterRule> = mutableListOf()
     val cosmeticSelectors: MutableSet<String> = linkedSetOf()
     val cosmeticExceptions: MutableSet<String> = linkedSetOf()
     val domainCosmetics: MutableMap<String, MutableSet<String>> = hashMapOf()
     val cosmeticDomainExceptions: MutableMap<String, MutableSet<String>> = hashMapOf()
     val cosmeticNegatedSelectors: MutableMap<String, MutableSet<String>> = hashMapOf()
     val removeParams: MutableSet<String> = hashSetOf()
+    val domainRemoveParams: MutableMap<String, MutableSet<String>> = hashMapOf()
+    val removeParamExceptions: MutableSet<String> = hashSetOf()
+    val domainRemoveParamExceptions: MutableMap<String, MutableSet<String>> = hashMapOf()
 
     fun totalRules(): Int =
         domains.size +
@@ -84,7 +101,8 @@ internal class FilterBucket {
             cosmeticExceptions.size +
             domainCosmetics.values.sumOf { it.size } +
             cosmeticDomainExceptions.values.sumOf { it.size } +
-            removeParams.size
+            removeParams.size +
+            domainRemoveParams.values.sumOf { it.size }
 }
 
 internal data class CompiledSnapshot(

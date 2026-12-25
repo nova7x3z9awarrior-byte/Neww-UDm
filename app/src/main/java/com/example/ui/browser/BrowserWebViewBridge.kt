@@ -151,14 +151,21 @@ internal class NavLoopGuard {
     @Volatile var lastAllowedTs: Long = 0L
     val httpFallbackTried = java.util.Collections.synchronizedSet(hashSetOf<String>())
 
-    fun loadUrlOnce(targetView: WebView?, urlToLoad: String): Boolean {
+    fun loadUrlOnce(targetView: WebView?, urlToLoad: String, refererUrl: String? = null): Boolean {
         val now = System.currentTimeMillis()
         if (lastAutoLoadedUrl == urlToLoad && (now - lastAutoLoadedTs) < 2500L) {
             return false
         }
         lastAutoLoadedUrl = urlToLoad
         lastAutoLoadedTs = now
-        targetView?.loadUrl(urlToLoad)
+        val cleanRef = refererUrl?.trim()?.takeIf {
+            it.startsWith("http://", true) || it.startsWith("https://", true)
+        }
+        if (cleanRef != null) {
+            targetView?.loadUrl(urlToLoad, mapOf("Referer" to cleanRef))
+        } else {
+            targetView?.loadUrl(urlToLoad)
+        }
         return true
     }
 }
@@ -511,11 +518,11 @@ internal class UdmJsBridge(
                 return@post
             }
             if (viewModel.redirectProtectionEngine.consumeOneTimeApproval(tabId, cleanUrl)) {
-                viewModel.addBrowserTab(cleanUrl, t.incognito)
+                viewModel.addBrowserTab(cleanUrl, t.incognito, initialReferer = t.url)
                 return@post
             }
             if (!effective.popupBlocking && !effective.adBlocking) {
-                viewModel.addBrowserTab(cleanUrl, t.incognito)
+                viewModel.addBrowserTab(cleanUrl, t.incognito, initialReferer = t.url)
                 return@post
             }
 
@@ -576,7 +583,7 @@ internal class UdmJsBridge(
                     if (isFromSearch || searchUnwrapped != null) {
                         viewModel.markSearchTransitionGrace(tabId)
                     }
-                    viewModel.addBrowserTab(decision.resolvedUrl, t.incognito)
+                    viewModel.addBrowserTab(decision.resolvedUrl, t.incognito, initialReferer = t.url)
                 }
             }
         }

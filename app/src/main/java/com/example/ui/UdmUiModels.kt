@@ -37,7 +37,8 @@ data class BrowserTab(
     val scrollY: Int = 0,
     val pageError: BrowserPageError? = null,
     val slowLoading: Boolean = false,
-    val antiAdblockMessage: String? = null
+    val antiAdblockMessage: String? = null,
+    val initialReferer: String = ""
 )
 
 data class ShieldsStats(

@@ -779,7 +779,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun getOrCreateWebView(
         tab: BrowserTab,
         activityContext: Context,
-        factory: (Context) -> WebView
+        factory: (MutableContextWrapper) -> WebView
     ): WebView {
         val existing = webViews[tab.id]
         if (existing != null) {
@@ -794,6 +794,43 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         webViews[tab.id] = created
         synchronized(webViewAccessOrder) { webViewAccessOrder[tab.id] = System.currentTimeMillis() }
         return created
+    }
+
+    internal fun buildPopupTabRecord(
+        url: String,
+        incognito: Boolean = _incognitoMode.value,
+        initialReferer: String = ""
+    ): BrowserTab {
+        val s = settings.value
+        val effectiveIncognito = incognito || s.privateBrowsingDefault
+        val id = "tab_${UUID.randomUUID().toString().take(6)}"
+        val resolved = if (url.isNotBlank()) buildAddressOrSearchUrl(url, s) else ""
+        return BrowserTab(
+            id = id,
+            title = if (resolved.isBlank()) (if (effectiveIncognito) "Incognito Tab" else "New Tab") else url,
+            subtitle = if (resolved.isBlank()) (if (effectiveIncognito) "Private Browsing" else "Start Page") else resolved,
+            url = resolved,
+            incognito = effectiveIncognito,
+            desktopSite = resolvedDesktopModeForUrl(resolved, s),
+            initialReferer = initialReferer
+        )
+    }
+
+    internal fun attachPromotedPopupTab(tab: BrowserTab, webView: WebView) {
+        evictOverflowWebViews(keepTabId = tab.id)
+        if (tab.url.isNotBlank()) {
+            redirectProtectionEngine.issueOneTimeApproval(tab.id, tab.url)
+            markUserInitiatedHistoryNav(tab.id)
+            if (tab.incognito) recordIncognitoOrigin(tab.url)
+        }
+        webViews[tab.id] = webView
+        webViewLoadedInitialUrl[tab.id] = true
+        synchronized(webViewAccessOrder) { webViewAccessOrder[tab.id] = System.currentTimeMillis() }
+        backExhaustedTabIds.clear()
+        _browserTabs.update { it + tab }
+        pauseAllWebViewsExcept(tab.id)
+        _activeBrowserTabId.value = tab.id
+        persistBrowserTabs()
     }
 
     private fun computeMaxLiveWebViews(): Int {
@@ -1051,7 +1088,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     fun addBrowserTab(
         url: String = "",
         incognito: Boolean = _incognitoMode.value,
-        switchToTab: Boolean = true
+        switchToTab: Boolean = true,
+        initialReferer: String = ""
     ) {
         val s = settings.value
         val effectiveIncognito = incognito || s.privateBrowsingDefault
@@ -1068,7 +1106,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             subtitle = if (resolved.isBlank()) (if (effectiveIncognito) "Private Browsing" else "Start Page") else resolved,
             url = resolved,
             incognito = effectiveIncognito,
-            desktopSite = resolvedDesktopModeForUrl(resolved, s)
+            desktopSite = resolvedDesktopModeForUrl(resolved, s),
+            initialReferer = initialReferer
         )
         backExhaustedTabIds.clear()
         _browserTabs.update { it + tab }
@@ -1644,7 +1683,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleFilterList(id: String) {
-        adBlockEngine.clearVerdictCache()
+        adBlockEngine.trimCaches()
         updateSettings { s ->
             val updated = s.filterLists.map { list ->
                 if (list.id == id) list.copy(enabled = !list.enabled) else list
@@ -1689,7 +1728,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resetAdBlockingDefaults() {
-        adBlockEngine.clearVerdictCache()
+        adBlockEngine.trimCaches()
         redirectProtectionEngine.clearCaches()
         sessionAllowedRedirects.clear()
         sessionBlockedRedirects.clear()
@@ -2037,6 +2076,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun navigateAfterPermission(req: PendingRedirectRequest) {
+        val cleanRef = req.sourceUrl.trim().takeIf {
+            it.startsWith("http://", true) || it.startsWith("https://", true)
+        }.orEmpty()
         if (req.isPopup) {
             val s = settings.value
             val effectiveIncognito = _incognitoMode.value || s.privateBrowsingDefault
@@ -2049,14 +2091,19 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 subtitle = resolved,
                 url = resolved,
                 incognito = effectiveIncognito,
-                desktopSite = resolvedDesktopModeForUrl(resolved, s)
+                desktopSite = resolvedDesktopModeForUrl(resolved, s),
+                initialReferer = cleanRef
             )
             backExhaustedTabIds.clear()
             _browserTabs.update { it + tab }
             _activeBrowserTabId.value = id
         } else {
             updateTab(req.tabId) { it.copy(url = req.targetUrl, subtitle = req.targetUrl, isLoading = true) }
-            webViews[req.tabId]?.loadUrl(req.targetUrl)
+            if (cleanRef.isNotEmpty()) {
+                webViews[req.tabId]?.loadUrl(req.targetUrl, mapOf("Referer" to cleanRef))
+            } else {
+                webViews[req.tabId]?.loadUrl(req.targetUrl)
+            }
         }
     }
 
