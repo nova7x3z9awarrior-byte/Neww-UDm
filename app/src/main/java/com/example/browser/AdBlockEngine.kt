@@ -848,10 +848,26 @@ class AdBlockEngine(
             }
         }
 
-        val result = if (selectors.isEmpty()) {
+        val safeSelectors = selectors
+            .asSequence()
+            .filter { sel ->
+                val lowerSel = sel.lowercase()
+                lowerSel != "a[ping]" &&
+                    lowerSel != "[data-zone]" &&
+                    lowerSel != ".pum-overlay" &&
+                    lowerSel != ".popup-maker" &&
+                    !lowerSel.contains("[class*=\"ad-") &&
+                    !lowerSel.contains("[class*=\"ad_") &&
+                    !lowerSel.contains("[id*=\"ad-") &&
+                    !lowerSel.contains("[id*=\"exo-\"]")
+            }
+            .take(1500)
+            .toList()
+
+        val result = if (safeSelectors.isEmpty()) {
             ""
         } else {
-            selectors.take(1500).joinToString(", ") +
+            safeSelectors.joinToString(", ") +
                 " { display: none !important; visibility: hidden !important; width: 0 !important; height: 0 !important; min-height: 0 !important; max-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; pointer-events: none !important; }"
         }
 

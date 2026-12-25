@@ -455,7 +455,8 @@ internal fun BrowserSiteProtectionSheet(
     onDismiss: () -> Unit,
     globalAdBlockingEnabled: Boolean = globalMode != ProtectionMode.DISABLED,
     globalPopupBlockingEnabled: Boolean = globalMode != ProtectionMode.DISABLED,
-    globalRedirectBlockingEnabled: Boolean = true
+    globalRedirectBlockingEnabled: Boolean = true,
+    onReloadPage: (() -> Unit)? = null
 ) {
     val p = LocalUdmPalette.current
     var statsScope by remember { mutableIntStateOf(0) } // 0 = Tab, 1 = Site, 2 = Global
@@ -585,6 +586,22 @@ internal fun BrowserSiteProtectionSheet(
                         SiteSwitchRow("Block Pop-ups", effective.popupBlocking, enabled = globalPopupBlockingEnabled) { onUpdateSiteConfig(null, null, null, it, null, null) }
                         SiteSwitchRow("Redirect Protection", effective.redirectBlocking, enabled = globalRedirectBlockingEnabled) { onUpdateSiteConfig(null, null, null, null, it, null) }
                         SiteSwitchRow("Allow 3rd-Party Cookies", effective.thirdPartyCookies, enabled = true) { onUpdateSiteConfig(null, null, null, null, null, it) }
+
+                        if (onReloadPage != null) {
+                            Button(
+                                onClick = {
+                                    onReloadPage()
+                                    onDismiss()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("apply_reload_site_btn")
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.size(6.dp))
+                                Text("Apply & Reload Page", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
 
                         OutlinedButton(
                             onClick = onResetSiteDefaults,

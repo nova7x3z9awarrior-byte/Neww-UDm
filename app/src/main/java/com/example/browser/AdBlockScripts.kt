@@ -16,12 +16,14 @@ object AdBlockScripts {
                         if (!activeNow) return;
                     }
                     var adHostRe = /(doubleclick\.net|googlesyndication|googleadservices|adnxs\.com|pubmatic|rubiconproject|openx\.net|criteo|taboola|outbrain|mgid|adsterra|highperformanceformat|profitabledisplaynetwork|topcreativeformat|effectivegatecpm|exoclick|exosrv|popads|popcash|propellerads|propeller-ads|propellerclick|onclkds|deloton|thaudray|grookda|shukriya90|propu\.sh|in-page-push|admaven|trafficjunky|juicyads|hilltopads|clickadu|monetag|alwingulla|acscdn|onclicka|tsyndicate|realsrv|magsrv|pemsrv|galaksion|richads|adcash|clickaine|evadav|rollerads|mondiad|octoclick|daopush|megapu\.sh|zeropark|voluumtrk|rebrandly|cutt\.ly|shorturl\.at|notifysrv|propush\.me|notix\.io)/i;
-                    var adUrlPatternRe = /([?&](zoneid|adzone|bannerid|popunder|vast_tag|subid\d*|click_?id|aff_?id|pub_?id|offer_?id|ymid)=|\/(apu|afu|ntfc|pop|popunder|inpage|push|clk)\.php|\/(pop|popunder|popup|inpage|interstitial|vignette|underpop|popads|popcash|adsterra|monetag)\.js|\/400\/\d{5,}|\/[a-f0-9]{10,}\/invoke\.js)/i;
+                    var adUrlPatternRe = /([?&](zoneid|adzone|bannerid|popunder|vast_tag|subid\d*|click_?id|aff_?id|pub_?id|offer_?id|ymid)=|\/(popunder|popads|popcash|adsterra|monetag)\.js|\/400\/\d{5,}|\/[a-f0-9]{10,}\/invoke\.js)/i;
+                    var adThirdPartyUrlRe = /(\/(apu|afu|ntfc|pop|popunder|inpage|push|clk)\.php|\/(pop|popunder|popup|inpage|interstitial|vignette|underpop)\.js)/i;
                     var popListenerSigRe = /(popunder|puShown|pUnder|exoNoBlocking|popMagic|aclib|atOptions|adsterra|monetag|propeller|clickadu|hilltopads|popads|popcash|apu\.php|afu\.php|ntfc\.php)/i;
                     var inlineAdScriptRe = /(atOptions\s*=|aclib\s*\.\s*run(Pop|AutoTag|Banner|Interstitial)|puShown|popMagic|exoNoBlocking|profitabledisplaynetwork|highperformanceformat|topcreativeformat|effectivegatecpm)/i;
                     var popOpenCallRe = /window\s*\.\s*open\s*\(/i;
                     var popStoreSigRe = /(_blank|localStorage|sessionStorage|document\.cookie)/i;
                     var frameworkSigRe = /(react|vue|angular|next|nuxt|turbolinks|history\.pushState)/i;
+                    var delegationSigRe = /(\.closest\s*\(|\.matches\s*\(|\.target\b|getAttribute\s*\(|\.dataset\b|classList|hasAttribute\s*\(|download|fetch\s*\(|XMLHttpRequest)/i;
                     var pushWorkerRe = /(ntfc|sw-push|push_worker|service-worker-push|propush|notix|izooto|monetag|pushcrew|subscribers|foxpush)/i;
 
                     function resolveAbsUrl(u) {
@@ -46,16 +48,61 @@ object AdBlockScripts {
                         if (h1 === h2) return true;
                         return getBaseDomain(h1) === getBaseDomain(h2);
                     }
+                    function isAdUrl(u) {
+                        if (!u) return false;
+                        var abs = resolveAbsUrl(u);
+                        if (adHostRe.test(abs) || adUrlPatternRe.test(abs)) return true;
+                        var h = getHost(abs);
+                        var pageH = getHost(location.href);
+                        if (h && pageH && !isSameBaseDomain(h, pageH) && adThirdPartyUrlRe.test(abs)) {
+                            return true;
+                        }
+                        return false;
+                    }
                     function isSuspiciousGlobalListener(src) {
                         if (!src || frameworkSigRe.test(src)) return false;
                         if (popListenerSigRe.test(src)) return true;
+                        if (delegationSigRe.test(src)) return false;
                         return popOpenCallRe.test(src) && popStoreSigRe.test(src);
                     }
 
                     window.__udmLastTap = window.__udmLastTap || { ts: 0, tapType: 'interactive', href: '', host: '', isLink: false, isButton: false };
 
-                    function createDummyWindow() {
+                    function createDummyWindow(allowDeferredNav) {
                         var noop = function() {};
+                        var reportDeferred = function(nextUrl) {
+                            if (!allowDeferredNav || !nextUrl) return;
+                            var rawNext = String(nextUrl).trim();
+                            if (!rawNext || rawNext === 'about:blank' || /^\s*javascript:/i.test(rawNext)) return;
+                            var absNext = resolveAbsUrl(rawNext);
+                            if (isAdUrl(absNext)) {
+                                if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
+                                    window.UDMBridge.onPopupAttempt(absNext, false);
+                                }
+                                return;
+                            }
+                            if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
+                                window.UDMBridge.onPopupAttempt(absNext, true);
+                            }
+                        };
+                        var locHref = '';
+                        var locObj = {
+                            assign: reportDeferred,
+                            replace: reportDeferred
+                        };
+                        try {
+                            Object.defineProperty(locObj, 'href', {
+                                configurable: true,
+                                enumerable: true,
+                                get: function() { return locHref; },
+                                set: function(v) {
+                                    locHref = String(v || '');
+                                    reportDeferred(v);
+                                }
+                            });
+                        } catch (le) {
+                            locObj.href = '';
+                        }
                         return {
                             closed: false,
                             opener: null,
@@ -63,26 +110,39 @@ object AdBlockScripts {
                             blur: noop,
                             close: noop,
                             postMessage: noop,
-                            location: { href: '', assign: noop, replace: noop },
+                            location: locObj,
                             document: { open: noop, write: noop, writeln: noop, close: noop }
                         };
                     }
 
+                    function hasRecentUserAction(maxAgeMs) {
+                        var tap = window.__udmLastTap;
+                        if (!tap || !tap.ts) return false;
+                        var age = Date.now() - tap.ts;
+                        return age >= 0 && age <= (maxAgeMs || 4500) &&
+                            (tap.tapType === 'link' || tap.tapType === 'download' || tap.isLink || tap.isButton);
+                    }
+
                     function isHijackPopupUrl(urlStr, activeGesture) {
                         if (!urlStr || urlStr === 'about:blank' || /^\s*javascript:/i.test(urlStr)) return true;
+                        if (/^\s*(blob:|data:)/i.test(urlStr)) return false;
                         var abs = resolveAbsUrl(urlStr);
                         if (!abs || abs === 'about:blank' || abs.indexOf('javascript:') === 0) return true;
                         if (/(accounts\.google\.|login\.microsoftonline|appleid\.apple|stripe\.com|paypal\.com|paypalobjects\.com|razorpay\.com|adyen\.com|klarna\.com|auth|login|oauth|sso|checkout|payment)/i.test(abs)) {
                             return false;
                         }
-                        if (adHostRe.test(abs) || adUrlPatternRe.test(abs)) return true;
-                        if (!activeGesture) return true;
+                        if (isAdUrl(abs)) return true;
                         var tap = window.__udmLastTap;
                         var age = Date.now() - (tap ? tap.ts : 0);
+                        var isActionTap = hasRecentUserAction(4500);
+                        if (!activeGesture && !(isActionTap && (tap.tapType === 'download' || tap.isButton))) return true;
                         var pageHost = getHost(location.href);
                         var targetHost = getHost(abs);
-                        if (!tap || age > 2000 || tap.tapType !== 'link') {
+                        if (!tap || age > 4500 || (tap.tapType !== 'link' && tap.tapType !== 'download' && !tap.isButton)) {
                             return true;
+                        }
+                        if (tap.tapType === 'download' || tap.isButton) {
+                            return false;
                         }
                         if (targetHost && !isSameBaseDomain(targetHost, pageHost)) {
                             if (tap.host && isSameBaseDomain(tap.host, pageHost)) {
@@ -103,23 +163,26 @@ object AdBlockScripts {
                         win.__udmOrigOpen = orig;
                         var safeOpen = function(u, n, f) {
                             var rawStr = (u === undefined || u === null) ? '' : String(u).trim();
+                            var activeGesture = !!(navigator.userActivation && navigator.userActivation.isActive);
                             if (!rawStr || rawStr === 'about:blank' || /^\s*javascript:/i.test(rawStr)) {
-                                if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
+                                var allowAsyncBlank = (activeGesture || hasRecentUserAction(4500)) && window.__udmLastTap &&
+                                    (window.__udmLastTap.tapType === 'download' || window.__udmLastTap.isButton);
+                                if (!allowAsyncBlank && window.UDMBridge && window.UDMBridge.onPopupAttempt) {
                                     window.UDMBridge.onPopupAttempt('about:blank', false);
                                 }
-                                return createDummyWindow();
+                                return createDummyWindow(allowAsyncBlank);
                             }
                             var absUrl = resolveAbsUrl(rawStr);
-                            var activeGesture = !!(navigator.userActivation && navigator.userActivation.isActive);
                             var hijack = isHijackPopupUrl(rawStr, activeGesture);
                             if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
-                                window.UDMBridge.onPopupAttempt(absUrl, activeGesture && !hijack);
-                                return createDummyWindow();
+                                var allowed = (activeGesture || hasRecentUserAction(4500)) && !hijack;
+                                window.UDMBridge.onPopupAttempt(absUrl, allowed);
+                                return createDummyWindow(false);
                             }
                             if (!hijack && orig) {
                                 return orig.apply(this, arguments);
                             }
-                            return createDummyWindow();
+                            return createDummyWindow(false);
                         };
                         try {
                             if (win.open !== safeOpen) {
@@ -206,7 +269,7 @@ object AdBlockScripts {
                             if (el.querySelector('img, video, svg, input, select')) return false;
                             var href0 = el.href || el.getAttribute('href') || '';
                             if (!href0) return false;
-                            if (adHostRe.test(href0) || adUrlPatternRe.test(href0)) return true;
+                            if (isAdUrl(href0)) return true;
                             var hrefHost = getHost(href0);
                             if (!hrefHost || isSameBaseDomain(hrefHost, getHost(location.href))) return false;
                             var rect = el.getBoundingClientRect();
@@ -299,7 +362,7 @@ object AdBlockScripts {
                                 } else if (e.type === 'click' && anchor.__udmOrigHref) {
                                     var origH = getHost(anchor.__udmOrigHref);
                                     var nowH = getHost(absHref);
-                                    if (origH && nowH && !isSameBaseDomain(origH, nowH)) {
+                                    if (origH && nowH && !isSameBaseDomain(origH, nowH) && isAdUrl(absHref)) {
                                         anchor.href = anchor.__udmOrigHref;
                                         if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
                                             window.UDMBridge.onPopupAttempt(absHref, false);
@@ -309,7 +372,7 @@ object AdBlockScripts {
                                 }
                             }
                             var isRealHttpLink = !!(anchor && /^https?:\/\//i.test(absHref) && rawHref !== '#' && !rawHref.startsWith('#') && !/^javascript:/i.test(rawHref));
-                            if (isRealHttpLink && (adHostRe.test(absHref) || adUrlPatternRe.test(absHref))) {
+                            if (isRealHttpLink && isAdUrl(absHref)) {
                                 isRealHttpLink = false;
                             }
 
@@ -336,7 +399,7 @@ object AdBlockScripts {
                             } else if (dlCheckNode && dlCheckNode.tagName && !dlCheckNode.closest('nav, header, form[role="search"]')) {
                                 var dlTxt = ((dlCheckNode.innerText || dlCheckNode.textContent || '') + ' ' +
                                     (dlCheckNode.getAttribute ? ((dlCheckNode.getAttribute('aria-label') || '') + ' ' + (dlCheckNode.className || '') + ' ' + (dlCheckNode.id || '')) : '')).trim();
-                                if (dlTxt.length > 0 && dlTxt.length <= 80 && /\b(download|get\s*link|direct\s*link|mirror\s*\d*|free\s*download)\b/i.test(dlTxt)) {
+                                if (dlTxt.length > 0 && dlTxt.length <= 80 && /\b(download|generate\s*link|get\s*link|direct\s*link|mirror\s*\d*|free\s*download)\b/i.test(dlTxt)) {
                                     isDownloadAction = true;
                                 }
                             }
@@ -417,18 +480,25 @@ object AdBlockScripts {
                     HTMLAnchorElement.prototype.click = function() {
                         try {
                             var href = this.href || this.getAttribute('href') || '';
+                            var hasDownloadAttr = !!(this.hasAttribute && this.hasAttribute('download'));
+                            var isBlobOrData = /^\s*(blob:|data:)/i.test(href);
+                            if (isBlobOrData || hasDownloadAttr) {
+                                return origAnchorClick.apply(this, arguments);
+                            }
                             var absHref = href ? resolveAbsUrl(href) : '';
                             var activeGesture = !!(navigator.userActivation && navigator.userActivation.isActive);
-                            var isAdTarget = adHostRe.test(absHref) || adUrlPatternRe.test(absHref);
-                            var isUnsolicitedCrossSite = !activeGesture && href && (!this.isConnected || !isSameBaseDomain(getHost(href), getHost(location.href)));
+                            var recentAction = hasRecentUserAction(4500);
+                            var isAdTarget = isAdUrl(absHref);
+                            var isUnsolicitedCrossSite = !activeGesture && !recentAction && href && (!this.isConnected || !isSameBaseDomain(getHost(href), getHost(location.href)));
                             var tgtHost = href ? getHost(href) : '';
                             var isCrossOrigin = !!(tgtHost && !isSameBaseDomain(tgtHost, getHost(location.href)));
-                            var isDisconnectedHijack = !this.isConnected && isCrossOrigin && !matchesCurrentLinkTap(href);
                             var isAuthTarget = /(accounts\.google\.|login\.microsoftonline|appleid\.apple|stripe\.com|paypal\.com|paypalobjects\.com|razorpay\.com|adyen\.com|auth|login|oauth|sso|checkout|payment)/i.test(absHref);
-                            var isTargetBlankHijack = (this.target === '_blank' || !this.isConnected) && !matchesCurrentLinkTap(absHref) && !isAuthTarget;
-                            var isCrossSiteSyntheticHijack = isCrossOrigin && !matchesCurrentLinkTap(absHref) && !isAuthTarget && !this.hasAttribute('download');
+                            var tapMatchesOrAction = matchesCurrentLinkTap(absHref) || recentAction;
+                            var isDisconnectedHijack = !this.isConnected && isCrossOrigin && !tapMatchesOrAction;
+                            var isTargetBlankHijack = (this.target === '_blank' || !this.isConnected) && !tapMatchesOrAction && !isAuthTarget;
+                            var isCrossSiteSyntheticHijack = isCrossOrigin && !tapMatchesOrAction && !isAuthTarget && !hasDownloadAttr;
                             if (isAdTarget || isUnsolicitedCrossSite || isDisconnectedHijack || isTargetBlankHijack || isCrossSiteSyntheticHijack) {
-                                if (window.UDMBridge && window.UDMBridge.onPopupAttempt && absHref && !this.hasAttribute('download')) {
+                                if (window.UDMBridge && window.UDMBridge.onPopupAttempt && absHref && !hasDownloadAttr) {
                                     window.UDMBridge.onPopupAttempt(absHref, false);
                                     return;
                                 }
@@ -445,15 +515,22 @@ object AdBlockScripts {
                         try {
                             if (evt && (evt.type === 'click' || evt.type === 'mousedown') && this && this.tagName === 'A') {
                                 var href = this.href || this.getAttribute('href') || '';
+                                var hasDownloadAttr = !!(this.hasAttribute && this.hasAttribute('download'));
+                                var isBlobOrData = /^\s*(blob:|data:)/i.test(href);
+                                if (isBlobOrData || hasDownloadAttr) {
+                                    return origDispatch.apply(this, arguments);
+                                }
                                 var absHref = href ? resolveAbsUrl(href) : '';
                                 var activeGesture = !!(navigator.userActivation && navigator.userActivation.isActive);
+                                var recentAction = hasRecentUserAction(4500);
                                 var tgtHost = href ? getHost(href) : '';
                                 var isCrossOrigin = !!(tgtHost && !isSameBaseDomain(tgtHost, getHost(location.href)));
                                 var isAuthTarget = /(accounts\.google\.|login\.microsoftonline|appleid\.apple|stripe\.com|paypal\.com|razorpay\.com|auth|login|oauth|sso|checkout|payment)/i.test(absHref);
-                                var isDisconnectedHijack = !this.isConnected && isCrossOrigin && !matchesCurrentLinkTap(href);
-                                var isTargetBlankHijack = (this.target === '_blank' || !this.isConnected) && !matchesCurrentLinkTap(absHref) && !isAuthTarget;
-                                var isCrossSiteSyntheticHijack = isCrossOrigin && !matchesCurrentLinkTap(absHref) && !isAuthTarget && !this.hasAttribute('download');
-                                if (href && (adHostRe.test(absHref) || adUrlPatternRe.test(absHref) || isDisconnectedHijack || isTargetBlankHijack || isCrossSiteSyntheticHijack || (!activeGesture && !this.isConnected && isCrossOrigin))) {
+                                var tapMatchesOrAction = matchesCurrentLinkTap(absHref) || recentAction;
+                                var isDisconnectedHijack = !this.isConnected && isCrossOrigin && !tapMatchesOrAction;
+                                var isTargetBlankHijack = (this.target === '_blank' || !this.isConnected) && !tapMatchesOrAction && !isAuthTarget;
+                                var isCrossSiteSyntheticHijack = isCrossOrigin && !tapMatchesOrAction && !isAuthTarget && !hasDownloadAttr;
+                                if (href && (isAdUrl(absHref) || isDisconnectedHijack || isTargetBlankHijack || isCrossSiteSyntheticHijack || (!activeGesture && !recentAction && !this.isConnected && isCrossOrigin))) {
                                     if (window.UDMBridge && window.UDMBridge.onPopupAttempt) {
                                         window.UDMBridge.onPopupAttempt(absHref, false);
                                     }
@@ -473,7 +550,7 @@ object AdBlockScripts {
                         navigator.serviceWorker.register = function(scriptURL, options) {
                             try {
                                 var u = String(scriptURL || '');
-                                if (pushWorkerRe.test(u) || adHostRe.test(u) || adUrlPatternRe.test(u)) {
+                                if (pushWorkerRe.test(u) || isAdUrl(u)) {
                                     return Promise.reject(new DOMException('Blocked ad service worker', 'SecurityError'));
                                 }
                             } catch (e) {}
@@ -492,8 +569,8 @@ object AdBlockScripts {
                                 var activeG = !!(navigator.userActivation && navigator.userActivation.isActive);
                                 var isAuthForm = /(accounts\.google\.|stripe\.com|paypal\.com|razorpay\.com|adyen\.com|auth|login|oauth|sso|checkout|payment)/i.test(absAct);
                                 if (absAct) reportJsNav(absAct, 'form_submit', activeG);
-                                if (absAct && (adHostRe.test(absAct) || adUrlPatternRe.test(absAct) ||
-                                    ((this.target === '_blank' || !activeG) && actHost && !isSameBaseDomain(actHost, getHost(location.href)) && !isAuthForm))) {
+                                if (absAct && (isAdUrl(absAct) ||
+                                    ((this.target === '_blank' || (!activeG && !hasRecentUserAction(4500))) && actHost && !isSameBaseDomain(actHost, getHost(location.href)) && !isAuthForm))) {
                                     if (this.target === '_blank' && window.UDMBridge && window.UDMBridge.onPopupAttempt) {
                                         window.UDMBridge.onPopupAttempt(absAct, false);
                                     }
@@ -540,13 +617,13 @@ object AdBlockScripts {
                                             var mUrl = content.replace(/^.*?url\s*=\s*['"]?/i, '').replace(/['"]?\s*$/,'');
                                             var absMetaUrl = resolveAbsUrl(mUrl);
                                             reportJsNav(absMetaUrl, 'meta_refresh', false);
-                                            if (adHostRe.test(absMetaUrl) || adUrlPatternRe.test(absMetaUrl)) {
+                                            if (isAdUrl(absMetaUrl)) {
                                                 node.remove();
                                             }
                                         }
                                     } else if (node.tagName === 'SCRIPT') {
                                         var sSrc = node.getAttribute('src') || '';
-                                        if (sSrc && (adHostRe.test(sSrc) || adUrlPatternRe.test(sSrc))) {
+                                        if (sSrc && isAdUrl(sSrc)) {
                                             node.type = 'javascript/blocked';
                                             node.remove();
                                         } else if (!sSrc) {
@@ -560,7 +637,7 @@ object AdBlockScripts {
                                         }
                                     } else if (node.tagName === 'IFRAME') {
                                         var fSrc = node.getAttribute('src') || node.src || '';
-                                        if (fSrc && (adHostRe.test(fSrc) || adUrlPatternRe.test(fSrc))) {
+                                        if (fSrc && isAdUrl(fSrc)) {
                                             node.removeAttribute('src');
                                             node.style.setProperty('display', 'none', 'important');
                                             node.remove();
@@ -641,7 +718,7 @@ object AdBlockScripts {
                         style.id = 'udm-adblock-css';
                         style.textContent = (dynamicCss.indexOf('__UDM_DYNAMIC_') === -1 && dynamicCss.length > 0)
                             ? dynamicCss + ' .udm-collapsed-ad { display: none !important; visibility: hidden !important; height: 0 !important; pointer-events: none !important; }'
-                            : '.adsbygoogle, ins.adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [class^="ad-banner"], [class*=" ad-banner"], [class^="ad_banner"], [class*=" ad_banner"], [class^="ad-slot"], [class*=" ad-slot"], [class^="ad_slot"], [class*=" ad_slot"], [class^="ad-wrapper"], [class*=" ad-wrapper"], [class^="ad_wrapper"], [class*=" ad_wrapper"], [class^="ad-container"], [class*=" ad-container"], [class^="ad_container"], [class*=" ad_container"], [id^="ad-container"], [id^="ad_container"], [id^="ad-banner"], [id^="ad-wrapper"], [id^="ad-slot"], [class*="popup-overlay"], [class*="popunder"], [class*="popup-ad"], [class*="interstitial-ad"], [data-ad-slot], [data-zone], ins[data-zone], .taboola-widget, .OUTBRAIN, .mgbox, .udm-collapsed-ad { display: none !important; visibility: hidden !important; width: 0 !important; height: 0 !important; min-height: 0 !important; max-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; pointer-events: none !important; }';
+                            : '.adsbygoogle, ins.adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [class^="ad-banner"], [class*=" ad-banner"], [class^="ad_banner"], [class*=" ad_banner"], [class^="ad-slot"], [class*=" ad-slot"], [class^="ad_slot"], [class*=" ad_slot"], [class^="ad-wrapper"], [class*=" ad-wrapper"], [class^="ad_wrapper"], [class*=" ad_wrapper"], [class^="ad-container"], [class*=" ad-container"], [class^="ad_container"], [class*=" ad_container"], [id^="ad-container"], [id^="ad_container"], [id^="ad-banner"], [id^="ad-wrapper"], [id^="ad-slot"], [class^="popup-overlay"], [class*=" popup-overlay"], [class^="popunder"], [class*=" popunder"], .popup-ad, [class^="popup-ad-"], [class*=" popup-ad-"], .interstitial-ad, [class^="interstitial-ad-"], [class*=" interstitial-ad-"], [data-ad-slot], ins[data-zone], .taboola-widget, .OUTBRAIN, .mgbox, .udm-collapsed-ad { display: none !important; visibility: hidden !important; width: 0 !important; height: 0 !important; min-height: 0 !important; max-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; pointer-events: none !important; }';
                         (document.head || document.documentElement).appendChild(style);
                     }
 
@@ -653,12 +730,24 @@ object AdBlockScripts {
                     function isProtectedUiElement(el) {
                         if (!el || el === document.body || el === document.documentElement) return true;
                         var tag = el.tagName;
-                        if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'MAIN' || tag === 'FORM' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return true;
-                        if (tag === 'A' && el.hasAttribute && el.hasAttribute('download')) return true;
+                        if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'MAIN' || tag === 'FORM' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'LABEL' || tag === 'SUMMARY' || tag === 'DIALOG') return true;
+                        if (el.getAttribute) {
+                            var role = (el.getAttribute('role') || '').toLowerCase();
+                            if (role === 'button' || role === 'dialog' || el.getAttribute('aria-modal') === 'true') return true;
+                            if (el.hasAttribute('onclick') || el.hasAttribute('data-href') || el.hasAttribute('data-link') || el.hasAttribute('data-url')) return true;
+                        }
+                        if (tag === 'A') {
+                            if (el.hasAttribute && el.hasAttribute('download')) return true;
+                            var aHref = el.href || (el.getAttribute && el.getAttribute('href')) || '';
+                            if (aHref && !adHostRe.test(aHref)) {
+                                var aCls = String(el.id || '') + ' ' + String(el.className || '') + ' ' + String(el.textContent || '').trim().slice(0, 60);
+                                if (/\b(btn|button|download|generate|get\s*link|direct\s*link|mirror)\b/i.test(aCls)) return true;
+                            }
+                        }
                         var idCls = String(el.id || '') + ' ' + String(el.className || '');
                         if (protectedPlayerRe.test(idCls)) return true;
                         if (el.closest && el.closest('.jwplayer, .video-js, .plyr, .shaka-video-container, .dplayer, .artplayer-app, video, audio, form, nav')) return true;
-                        if (el.querySelector && el.querySelector('video, audio, input, textarea, select, form, a[download], .jwplayer, .video-js, .plyr, .shaka-video-container, .dplayer, .artplayer-app')) return true;
+                        if (el.querySelector && el.querySelector('video, audio, input, textarea, select, form, button, [role="button"], label, summary, dialog, [data-href], [data-link], [data-url], a[download], .jwplayer, .video-js, .plyr, .shaka-video-container, .dplayer, .artplayer-app')) return true;
                         return false;
                     }
 
@@ -675,7 +764,15 @@ object AdBlockScripts {
 
                     function hasRealMediaOrText(el) {
                         if (!el) return false;
-                        if (el.querySelector('video, audio, input, textarea, button, form, select, a[download]')) return true;
+                        if (el.querySelector('video, audio, input, textarea, button, [role="button"], [onclick], label, summary, form, select, a[download]')) return true;
+                        var links = el.querySelectorAll('a[href]');
+                        for (var li = 0; li < links.length && li < 8; li++) {
+                            var lh = links[li].href || links[li].getAttribute('href') || '';
+                            var lt = (links[li].textContent || '').trim();
+                            if (lh && !adHostRe.test(lh) && lt.length > 0 && !/^(advertisement|sponsored|ad|close|skip)$/i.test(lt)) {
+                                return true;
+                            }
+                        }
                         var imgs = el.querySelectorAll('img');
                         for (var i = 0; i < imgs.length && i < 8; i++) {
                             if (imgs[i].naturalWidth > 20) return true;
@@ -791,10 +888,18 @@ object AdBlockScripts {
                                 var nearEdge = rect.bottom >= vh * 0.50 || rect.top <= vh * 0.35;
                                 if (!nearEdge || rect.height < 40 || rect.height > vh * 0.45 || rect.width < vw * 0.42) return false;
                                 if (hasCloseTrigger(el)) {
-                                    var hasBlankLink = !!(el.querySelector && el.querySelector('a[target="_blank"]'));
                                     var hasAdMarkup = adHostRe.test(el.innerHTML || '');
-                                    var hasPromoWord = /(vpn|streaming|offer|deal|get started|install|download now|claim|bonus|prize|notification|reward|gift|promo)/i.test(txt);
-                                    if (hasBlankLink || hasAdMarkup || hasPromoWord) return true;
+                                    var hasPromoWord = /(vpn|bonus|prize|notification|reward|gift|promo|special offer|best deal|tap to claim|claim your reward)/i.test(txt);
+                                    var hasExternalAdLink = false;
+                                    var blankLinks = el.querySelectorAll ? el.querySelectorAll('a[target="_blank"]') : [];
+                                    for (var bl = 0; bl < blankLinks.length; bl++) {
+                                        var blHref = blankLinks[bl].href || blankLinks[bl].getAttribute('href') || '';
+                                        if (blHref && adHostRe.test(blHref)) {
+                                            hasExternalAdLink = true;
+                                            break;
+                                        }
+                                    }
+                                    if (hasExternalAdLink || hasAdMarkup || hasPromoWord) return true;
                                 }
                                 return false;
                             }
@@ -892,7 +997,7 @@ object AdBlockScripts {
                                 }
                             }
 
-                            var slots = document.querySelectorAll('.adsbygoogle, [data-ad-slot], [data-zone], ins[data-zone], [id^="div-gpt-ad"], [id^="google_ads_"], [class^="ad-container"], [class*=" ad-container"], [class^="ad-banner"], [class*=" ad-banner"], [class^="ad-wrapper"], [class*=" ad-wrapper"], [class^="ad-slot"], [class*=" ad-slot"], [class^="sticky-ad"], [class*=" sticky-ad"], [id^="sticky-ad"], [aria-label="Advertisement"]');
+                            var slots = document.querySelectorAll('.adsbygoogle, [data-ad-slot], ins[data-zone], [id^="div-gpt-ad"], [id^="google_ads_"], [class^="ad-container"], [class*=" ad-container"], [class^="ad-banner"], [class*=" ad-banner"], [class^="ad-wrapper"], [class*=" ad-wrapper"], [class^="ad-slot"], [class*=" ad-slot"], .sticky-ad, [class^="sticky-ad-"], [class*=" sticky-ad-"], #sticky-ad, [id^="sticky-ad-"], [aria-label="Advertisement"]');
                             for (var j = 0; j < slots.length; j++) {
                                 collapseNode(slots[j]);
                                 collapseEmptyParents(slots[j]);

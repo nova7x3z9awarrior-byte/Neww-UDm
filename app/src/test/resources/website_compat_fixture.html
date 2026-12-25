@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Website Compatibility Fixture</title>
+  <style>
+    .btn-generate-link {
+      background: #d32f2f;
+      color: #fff;
+      padding: 12px 20px;
+      border: 0;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+  </style>
+  <script src="/js/popup.js"></script>
+  <script src="/js/inpage.js"></script>
+  <script src="https://cdn.example-assets.org/assets/link-gen.js"></script>
+</head>
+<body>
+  <main id="content">
+    <!-- Legitimate containers whose class/id substrings previously matched unsafe ad rules -->
+    <div id="download-container" class="download-container download-wrapper">
+      <div class="download-banner">
+        <div class="download-slot" data-zone="generator">
+          <button id="generate-link-btn" class="btn-generate-link" type="button">Generate Link</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="upload-container">
+      <div class="load-wrapper">
+        <div class="read-container">
+          <button id="read-btn" type="button">Read More</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="download-overlay pum-overlay popup-maker">
+      <div id="nexo-btn" class="mobile-add-btn" role="button">Continue</div>
+      <a id="ping-download-link" href="https://files.example-site.org/item.zip" ping="/analytics/ping" download>Direct File</a>
+    </div>
+
+    <div id="async-result-slot" class="download-unit"></div>
+
+    <!-- Real ad elements that must remain hidden -->
+    <ins class="adsbygoogle" id="adsense-slot"></ins>
+    <div id="div-gpt-ad-12345"></div>
+    <div data-ad-slot="99887766"></div>
+    <div class="ad-banner"></div>
+    <div class="taboola-widget"></div>
+    <div class="popunder"></div>
+  </main>
+
+  <script>
+    // Delegated listener using closest() and window.open()
+    document.addEventListener('click', function (e) {
+      var trigger = e.target && e.target.closest ? e.target.closest('#generate-link-btn') : null;
+      if (!trigger) return;
+      var w = window.open('', '_blank');
+      fetch('/api/generate-link')
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          var a = document.createElement('a');
+          a.href = data.url;
+          a.textContent = 'Download Ready';
+          a.setAttribute('download', 'file.zip');
+          document.getElementById('async-result-slot').appendChild(a);
+          if (w && w.location) w.location.href = data.url;
+        });
+    });
+  </script>
+</body>
+</html>

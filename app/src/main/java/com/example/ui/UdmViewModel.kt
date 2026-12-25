@@ -1550,7 +1550,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                     updateTab(tab.id) { it.copy(disableAdblockOnSite = false) }
                 }
                 webViews[tab.id]?.let { wv ->
-                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(wv, updatedCfg.thirdPartyCookies) }
+                    runCatching {
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(
+                            wv,
+                            !tab.incognito && updatedCfg.thirdPartyCookies
+                        )
+                    }
                 }
             }
         }

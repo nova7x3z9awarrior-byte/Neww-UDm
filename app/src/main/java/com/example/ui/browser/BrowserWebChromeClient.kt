@@ -236,13 +236,21 @@ internal fun createUdmWebChromeClient(
                 (isUserGesture || (s.protectionMode != ProtectionMode.STRICT && s.popupPolicy != PopupPolicy.ALWAYS_BLOCK))
             )
         if (transport != null && allowTransportProbe) {
+            val allowProbeCookies = !t.incognito && effective.thirdPartyCookies
+            val parentUa = view?.settings?.userAgentString
             val probeWebView = WebView(wrappedContext).apply {
                 visibility = View.GONE
                 setWillNotDraw(true)
                 this.settings.javaScriptEnabled = isFromSearch || isUserGesture
                 this.settings.javaScriptCanOpenWindowsAutomatically = false
-                this.settings.domStorageEnabled = false
+                this.settings.domStorageEnabled = isFromSearch || isUserGesture
                 this.settings.loadsImagesAutomatically = false
+                if (!parentUa.isNullOrBlank()) {
+                    this.settings.userAgentString = parentUa
+                }
+                runCatching {
+                    android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, allowProbeCookies)
+                }
             }
             var handled = false
             fun disposeProbe(pv: WebView?) {
@@ -264,9 +272,13 @@ internal fun createUdmWebChromeClient(
             probeWebView.webViewClient = object : WebViewClient() {
                 private fun consume(pv: WebView?, target: String?) {
                     if (handled) return
-                    if (target.isNullOrBlank() || target == "about:blank" ||
-                        (!target.startsWith("http://", true) && !target.startsWith("https://", true))
-                    ) return
+                    if (target.isNullOrBlank() || target == "about:blank") return
+                    if (target.startsWith("blob:", true) || target.startsWith("data:", true)) {
+                        handled = true
+                        disposeProbe(pv)
+                        return
+                    }
+                    if (!target.startsWith("http://", true) && !target.startsWith("https://", true)) return
                     handled = true
                     handleResolvedPopupTarget(target)
                     disposeProbe(pv)

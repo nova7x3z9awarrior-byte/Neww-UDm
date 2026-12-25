@@ -6,11 +6,23 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 internal object AdBlockRuleLoader {
-    const val CACHE_FORMAT_VERSION = 3
+    const val CACHE_FORMAT_VERSION = 4
     const val MAX_REMOTE_RULES_PER_LIST = 45_000
     const val SYNC_INTERVAL_MS = 24L * 60L * 60L * 1000L
 
     private val BARE_TAG_SELECTOR_REGEX = Regex("^[a-zA-Z*]+$")
+    private val UNSAFE_SUBSTRING_CLASS_AD_REGEX =
+        Regex("""\[class\*="([a-zA-Z0-9_-]*(?:ad-|ad_|adunit|sticky-ad|bottom-ad|floating-ad|mobile-ad|overlay-ad|ad-overlay|popup-overlay|popunder|popup-ad|interstitial-ad|anchor-ad|exo-ad)[a-zA-Z0-9_-]*)"\]""", RegexOption.IGNORE_CASE)
+    private val UNSAFE_SUBSTRING_ID_AD_REGEX =
+        Regex("""\[id\*="([a-zA-Z0-9_-]*(?:ad-|ad_|sticky-ad|bottom-ad|floating-ad|mobile-ad|overlay-ad|ad-overlay|exo-)[a-zA-Z0-9_-]*)"\]""", RegexOption.IGNORE_CASE)
+    private val UNSAFE_EXACT_GLOBAL_SELECTORS = setOf(
+        "a[ping]",
+        "[data-zone]",
+        ".pum-overlay",
+        ".popup-maker",
+        "iframe[src*=\"pop\"]"
+    )
+    private val UNSAFE_SHORT_AD_TOKEN_REGEX = Regex("^(?:ad-|ad_|adunit|exo-)$", RegexOption.IGNORE_CASE)
 
     val ORDERED_LIST_IDS: List<String> = listOf(
         AdBlockEngine.LIST_EASYLIST,
@@ -284,7 +296,55 @@ internal object AdBlockRuleLoader {
         if (!hasDomainScope && BARE_TAG_SELECTOR_REGEX.matches(selector)) {
             return true
         }
+        if (!hasDomainScope && UNSAFE_EXACT_GLOBAL_SELECTORS.contains(selector.lowercase())) {
+            return true
+        }
         return false
+    }
+
+    internal fun sanitizeCosmeticSelectors(selector: String, hasDomainScope: Boolean): List<String> {
+        val trimmed = selector.trim()
+        if (isInvalidCosmeticSelector(trimmed, hasDomainScope)) return emptyList()
+        if (hasDomainScope) return listOf(trimmed)
+
+        // Prevent bare substring attribute rules from hiding legitimate words like
+        // "download-container", "upload-wrapper", "load-banner", "read-slot", "mobile-add-btn", "nexo-btn".
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("[class*=\"") && lower.endsWith("\"]")) {
+            val match = UNSAFE_SUBSTRING_CLASS_AD_REGEX.matchEntire(trimmed)
+            if (match != null) {
+                val token = match.groupValues[1]
+                // Skip overly generic bare prefix rules like [class*="ad-"] / [class*="ad_"]
+                if (UNSAFE_SHORT_AD_TOKEN_REGEX.matches(token) && !token.equals("adunit", ignoreCase = true)) {
+                    return emptyList()
+                }
+                // Preserve exact IAB ad dimension selectors such as ad-300x250
+                if (Regex("""\d{2,4}x\d{2,4}""").containsMatchIn(token)) {
+                    return listOf(trimmed)
+                }
+                if (token.endsWith("-ad", ignoreCase = true)) {
+                    return listOf(".$token", "[class^=\"$token-\"]", "[class*=\" $token-\"]")
+                }
+                return listOf("[class^=\"$token\"]", "[class*=\" $token\"]")
+            }
+        }
+        if (lower.startsWith("[id*=\"") && lower.endsWith("\"]")) {
+            val match = UNSAFE_SUBSTRING_ID_AD_REGEX.matchEntire(trimmed)
+            if (match != null) {
+                val token = match.groupValues[1]
+                if (UNSAFE_SHORT_AD_TOKEN_REGEX.matches(token)) {
+                    return if (token.equals("exo-", ignoreCase = true)) listOf(".exo-ad", "[id^=\"exo-ad-\"]", "#exo-ad") else emptyList()
+                }
+                if (Regex("""\d{2,4}x\d{2,4}""").containsMatchIn(token)) {
+                    return listOf(trimmed)
+                }
+                if (token.endsWith("-ad", ignoreCase = true)) {
+                    return listOf("#$token", "[id^=\"$token-\"]")
+                }
+                return listOf("[id^=\"$token\"]")
+            }
+        }
+        return listOf(trimmed)
     }
 
     private fun computeLiteralHint(pattern: String): String? {
@@ -382,19 +442,22 @@ internal object AdBlockRuleLoader {
             }
             val positives = tokens.filter { !it.startsWith("~") }
             val negatives = tokens.filter { it.startsWith("~") && it.length > 1 }.map { it.substring(1) }
-            if (isInvalidCosmeticSelector(selector, hasDomainScope = positives.isNotEmpty())) return
-            if (domainsPart.isEmpty()) {
-                bucket.cosmeticSelectors.add(selector)
-            } else {
-                if (positives.isEmpty() && negatives.isNotEmpty()) {
-                    bucket.cosmeticSelectors.add(selector)
+            val sanitized = sanitizeCosmeticSelectors(selector, hasDomainScope = positives.isNotEmpty())
+            if (sanitized.isEmpty()) return
+            for (safeSelector in sanitized) {
+                if (domainsPart.isEmpty()) {
+                    bucket.cosmeticSelectors.add(safeSelector)
                 } else {
-                    positives.forEach { dom ->
-                        bucket.domainCosmetics.getOrPut(dom) { linkedSetOf() }.add(selector)
+                    if (positives.isEmpty() && negatives.isNotEmpty()) {
+                        bucket.cosmeticSelectors.add(safeSelector)
+                    } else {
+                        positives.forEach { dom ->
+                            bucket.domainCosmetics.getOrPut(dom) { linkedSetOf() }.add(safeSelector)
+                        }
                     }
-                }
-                if (negatives.isNotEmpty()) {
-                    bucket.cosmeticNegatedSelectors.getOrPut(selector) { hashSetOf() }.addAll(negatives)
+                    if (negatives.isNotEmpty()) {
+                        bucket.cosmeticNegatedSelectors.getOrPut(safeSelector) { hashSetOf() }.addAll(negatives)
+                    }
                 }
             }
             return
@@ -691,15 +754,19 @@ internal object AdBlockRuleLoader {
             "||a-ads.com^", "||bidvertiser.com^", "||octoclick.com^", "||megapu.sh^",
             "||propush.me^", "||notix.io^", "||notifysrv.com^", "||zeropark.com^",
             "||voluumtrk.com^", "||los-pollos.com^", "||chaturbate.com^\$popup,third-party",
-            "/pop.js", "/popunder", "/popup.js", "/inpage.js", "/interstitial.js",
-            "/vignette.js", "/underpop.js", "/popads.js", "/popcash.js", "/adsterra.js",
-            "/monetag.js", "/apu.php", "/afu.php", "/ntfc.php", "/invoke.js",
+            "/pop.js\$third-party,script", "/popunder", "/popup.js\$third-party,script",
+            "/inpage.js\$third-party,script", "/interstitial.js\$third-party,script",
+            "/vignette.js\$third-party,script", "/underpop.js\$third-party,script",
+            "/popads.js", "/popcash.js", "/adsterra.js",
+            "/monetag.js", "/apu.php\$third-party", "/afu.php\$third-party", "/ntfc.php\$third-party",
+            "/invoke.js\$third-party,script",
             "||deloton.com^", "||thaudray.com^", "||propu.sh^", "||in-page-push.com^",
-            "/[a-f0-9]{12,}/invoke\\.js/", "/\\/(apu|afu|ntfc|pop|popunder|inpage|push|clk)\\.php/",
+            "/[a-f0-9]{12,}/invoke\\.js/", "/\\/(apu|afu|ntfc|pop|popunder|inpage|push|clk)\\.php/\$third-party",
             "/[?&](zoneid|adzone|bannerid|popunder|vast_tag|subid\\d*|click_?id|aff_?id|pub_?id|offer_?id|ymid)=/\$popup,third-party",
             "/^https?:\\/\\/[^/]*\\.(?:top|xyz|click|bid|loan|win|vip|icu|cfd|sbs|buzz)\\/(?:c|r|go|out|clk|pop|afu|apu|s|track|redirect|offer)\\b/\$popup,third-party",
             "/\\/400\\/\\d{5,}/\$third-party,script,popup,document",
-            "##[class*=\"popup-overlay\"]", "##[class*=\"popunder\"]"
+            "##[class^=\"popup-overlay\"]", "##[class*=\" popup-overlay\"]",
+            "##[class^=\"popunder\"]", "##[class*=\" popunder\"]"
         ).forEach { parseRuleLine(it, AdBlockEngine.LIST_UBLOCK_FILTERS, ubo) }
 
         val ep = target.getValue(AdBlockEngine.LIST_EASYPRIVACY)

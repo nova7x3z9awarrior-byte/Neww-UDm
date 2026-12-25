@@ -206,6 +206,7 @@ internal fun BrowserScreenModals(
                 }
             },
             onResetSiteDefaults = { viewModel.resetSiteProtection(siteHost, activeTab.id) },
+            onReloadPage = { viewModel.getWebView(activeTab.id)?.reload() },
             onDismiss = onDismissSiteShieldSheet
         )
     }

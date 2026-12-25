@@ -569,17 +569,27 @@ bannerid=
 ##ins.adsbygoogle
 ##[id^="google_ads_"]
 ##[id^="div-gpt-ad"]
-##[class*="ad-banner"]
-##[class*="ad_banner"]
-##[class*="ad-slot"]
-##[class*="ad_slot"]
-##[class*="ad-wrapper"]
-##[class*="ad_wrapper"]
-##[class*="ad-container"]
-##[id*="ad-container"]
-##[class*="ad-placeholder"]
-##[class*="ad-unit"]
-##[class*="adunit"]
+##[class^="ad-banner"]
+##[class*=" ad-banner"]
+##[class^="ad_banner"]
+##[class*=" ad_banner"]
+##[class^="ad-slot"]
+##[class*=" ad-slot"]
+##[class^="ad_slot"]
+##[class*=" ad_slot"]
+##[class^="ad-wrapper"]
+##[class*=" ad-wrapper"]
+##[class^="ad_wrapper"]
+##[class*=" ad_wrapper"]
+##[class^="ad-container"]
+##[class*=" ad-container"]
+##[id^="ad-container"]
+##[class^="ad-placeholder"]
+##[class*=" ad-placeholder"]
+##[class^="ad-unit"]
+##[class*=" ad-unit"]
+##[class^="adunit"]
+##[class*=" adunit"]
 ##[data-ad-slot]
 ##[data-ad-client]
 ##[data-google-query-id]
@@ -811,15 +821,15 @@ bannerid=
 ||gg.gg^$third-party,popup
 
 # uBlock Origin Filters: Dynamic Ad, Popunder, TDS & Click-Hijack URL Rules
-/pop.js
-/pop-js/
+/pop.js$third-party,script
+/pop-js/$third-party,script
 /popunder
 /pop_under
-/popup.js
+/popup.js$third-party,script
 /popup_ad
 /inpage-push
 /inpagepush
-/push-js/
+/push-js/$third-party,script
 /sw-push
 /interstitial_ad
 /interstitial-ad
@@ -827,13 +837,13 @@ bannerid=
 /ads/pop
 /ads/rewarded
 /ads/interstitial
-/aff_c?
-/click.php?
-/clk.php?
-/afu.php
-/apu.php
-/ntfc.php
-/invoke.js
+/aff_c?$third-party
+/click.php?$third-party
+/clk.php?$third-party
+/afu.php$third-party
+/apu.php$third-party
+/ntfc.php$third-party
+/invoke.js$third-party,script
 /show_ads
 /adblock-detect
 /fuckadblock
@@ -851,13 +861,13 @@ bannerid=
 /poptrack
 /push_worker
 /service-worker-push
-/inpage.js
-/vignette.js
-/interstitial.js
-/underpop.js
+/inpage.js$third-party,script
+/vignette.js$third-party,script
+/interstitial.js$third-party,script
+/underpop.js$third-party,script
 /popunder.min.js
 /pfe/current/tag.min.js
-/400/$third-party,script
+/\/400\/\d{5,}/$third-party,script
 /tag.min.js$third-party,script
 clickid=$third-party,popup
 subid=$third-party,popup
@@ -869,7 +879,7 @@ campaign_id=$third-party,popup
 landing_id=$third-party,popup
 /[a-f0-9]{12,}/invoke\.js/
 /\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{2}\/[0-9a-f]{16,}\.js/
-/\/(apu|afu|ntfc|pop|popunder|inpage|push|interstitial|clk|track)\.php/
+/\/(apu|afu|ntfc|pop|popunder|inpage|push|interstitial|clk|track)\.php/$third-party
 /[/_-](popunder|popads|adsterra|monetag|propeller|exoclick|clickadu|admaven|hilltopads|onclicka|bannerads?)[._-]?(\d+|min)?\.js/
 /[?&](zoneid|adzone|bannerid|popunder|vast_tag|subid1|click_id)=/
 ||*/popunder*$popup,third-party
@@ -938,15 +948,23 @@ landing_id=$third-party,popup
 ||topcreativeformat.net^
 
 # uBlock Cosmetic Filters: Popups, Overlays, Floating Banners, Ad Anchors & Anti-Adblock Modals
-##[class*="popup-overlay"]
-##[class*="popunder"]
-##[class*="popup-ad"]
-##[class*="interstitial-ad"]
+##[class^="popup-overlay"]
+##[class*=" popup-overlay"]
+##[class^="popunder"]
+##[class*=" popunder"]
+##.popup-ad
+##[class^="popup-ad-"]
+##[class*=" popup-ad-"]
+##.interstitial-ad
+##[class^="interstitial-ad-"]
+##[class*=" interstitial-ad-"]
 ##[id*="adsterra"]
 ##[class*="adsterra"]
-##[class*="sticky-ad"]
-##[id*="sticky-ad"]
-##[data-zone]
+##.sticky-ad
+##[class^="sticky-ad-"]
+##[class*=" sticky-ad-"]
+##[id^="sticky-ad-"]
+###sticky-ad
 ##ins[data-zone]
 ##[class*="anti-adblock"]
 ##[id*="anti-adblock"]
@@ -968,24 +986,36 @@ landing_id=$third-party,popup
 ##a[href*="hilltopads"]
 ##a[href*="admaven"]
 ##a[href*="onclicka"]
-##iframe[src*="pop"]
+##iframe[src*="popunder"]
 ##iframe[src*="adsterra"]
 ##iframe[src*="exoclick"]
 ##iframe[src*="hilltopads"]
 ##[id*="adblock-modal"]
-##[class*="exo-ad"]
-##[id*="exo-"]
+##.exo-ad
+##[class^="exo-ad-"]
+##[class*=" exo-ad-"]
+##[id^="exo-ad-"]
+###exo-ad
 ##[class*="propeller"]
 ##[class*="monetag"]
-##[class*="floating-ad"]
-##[id*="floating-ad"]
-##[class*="bottom-ad"]
-##[id*="bottom-ad"]
-##[class*="overlay-ad"]
-##[id*="overlay-ad"]
-##[class*="ad-overlay"]
-##[id*="ad-overlay"]
-##a[ping]
+##.floating-ad
+##[class^="floating-ad-"]
+##[class*=" floating-ad-"]
+##[id^="floating-ad-"]
+###floating-ad
+##.bottom-ad
+##[class^="bottom-ad-"]
+##[class*=" bottom-ad-"]
+##[id^="bottom-ad-"]
+###bottom-ad
+##.overlay-ad
+##[class^="overlay-ad-"]
+##[class*=" overlay-ad-"]
+##[id^="overlay-ad-"]
+###overlay-ad
+##[class^="ad-overlay"]
+##[class*=" ad-overlay"]
+##[id^="ad-overlay"]
 
 [EASYPRIVACY]
 # Cross-Site Analytics, Tag Managers, Session Replay & Audience DMPs
@@ -1849,10 +1879,17 @@ $removeparam=mtm_medium
 /app-install-banner
 ##.smartbanner
 ##.app-install-banner
-##[id*="mobile-ad"]
-##[class*="mobile-ad"]
-##[class*="bottom-sticky-ad"]
-##[class*="anchor-ad"]
+###mobile-ad
+##[id^="mobile-ad-"]
+##.mobile-ad
+##[class^="mobile-ad-"]
+##[class*=" mobile-ad-"]
+##.bottom-sticky-ad
+##[class^="bottom-sticky-ad-"]
+##[class*=" bottom-sticky-ad-"]
+##.anchor-ad
+##[class^="anchor-ad-"]
+##[class*=" anchor-ad-"]
 
 [PETER_LOWE]
 ||101com.com^
@@ -3916,10 +3953,13 @@ _970x250.$third-party
 ##[class*="install-app"]
 ##[id*="smartbanner"]
 ##[class*="mobile-interstitial"]
-##[class*="floating-bottom-ad"]
-##[class*="mobile-anchor-ad"]
-##[class*="app-download-bar"]
-##[class*="open-app-button"]
+##.floating-bottom-ad
+##[class^="floating-bottom-ad-"]
+##[class*=" floating-bottom-ad-"]
+##.mobile-anchor-ad
+##[class^="mobile-anchor-ad-"]
+##[class*=" mobile-anchor-ad-"]
+##.app-download-bar
 ##[data-testid*="app-upsell"]
 
 [PETER_LOWE]
@@ -4879,8 +4919,6 @@ _970x250.$third-party
 ##.onesignal-bell-launcher
 ##.optin-monster-overlay
 ##.om-holder
-##.pum-overlay
-##.popup-maker
 ##.sgpb-popup-overlay
 ##.klaviyo-form
 ##.privy-popup-container
