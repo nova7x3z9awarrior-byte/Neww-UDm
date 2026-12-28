@@ -2064,13 +2064,65 @@ class DownloadEngine(
                     singleStreamPartFile = partFile
                 )
                 if (totalOnDisk > 0L && contiguousPrefix <= 0L) {
-                    throw IllegalStateException("Server stopped supporting byte ranges. Existing ${totalOnDisk / 1024} KB preserved — tap Resume or Redownload.")
+                    throw IllegalStateException("Server does not support multipart byte ranges. Existing ${totalOnDisk / 1024} KB preserved — tap Resume or Redownload.")
                 }
                 downloadDao.deleteChunks(item.id)
                 DownloadPartStore.deletePartsDir(activeDir, item.id)
                 if (contiguousPrefix > 0L) {
                     throw IllegalStateException("Server stopped supporting byte ranges. Preserved ${contiguousPrefix / 1024} KB — tap Resume or Redownload.")
                 }
+                com.example.network.HttpCompatibility.logSafePartEvent(
+                    url = item.url,
+                    partIndex = 0,
+                    totalParts = effectiveParts,
+                    requestedRange = "single-stream-fallback",
+                    status = 200,
+                    multipartMode = false,
+                    note = "switching_to_single_stream"
+                )
+                downloadDao.updateStatus(
+                    item.id,
+                    DownloadStatus.DOWNLOADING,
+                    "Server does not support multipart downloads. Switching to single-stream mode."
+                )
+                downloadSingleStream(
+                    downloadId = item.id,
+                    url = item.url,
+                    headers = headers,
+                    etag = persistedEtag,
+                    lastModified = persistedLastModified,
+                    partFile = partFile,
+                    knownTotal = totalBytes,
+                    acceptRanges = false,
+                    bufferBytes = bufferBytes,
+                    wifiOnly = item.wifiOnly,
+                    autoRetry = effectiveRetry,
+                    httpClient = httpClient
+                )
+            } catch (he: DownloadHttpException) {
+                val savedChunks = downloadDao.getChunks(item.id)
+                val totalOnDisk = DownloadPartStore.totalBytesOnDisk(partsDir, savedChunks)
+                val canFallbackSingleStream = totalOnDisk == 0L &&
+                    he.httpCode == 403 &&
+                    (he.accessCategory == com.example.network.HttpCompatibility.HttpAccessCategory.RANGE_NOT_ALLOWED ||
+                        he.accessCategory == com.example.network.HttpCompatibility.HttpAccessCategory.CONCURRENT_LIMIT)
+                if (!canFallbackSingleStream) throw he
+                downloadDao.deleteChunks(item.id)
+                DownloadPartStore.deletePartsDir(activeDir, item.id)
+                com.example.network.HttpCompatibility.logSafePartEvent(
+                    url = item.url,
+                    partIndex = he.partIndex ?: 0,
+                    totalParts = effectiveParts,
+                    requestedRange = "single-stream-fallback",
+                    status = he.httpCode,
+                    multipartMode = false,
+                    note = "fallback_after_${he.accessCategory}"
+                )
+                downloadDao.updateStatus(
+                    item.id,
+                    DownloadStatus.DOWNLOADING,
+                    "Multipart blocked (HTTP 403). Switching to single-stream mode."
+                )
                 downloadSingleStream(
                     downloadId = item.id,
                     url = item.url,

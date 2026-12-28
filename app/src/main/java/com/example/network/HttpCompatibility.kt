@@ -57,6 +57,7 @@ object HttpCompatibility {
         MISSING_REFERER_OR_HOTLINK,
         MISSING_COOKIES_OR_SESSION,
         RANGE_NOT_ALLOWED,
+        CONCURRENT_LIMIT,
         WAF_OR_BOT_CHALLENGE,
         GEO_OR_ACCESS_RESTRICTED,
         RESOURCE_GONE,
@@ -507,6 +508,27 @@ object HttpCompatibility {
             )
         }
 
+        val retryAfterHeader = headersLower["retry-after"].orEmpty()
+        if (httpCode == 429 ||
+            retryAfterHeader.isNotBlank() ||
+            bodyLower.contains("concurrent") ||
+            bodyLower.contains("too many connections") ||
+            bodyLower.contains("too many requests") ||
+            bodyLower.contains("connection limit") ||
+            bodyLower.contains("max connections") ||
+            bodyLower.contains("simultaneous") ||
+            bodyLower.contains("rate limit") ||
+            bodyLower.contains("throttl")
+        ) {
+            return HttpAccessDiagnosis(
+                httpCode = httpCode,
+                category = HttpAccessCategory.CONCURRENT_LIMIT,
+                userMessage = "Server rejected concurrent requests (HTTP $httpCode).$preservedSuffix Switching to sequential/single-stream mode or tap Resume.",
+                shouldOfferRefresh = false,
+                shouldTryPlainGet = preservedBytes == 0L
+            )
+        }
+
         if (hadRange && (bodyLower.contains("range") || headersLower["accept-ranges"] == "none")) {
             return HttpAccessDiagnosis(
                 httpCode = httpCode,
@@ -563,6 +585,53 @@ object HttpCompatibility {
         val msg = "method=$method status=$status redirect=$isRedirect url=$safeUrl " +
             "type=${contentType ?: "-"} len=${contentLength ?: "-"} cr=${contentRange ?: "-"} " +
             "headers=[cookie=$hasCookie,referer=$hasReferer,origin=$hasOrigin,auth=$hasAuth,range=$hasRange]"
+        runCatching {
+            if (status in 400..599) Log.w(TAG, msg) else Log.d(TAG, msg)
+        }
+    }
+
+    fun countRedirectHops(response: Response): Int {
+        var hops = 0
+        var prior = response.priorResponse
+        while (prior != null && hops < 32) {
+            hops++
+            prior = prior.priorResponse
+        }
+        return hops
+    }
+
+    /**
+     * Secret-safe diagnostic log for individual multipart part requests and assembly state.
+     * Never logs full cookies, authorization headers, tokens, or signed URL query strings.
+     */
+    fun logSafePartEvent(
+        url: String,
+        partIndex: Int,
+        totalParts: Int,
+        requestedRange: String,
+        status: Int,
+        contentRange: String? = null,
+        contentLength: String? = null,
+        redirects: Int = 0,
+        attempt: Int = 1,
+        concurrencyCap: Int = 1,
+        multipartMode: Boolean = true,
+        resourceValid: Boolean? = null,
+        assemblyStatus: String? = null,
+        hasCookie: Boolean = false,
+        hasReferer: Boolean = false,
+        hasOrigin: Boolean = false,
+        hasAuth: Boolean = false,
+        hasIfRange: Boolean = false,
+        note: String? = null
+    ) {
+        val safeUrl = redactUrlForLog(url)
+        val msg = "part=${partIndex + 1}/$totalParts range=$requestedRange status=$status " +
+            "cr=${contentRange ?: "-"} len=${contentLength ?: "-"} redirects=$redirects " +
+            "attempt=$attempt cap=$concurrencyCap multipart=$multipartMode " +
+            "resourceValid=${resourceValid ?: "-"} assembly=${assemblyStatus ?: "-"} " +
+            "url=$safeUrl headers=[cookie=$hasCookie,referer=$hasReferer,origin=$hasOrigin,auth=$hasAuth,ifRange=$hasIfRange]" +
+            (if (!note.isNullOrBlank()) " note=$note" else "")
         runCatching {
             if (status in 400..599) Log.w(TAG, msg) else Log.d(TAG, msg)
         }

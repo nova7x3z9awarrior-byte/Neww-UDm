@@ -16,6 +16,8 @@ import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import com.example.network.HttpCompatibility
+import com.example.network.HttpCompatibility.HttpAccessCategory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -269,18 +271,144 @@ internal class DownloadTransferRunner(
 
         try {
             val workerCount = minOf(partsCount.coerceIn(1, DownloadPartStore.MAX_TOTAL_PARTS), maxOf(1, pendingQueue.size))
+            val maxAllowedWorkers = AtomicInteger(workerCount)
+            val deferredSequentialQueue = ArrayDeque<Pair<Int, Long>>()
+            val sequentialRetriedSet = ConcurrentHashMap.newKeySet<Int>()
+
+            suspend fun executeOneChunk(
+                taskChunk: DownloadChunkEntity,
+                endByteRef: AtomicLong,
+                isSequentialDrain: Boolean
+            ) {
+                val cursorRef = cursorMap[taskChunk.chunkIndex]!!
+                val partFile = DownloadPartStore.partFileInDir(partsDir, taskChunk.chunkIndex)
+                activeWorkers.incrementAndGet()
+                try {
+                    downloadChunkWithRetry(
+                        downloadId = downloadId,
+                        url = url,
+                        headers = headers,
+                        etag = etag,
+                        lastModified = lastModified,
+                        expectedTotalBytes = totalBytes,
+                        totalPartsCount = chunkState.size,
+                        chunk = taskChunk,
+                        partFile = partFile,
+                        cursorRef = cursorRef,
+                        endByteRef = endByteRef,
+                        totalDownloaded = totalDownloaded,
+                        windowBytes = windowBytes,
+                        bufferBytes = bufferBytes,
+                        speedCapProvider = {
+                            val cap = speedLimit.get()
+                            val active = activeWorkers.get().coerceAtLeast(1)
+                            if (cap > 0L) (cap / active).coerceAtLeast(8192L) else 0L
+                        },
+                        autoRetry = autoRetry,
+                        httpClient = httpClient,
+                        concurrencyCapProvider = { maxAllowedWorkers.get() },
+                        onConcurrencyPressure = {
+                            if (maxAllowedWorkers.get() > 1) {
+                                maxAllowedWorkers.set(1)
+                            }
+                        }
+                    )
+                    val finalEnd = endByteRef.get()
+                    val finalCursor = cursorRef.get()
+                    val expectedFinalLen = (finalEnd - taskChunk.startByte + 1L).coerceAtLeast(0L)
+                    val actualFinalLen = if (partFile.exists() && partFile.isFile) partFile.length() else -1L
+                    if (finalCursor > finalEnd && actualFinalLen == expectedFinalLen) {
+                        val completedSha = DownloadPartStore.computeFileSha256(partFile)
+                        completedSet.add(taskChunk.chunkIndex)
+                        if (completedSha.isNotEmpty()) {
+                            chunkChecksums[taskChunk.chunkIndex] = completedSha
+                        }
+                        splitMutex.withLock {
+                            val updated = taskChunk.copy(
+                                endByte = finalEnd,
+                                currentByte = finalEnd + 1L,
+                                completed = true
+                            )
+                            chunkState[taskChunk.chunkIndex] = updated
+                            val fullSnapshot = chunkState.values.map { c ->
+                                val e = endByteMap[c.chunkIndex]?.get() ?: c.endByte
+                                val cur = (cursorMap[c.chunkIndex]?.get() ?: c.currentByte).coerceIn(c.startByte, e + 1L)
+                                c.copy(
+                                    endByte = e,
+                                    currentByte = cur,
+                                    completed = completedSet.contains(c.chunkIndex) || cur > e
+                                )
+                            }
+                            withContext(NonCancellable) {
+                                downloadDao.upsertChunks(listOf(updated))
+                                DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, fullSnapshot, chunkChecksums)
+                            }
+                        }
+                    }
+                } catch (he: DownloadHttpException) {
+                    val deferrable = !isSequentialDrain &&
+                        he.httpCode == 403 &&
+                        workerCount > 1 &&
+                        !sequentialRetriedSet.contains(taskChunk.chunkIndex) &&
+                        (he.accessCategory == HttpAccessCategory.CONCURRENT_LIMIT ||
+                            he.accessCategory == HttpAccessCategory.FORBIDDEN_GENERIC)
+                    if (deferrable) {
+                        sequentialRetriedSet.add(taskChunk.chunkIndex)
+                        maxAllowedWorkers.set(1)
+                        val backoffMs = (he.retryAfterMs ?: 600L).coerceIn(250L, 4_000L)
+                        splitMutex.withLock {
+                            deferredSequentialQueue.addLast(taskChunk.chunkIndex to backoffMs)
+                        }
+                        HttpCompatibility.logSafePartEvent(
+                            url = url,
+                            partIndex = taskChunk.chunkIndex,
+                            totalParts = chunkState.size,
+                            requestedRange = "${cursorRef.get()}-${endByteRef.get()}",
+                            status = he.httpCode,
+                            concurrencyCap = 1,
+                            multipartMode = true,
+                            note = "deferred_for_sequential_retry delayMs=$backoffMs category=${he.accessCategory}"
+                        )
+                    } else {
+                        val doneParts = completedSet.size
+                        val totalPartsNow = chunkState.size
+                        val savedKb = totalDownloaded.get().coerceAtLeast(0L) / 1024L
+                        val partLabel = (he.partIndex ?: taskChunk.chunkIndex) + 1
+                        throw DownloadHttpException(
+                            httpCode = he.httpCode,
+                            partIndex = he.partIndex ?: taskChunk.chunkIndex,
+                            message = "Part $partLabel/$totalPartsNow failed (${he.message.orEmpty().trim()}) " +
+                                "[$doneParts/$totalPartsNow parts complete, $savedKb KB preserved]",
+                            cause = he,
+                            accessCategory = he.accessCategory,
+                            retryAfterMs = he.retryAfterMs
+                        )
+                    }
+                } finally {
+                    activeWorkers.decrementAndGet()
+                }
+            }
+
             if (pendingQueue.isNotEmpty()) {
                 coroutineScope {
                     val workers = (0 until workerCount).map {
                         async {
                             while (true) {
                                 coroutineContext.ensureActive()
+                                if (workerCount > 1 && maxAllowedWorkers.get() <= 1) {
+                                    // Step down cleanly so sibling workers finish and sequential drain takes over.
+                                    break
+                                }
                                 val nextTask = splitMutex.withLock {
+                                    if (workerCount > 1 && maxAllowedWorkers.get() <= 1) {
+                                        return@withLock null
+                                    }
                                     if (pendingQueue.isNotEmpty()) {
                                         val idx = pendingQueue.removeFirst()
                                         val c = chunkState[idx] ?: return@withLock null
                                         c to endByteMap[idx]!!
                                     } else {
+                                        if (maxAllowedWorkers.get() <= 1) return@withLock null
                                         val curSnapshot = chunkState.values.map { c ->
                                             val e = endByteMap[c.chunkIndex]?.get() ?: c.endByte
                                             val cur = (cursorMap[c.chunkIndex]?.get() ?: c.currentByte)
@@ -329,85 +457,40 @@ internal class DownloadTransferRunner(
                                     }
                                 } ?: break
 
-                                val (taskChunk, endByteRef) = nextTask
-                                val cursorRef = cursorMap[taskChunk.chunkIndex]!!
-                                val partFile = DownloadPartStore.partFileInDir(partsDir, taskChunk.chunkIndex)
-                                activeWorkers.incrementAndGet()
-                                try {
-                                    downloadChunkWithRetry(
-                                        downloadId = downloadId,
-                                        url = url,
-                                        headers = headers,
-                                        etag = etag,
-                                        lastModified = lastModified,
-                                        expectedTotalBytes = totalBytes,
-                                        chunk = taskChunk,
-                                        partFile = partFile,
-                                        cursorRef = cursorRef,
-                                        endByteRef = endByteRef,
-                                        totalDownloaded = totalDownloaded,
-                                        windowBytes = windowBytes,
-                                        bufferBytes = bufferBytes,
-                                        speedCapProvider = {
-                                            val cap = speedLimit.get()
-                                            val active = activeWorkers.get().coerceAtLeast(1)
-                                            if (cap > 0L) (cap / active).coerceAtLeast(8192L) else 0L
-                                        },
-                                        autoRetry = autoRetry,
-                                        httpClient = httpClient
-                                    )
-                                    val finalEnd = endByteRef.get()
-                                    val finalCursor = cursorRef.get()
-                                    val expectedFinalLen = (finalEnd - taskChunk.startByte + 1L).coerceAtLeast(0L)
-                                    val actualFinalLen = if (partFile.exists() && partFile.isFile) partFile.length() else -1L
-                                    if (finalCursor > finalEnd && actualFinalLen == expectedFinalLen) {
-                                        val completedSha = DownloadPartStore.computeFileSha256(partFile)
-                                        completedSet.add(taskChunk.chunkIndex)
-                                        if (completedSha.isNotEmpty()) {
-                                            chunkChecksums[taskChunk.chunkIndex] = completedSha
-                                        }
-                                        splitMutex.withLock {
-                                            val updated = taskChunk.copy(
-                                                endByte = finalEnd,
-                                                currentByte = finalEnd + 1L,
-                                                completed = true
-                                            )
-                                            chunkState[taskChunk.chunkIndex] = updated
-                                            val fullSnapshot = chunkState.values.map { c ->
-                                                val e = endByteMap[c.chunkIndex]?.get() ?: c.endByte
-                                                val cur = (cursorMap[c.chunkIndex]?.get() ?: c.currentByte).coerceIn(c.startByte, e + 1L)
-                                                c.copy(
-                                                    endByte = e,
-                                                    currentByte = cur,
-                                                    completed = completedSet.contains(c.chunkIndex) || cur > e
-                                                )
-                                            }
-                                            withContext(NonCancellable) {
-                                                downloadDao.upsertChunks(listOf(updated))
-                                                DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, fullSnapshot, chunkChecksums)
-                                            }
-                                        }
-                                    }
-                                } catch (he: DownloadHttpException) {
-                                    val doneParts = completedSet.size
-                                    val totalPartsNow = chunkState.size
-                                    val savedKb = totalDownloaded.get().coerceAtLeast(0L) / 1024L
-                                    val partLabel = (he.partIndex ?: taskChunk.chunkIndex) + 1
-                                    throw DownloadHttpException(
-                                        httpCode = he.httpCode,
-                                        partIndex = he.partIndex ?: taskChunk.chunkIndex,
-                                        message = "Part $partLabel/$totalPartsNow failed (${he.message.orEmpty().trim()}) " +
-                                            "[$doneParts/$totalPartsNow parts complete, $savedKb KB preserved]",
-                                        cause = he
-                                    )
-                                } finally {
-                                    activeWorkers.decrementAndGet()
-                                }
+                                executeOneChunk(nextTask.first, nextTask.second, isSequentialDrain = false)
                             }
                         }
                     }
                     workers.awaitAll()
                 }
+            }
+
+            // Sequential drain phase: runs remaining pending or deferred chunks strictly one at a time
+            // after concurrency step-down, preserving all healthy completed sibling parts.
+            while (true) {
+                coroutineContext.ensureActive()
+                val nextSeq: Triple<DownloadChunkEntity, AtomicLong, Long>? = splitMutex.withLock {
+                    when {
+                        pendingQueue.isNotEmpty() -> {
+                            val idx = pendingQueue.removeFirst()
+                            val c = chunkState[idx] ?: return@withLock null
+                            Triple(c, endByteMap[idx]!!, 0L)
+                        }
+                        deferredSequentialQueue.isNotEmpty() -> {
+                            val (idx, delayMs) = deferredSequentialQueue.removeFirst()
+                            val c = chunkState[idx] ?: return@withLock null
+                            Triple(c, endByteMap[idx]!!, delayMs)
+                        }
+                        else -> null
+                    }
+                }
+                if (nextSeq == null) break
+                val (seqChunk, seqEndRef, seqDelayMs) = nextSeq
+                if (completedSet.contains(seqChunk.chunkIndex)) continue
+                if (seqDelayMs > 0L) {
+                    delay(seqDelayMs)
+                }
+                executeOneChunk(seqChunk, seqEndRef, isSequentialDrain = true)
             }
         } finally {
             progressJob.cancel()
@@ -487,6 +570,7 @@ internal class DownloadTransferRunner(
         etag: String,
         lastModified: String,
         expectedTotalBytes: Long,
+        totalPartsCount: Int,
         chunk: DownloadChunkEntity,
         partFile: File,
         cursorRef: AtomicLong,
@@ -496,7 +580,9 @@ internal class DownloadTransferRunner(
         bufferBytes: Int,
         speedCapProvider: () -> Long,
         autoRetry: Boolean,
-        httpClient: OkHttpClient
+        httpClient: OkHttpClient,
+        concurrencyCapProvider: () -> Int = { 1 },
+        onConcurrencyPressure: () -> Unit = {}
     ) {
         val maxAttempts = if (autoRetry) 6 else 2
         var attempt = 0
@@ -507,6 +593,7 @@ internal class DownloadTransferRunner(
         }
         var useIfRange = ifRangeValue.isNotEmpty()
         var retriedWithoutIfRange = false
+        var stripOriginRetry = false
         val buf = ByteArray(bufferBytes)
 
         val onDiskStart = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else 0L
@@ -537,11 +624,21 @@ internal class DownloadTransferRunner(
             attempt++
             var retryDelayMs: Long? = null
             try {
-                val liveHeaders = com.example.network.HttpCompatibility.mergeLiveCookiesForUrl(url, headers)
+                val baseLiveHeaders = HttpCompatibility.mergeLiveCookiesForUrl(url, headers)
+                val liveHeaders = if (stripOriginRetry) {
+                    baseLiveHeaders.filterKeys { !it.equals("Origin", ignoreCase = true) }
+                } else {
+                    baseLiveHeaders
+                }
+                val reqRange = "bytes=$cursor-$currentEnd"
+                val hadCookieNow = liveHeaders.keys.any { it.equals("Cookie", true) && !liveHeaders[it].isNullOrBlank() }
+                val hadRefererNow = liveHeaders.keys.any { it.equals("Referer", true) && !liveHeaders[it].isNullOrBlank() }
+                val hadOriginNow = liveHeaders.keys.any { it.equals("Origin", true) && !liveHeaders[it].isNullOrBlank() }
+                val hadAuthNow = liveHeaders.keys.any { it.equals("Authorization", true) && !liveHeaders[it].isNullOrBlank() }
                 val reqBuilder = Request.Builder().url(url)
                 liveHeaders.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
                 reqBuilder.header("Accept-Encoding", "identity")
-                reqBuilder.header("Range", "bytes=$cursor-$currentEnd")
+                reqBuilder.header("Range", reqRange)
                 if (useIfRange) {
                     reqBuilder.header("If-Range", ifRangeValue)
                 }
@@ -553,11 +650,39 @@ internal class DownloadTransferRunner(
                 }
                 try {
                     call.execute().use { resp ->
+                        val redirectHops = HttpCompatibility.countRedirectHops(resp)
+                        val respContentRange = resp.header("Content-Range")
+                        val respContentLength = resp.header("Content-Length")
+                        if (resp.code != 206) {
+                            HttpCompatibility.logSafePartEvent(
+                                url = url,
+                                partIndex = chunk.chunkIndex,
+                                totalParts = totalPartsCount,
+                                requestedRange = reqRange,
+                                status = resp.code,
+                                contentRange = respContentRange,
+                                contentLength = respContentLength,
+                                redirects = redirectHops,
+                                attempt = attempt,
+                                concurrencyCap = concurrencyCapProvider(),
+                                multipartMode = true,
+                                hasCookie = hadCookieNow,
+                                hasReferer = hadRefererNow,
+                                hasOrigin = hadOriginNow,
+                                hasAuth = hadAuthNow,
+                                hasIfRange = useIfRange
+                            )
+                        }
                         if (resp.code == 416) {
-                            val cr = DownloadHelpers.parseContentRangeDetails(resp.header("Content-Range"))
+                            val cr = DownloadHelpers.parseContentRangeDetails(respContentRange)
+                            val savedPartBytes = (cursor - chunk.startByte).coerceAtLeast(0L)
                             if (cr.total != null && (cr.total <= cursor || cursor > endByteRef.get())) {
                                 if (expectedTotalBytes > 0L && cr.total != expectedTotalBytes) {
-                                    throw IllegalStateException("File size changed on server (HTTP 416). Existing data preserved.")
+                                    throw DownloadHttpException(
+                                        httpCode = 416,
+                                        partIndex = chunk.chunkIndex,
+                                        message = "File size changed on server (HTTP 416). Existing ${savedPartBytes / 1024L} KB preserved."
+                                    )
                                 }
                                 cursorRef.set(endByteRef.get() + 1L)
                                 return@use
@@ -568,34 +693,78 @@ internal class DownloadTransferRunner(
                                 retryWithoutIfRangeNow = true
                                 return@use
                             }
-                            throw IllegalStateException("Range not satisfiable (HTTP 416)")
+                            throw DownloadHttpException(
+                                httpCode = 416,
+                                partIndex = chunk.chunkIndex,
+                                message = "Range not satisfiable (HTTP 416). Existing ${savedPartBytes / 1024L} KB preserved."
+                            )
                         }
                         if (resp.code == 401 || resp.code == 403 || resp.code == 410) {
                             val respMap = buildMap {
                                 for (i in 0 until resp.headers.size) put(resp.headers.name(i), resp.headers.value(i))
                             }
-                            val snippet = com.example.network.HttpCompatibility.readBoundedErrorSnippet(resp.body)
-                            val diag = com.example.network.HttpCompatibility.classifyHttpForbidden(
+                            val snippet = HttpCompatibility.readBoundedErrorSnippet(resp.body)
+                            val savedPartBytes = (cursor - chunk.startByte).coerceAtLeast(0L)
+                            val diag = HttpCompatibility.classifyHttpForbidden(
                                 httpCode = resp.code,
                                 requestUrl = url,
                                 hadRange = true,
-                                hadCookie = liveHeaders.keys.any { it.equals("Cookie", true) && !liveHeaders[it].isNullOrBlank() },
-                                hadReferer = liveHeaders.keys.any { it.equals("Referer", true) && !liveHeaders[it].isNullOrBlank() },
-                                hadOrigin = liveHeaders.keys.any { it.equals("Origin", true) && !liveHeaders[it].isNullOrBlank() },
+                                hadCookie = hadCookieNow,
+                                hadReferer = hadRefererNow,
+                                hadOrigin = hadOriginNow,
                                 responseHeaders = respMap,
                                 bodySnippet = snippet,
-                                preservedBytes = (cursor - chunk.startByte).coerceAtLeast(0L)
+                                preservedBytes = savedPartBytes
                             )
+                            if (resp.code == 403 &&
+                                hadOriginNow &&
+                                !stripOriginRetry &&
+                                !HttpCompatibility.hasExpiredTimestampInUrl(url) &&
+                                diag.category != HttpAccessCategory.EXPIRED_SIGNED_URL &&
+                                diag.category != HttpAccessCategory.INVALID_SIGNATURE &&
+                                diag.category != HttpAccessCategory.WAF_OR_BOT_CHALLENGE &&
+                                diag.category != HttpAccessCategory.GEO_OR_ACCESS_RESTRICTED &&
+                                diag.category != HttpAccessCategory.CONCURRENT_LIMIT &&
+                                diag.category != HttpAccessCategory.RANGE_NOT_ALLOWED
+                            ) {
+                                stripOriginRetry = true
+                                retryWithoutIfRangeNow = true
+                                HttpCompatibility.logSafePartEvent(
+                                    url = url,
+                                    partIndex = chunk.chunkIndex,
+                                    totalParts = totalPartsCount,
+                                    requestedRange = reqRange,
+                                    status = resp.code,
+                                    redirects = redirectHops,
+                                    attempt = attempt,
+                                    concurrencyCap = concurrencyCapProvider(),
+                                    hasOrigin = true,
+                                    note = "retrying_without_origin"
+                                )
+                                return@use
+                            }
+                            if (resp.code == 403 &&
+                                diag.category == HttpAccessCategory.RANGE_NOT_ALLOWED &&
+                                savedPartBytes == 0L
+                            ) {
+                                throw RangeNotSupportedException()
+                            }
+                            val retryAfterMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After"))
                             throw DownloadHttpException(
                                 httpCode = resp.code,
                                 partIndex = chunk.chunkIndex,
-                                message = diag.userMessage
+                                message = diag.userMessage,
+                                accessCategory = diag.category,
+                                retryAfterMs = retryAfterMs
                             )
                         }
                         if (resp.code == 404) {
                             throw IllegalStateException("File not found (HTTP 404).")
                         }
                         if (resp.code == 429 || resp.code == 503) {
+                            if (attempt >= 2) {
+                                onConcurrencyPressure()
+                            }
                             retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(
                                 attempt = attempt,
                                 retryAfterMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After")),
@@ -626,16 +795,48 @@ internal class DownloadTransferRunner(
                                 expectedLastModified = lastModified,
                                 responseEtag = resp.header("ETag").orEmpty(),
                                 responseLastModified = resp.header("Last-Modified").orEmpty()
-                            )?.let { mismatch -> throw IllegalStateException(mismatch) }
+                            )?.let { mismatch ->
+                                HttpCompatibility.logSafePartEvent(
+                                    url = url,
+                                    partIndex = chunk.chunkIndex,
+                                    totalParts = totalPartsCount,
+                                    requestedRange = reqRange,
+                                    status = 206,
+                                    contentRange = respContentRange,
+                                    contentLength = respContentLength,
+                                    redirects = redirectHops,
+                                    attempt = attempt,
+                                    concurrencyCap = concurrencyCapProvider(),
+                                    resourceValid = false,
+                                    note = "validator_mismatch"
+                                )
+                                throw IllegalStateException(mismatch)
+                            }
                             // R9: strict Content-Range bounds & declared Content-Length consistency check
                             val bodyContentLen = resp.body?.contentLength() ?: -1L
                             validatePartialContentRange(
-                                rawHeader = resp.header("Content-Range"),
+                                rawHeader = respContentRange,
                                 expectedStart = cursor,
                                 maxAllowedEnd = currentEnd,
                                 expectedTotalBytes = expectedTotalBytes,
                                 bodyContentLength = bodyContentLen
-                            )?.let { err -> throw IllegalStateException(err) }
+                            )?.let { err ->
+                                HttpCompatibility.logSafePartEvent(
+                                    url = url,
+                                    partIndex = chunk.chunkIndex,
+                                    totalParts = totalPartsCount,
+                                    requestedRange = reqRange,
+                                    status = 206,
+                                    contentRange = respContentRange,
+                                    contentLength = respContentLength,
+                                    redirects = redirectHops,
+                                    attempt = attempt,
+                                    concurrencyCap = concurrencyCapProvider(),
+                                    resourceValid = false,
+                                    note = "invalid_content_range"
+                                )
+                                throw IllegalStateException(err)
+                            }
                         } else if (!resp.isSuccessful) {
                             throw IllegalStateException("HTTP ${resp.code}")
                         } else {

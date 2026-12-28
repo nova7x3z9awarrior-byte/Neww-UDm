@@ -92,7 +92,9 @@ class DownloadHttpException(
     val httpCode: Int,
     val partIndex: Int? = null,
     message: String,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val accessCategory: com.example.network.HttpCompatibility.HttpAccessCategory? = null,
+    val retryAfterMs: Long? = null
 ) : IllegalStateException(message, cause)
 
 internal data class ProbeResult(
