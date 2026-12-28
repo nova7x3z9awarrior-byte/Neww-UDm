@@ -137,9 +137,12 @@ class MediaExtractorEngine(
         synchronized(list) {
             for (i in list.indices) {
                 val cur = list[i]
-                if (isGenericOrRandomFileName(cur.name) ||
-                    (cur.pageUrl.isNotBlank() && cur.name.startsWith(extractReadableTitleFromUrl(cur.pageUrl).take(24), ignoreCase = true))
-                ) {
+                val matchesPageSlug = hasAdvancedMetadata(meta) &&
+                    cur.pageUrl.isNotBlank() &&
+                    extractReadableTitleFromUrl(cur.pageUrl).take(24).let { slug ->
+                        slug.isNotBlank() && cur.name.startsWith(slug, ignoreCase = true)
+                    }
+                if (isGenericOrRandomFileName(cur.name) || matchesPageSlug) {
                     val renamed = MediaMetadataResolver.resolveSmartFileName(
                         url = cur.url,
                         metadata = meta,
@@ -147,7 +150,10 @@ class MediaExtractorEngine(
                         resolution = cur.resolution,
                         language = cur.language
                     )
-                    if (renamed != cur.name && !isGenericOrRandomFileName(renamed)) {
+                    if (renamed != cur.name &&
+                        !isGenericOrRandomFileName(renamed) &&
+                        !MediaMetadataResolver.isLikelyUnrelatedAdOrArticleTitle(renamed.substringBeforeLast('.'))
+                    ) {
                         list[i] = cur.copy(
                             name = renamed,
                             durationSec = if (cur.durationSec <= 0.0 && meta.durationSec > 0.0) meta.durationSec else cur.durationSec,
@@ -1267,8 +1273,15 @@ class MediaExtractorEngine(
                 val isLive = !body.contains("#EXT-X-ENDLIST", ignoreCase = true)
                 if ((totalSec > 0.0 || isLive) && isCurrentPageForTab(tabId, master.pageUrl)) {
                     val estimatedBytes = if (totalSec > 0.0 && !isLive) (totalSec * 180_000.0).toLong() else master.sizeBytes
-                    val refreshedName = if (isGenericOrRandomFileName(master.name) && knownTitle.isNotBlank()) {
-                        resolveSmartMediaFileName(master.url, master.pageUrl, knownTitle, master.format, master.resolution)
+                    val refreshedName = if (isGenericOrRandomFileName(master.name) &&
+                        (hasAdvancedMetadata(meta) || (knownTitle.isNotBlank() && !MediaMetadataResolver.isLikelyUnrelatedAdOrArticleTitle(knownTitle)))
+                    ) {
+                        MediaMetadataResolver.resolveSmartFileName(
+                            url = master.url,
+                            metadata = meta,
+                            fallbackExt = "mp4",
+                            resolution = master.resolution
+                        )
                     } else master.name
                     val labelRes = if (isLive) "LIVE" else if (master.resolution.isBlank()) "${totalSec.toInt()}s" else master.resolution
                     addOrUpdateItem(

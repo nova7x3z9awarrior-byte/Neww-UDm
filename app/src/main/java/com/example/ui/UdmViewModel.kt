@@ -239,6 +239,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean = size > 500
     }
 
+    // Fullscreen video state (hides bottom nav footer and system bars)
+    private val _isFullscreenVideo = MutableStateFlow(false)
+    val isFullscreenVideo: StateFlow<Boolean> = _isFullscreenVideo.asStateFlow()
+
+    fun setFullscreenVideo(active: Boolean) {
+        _isFullscreenVideo.value = active
+    }
+
     // Toast
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()

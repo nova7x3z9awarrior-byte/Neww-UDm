@@ -291,15 +291,9 @@ internal object DownloadNetworkProber {
         try {
             val headOutcome = runCatching {
                 headCall.execute().use { resp ->
-                    if (resp.code == 401 || resp.code == 403 || resp.code == 404 || resp.code == 410) {
-                        return@use ProbeResult(
-                            contentLength = -1L,
-                            acceptRanges = false,
-                            etag = "",
-                            suggestedName = null,
-                            probeFailed = true,
-                            httpCode = resp.code
-                        )
+                    if (resp.code == 401 || resp.code == 403 || resp.code == 404 || resp.code == 405 || resp.code == 410) {
+                        // Many signed CDNs reject HEAD while allowing GET Range requests; fall through to GET probe.
+                        return@use null
                     }
                     if (resp.isSuccessful) {
                         val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
@@ -391,7 +385,7 @@ internal object DownloadNetworkProber {
         if (disposition.isNullOrBlank()) return null
         val rfc5987 = DISP_RFC5987_REGEX.find(disposition)?.groupValues?.getOrNull(1)
         if (!rfc5987.isNullOrBlank()) {
-            return runCatching { URLDecoder.decode(rfc5987.trim(), "UTF-8") }.getOrDefault(rfc5987.trim())
+            return com.example.browser.MediaMetadataResolver.percentDecodePathSegment(rfc5987.trim())
         }
         return DISP_QUOTED_REGEX.find(disposition)?.groupValues?.getOrNull(1)?.trim()
     }

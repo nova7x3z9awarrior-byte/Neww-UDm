@@ -1,7 +1,6 @@
 package com.example.browser
 
 import java.net.URI
-import java.net.URLDecoder
 import java.util.Locale
 import kotlin.math.abs
 
@@ -122,6 +121,7 @@ internal object MediaUrlUtils {
             .trim(' ', '-', '_', '.')
         if (cleaned.length < 3) return ""
         if (cleaned.lowercase(Locale.ROOT) in GENERIC_PAGE_TITLES) return ""
+        if (MediaMetadataResolver.isLikelyUnrelatedAdOrArticleTitle(cleaned)) return ""
         return cleaned.take(56)
     }
 
@@ -130,7 +130,7 @@ internal object MediaUrlUtils {
         val path = runCatching { URI(pageUrl).path }.getOrNull() ?: return ""
         val segments = path.split('/').filter { it.isNotBlank() }
         for (seg in segments.asReversed()) {
-            val decoded = runCatching { URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
+            val decoded = MediaMetadataResolver.percentDecodePathSegment(seg)
             val noExt = decoded.replace(PAGE_EXT_REGEX, "").trim()
             val lower = noExt.lowercase(Locale.ROOT)
             if (lower.isBlank() || lower in GENERIC_URL_SEGMENTS || lower.length <= 2) continue
@@ -191,7 +191,7 @@ internal object MediaUrlUtils {
                 val eq = pair.indexOf('=')
                 if (eq <= 0) continue
                 if (pair.substring(0, eq).lowercase(Locale.ROOT) !in QUERY_FILE_KEYS) continue
-                val rawVal = URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim()
+                val rawVal = MediaMetadataResolver.percentDecodePathSegment(pair.substring(eq + 1)).trim()
                 val dispMatch = DISPOSITION_PARAM_REGEX.find(rawVal)
                 val cand = (dispMatch?.groupValues?.getOrNull(1) ?: rawVal).substringAfterLast('/').trim('"', '\'', ' ')
                 if (cand.isNotBlank() && cand.contains('.')) return@runCatching cand
@@ -201,7 +201,7 @@ internal object MediaUrlUtils {
 
         val fromPath = runCatching {
             val rawSeg = URI(mediaUrl).path?.substringAfterLast('/') ?: ""
-            val decoded = runCatching { URLDecoder.decode(rawSeg, "UTF-8") }.getOrDefault(rawSeg)
+            val decoded = MediaMetadataResolver.percentDecodePathSegment(rawSeg)
             decoded.takeIf { it.isNotBlank() && it.contains('.') }
         }.getOrNull()
 
@@ -211,7 +211,9 @@ internal object MediaUrlUtils {
         }
 
         val fromPageSlug = extractReadableTitleFromUrl(pageUrl)
-        val fromTitle = cleanPageTitle(titleHint)
+        val fromTitle = cleanPageTitle(titleHint).takeUnless {
+            MediaMetadataResolver.isLikelyUnrelatedAdOrArticleTitle(it)
+        }.orEmpty()
         val chosenBase = when {
             fromTitle.isNotBlank() -> fromTitle
             fromPageSlug.isNotBlank() -> fromPageSlug

@@ -1,7 +1,7 @@
 package com.example.browser
 
+import java.io.ByteArrayOutputStream
 import java.net.URI
-import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -317,7 +317,8 @@ internal object MediaMetadataResolver {
             .filter { it.isNotBlank() }
             .joinToString("+")
             .lowercase(Locale.ROOT)
-        val variantTag = listOf(item.format.lowercase(Locale.ROOT), resTag, langTag, codecTag)
+        val durationTag = if (item.durationSec > 0.0) item.durationSec.toLong().toString() else ""
+        val variantTag = listOf(item.format.lowercase(Locale.ROOT), resTag, langTag, codecTag, durationTag)
             .joinToString("|")
         return "$baseUrl#$variantTag"
     }
@@ -326,7 +327,7 @@ internal object MediaMetadataResolver {
         if (a.url == b.url) return true
         if (a.category != b.category) return false
 
-        // Never merge distinct variants of resolution, bitrate (significant difference), language, or codec
+        // Never merge distinct variants of resolution, bitrate (significant difference), language, codec, or duration
         if (a.resolution.isNotBlank() && b.resolution.isNotBlank() &&
             !a.resolution.equals(b.resolution, ignoreCase = true)
         ) {
@@ -346,6 +347,18 @@ internal object MediaMetadataResolver {
         ) {
             return false
         }
+        if (a.audioCodec.isNotBlank() && b.audioCodec.isNotBlank() &&
+            !a.audioCodec.equals(b.audioCodec, ignoreCase = true)
+        ) {
+            return false
+        }
+        if (a.durationSec > 0.0 && b.durationSec > 0.0) {
+            val minDur = minOf(a.durationSec, b.durationSec)
+            val diffDur = kotlin.math.abs(a.durationSec - b.durationSec)
+            if (diffDur > maxOf(2.0, minDur * 0.05)) {
+                return false
+            }
+        }
 
         val canonA = a.canonicalKey.ifBlank { canonicalizeMediaUrl(a.url) }
         val canonB = b.canonicalKey.ifBlank { canonicalizeMediaUrl(b.url) }
@@ -360,29 +373,55 @@ internal object MediaMetadataResolver {
             return true
         }
 
-        // Different CDN edge hosts serving the exact same byte length + identical path + identical title on the same page
+        // Only merge across different CDN edge hosts when they belong to the same base domain
+        // (e.g. cdn1.example.com vs cdn2.example.com), never across independent websites/hosts.
         val uriA = runCatching { URI(a.url) }.getOrNull()
         val uriB = runCatching { URI(b.url) }.getOrNull()
         if (uriA != null && uriB != null) {
-            val pathA = uriA.rawPath.orEmpty()
-            val pathB = uriB.rawPath.orEmpty()
-            val samePath = pathA.length > 12 && pathA == pathB && a.format.equals(b.format, ignoreCase = true)
+            val hostA = uriA.host?.lowercase(Locale.ROOT).orEmpty()
+            val hostB = uriB.host?.lowercase(Locale.ROOT).orEmpty()
+            if (hostA.isBlank() || hostB.isBlank()) return false
+            val baseA = extractRegistrableDomain(hostA)
+            val baseB = extractRegistrableDomain(hostB)
+            if (baseA.isBlank() || baseA != baseB) return false
+
+            val pathA = percentDecodePathSegment(uriA.rawPath.orEmpty())
+            val pathB = percentDecodePathSegment(uriB.rawPath.orEmpty())
+            val lastSegA = pathA.substringAfterLast('/', "")
+            val isNonGenericPath = lastSegA.isNotBlank() && !isGenericOrRandomFileName(lastSegA)
+            val samePath = pathA.length > 12 && pathA == pathB && isNonGenericPath && a.format.equals(b.format, ignoreCase = true)
             val sameKnownSize = a.sizeBytes > 64_000L && a.sizeBytes == b.sizeBytes
+            val pageMismatch = a.pageUrl.isNotBlank() && b.pageUrl.isNotBlank() &&
+                MediaUrlUtils.normalizePageKey(a.pageUrl) != MediaUrlUtils.normalizePageKey(b.pageUrl)
+            if (pageMismatch) return false
+            val nameA = a.name.substringBeforeLast('.').trim()
+            val nameB = b.name.substringBeforeLast('.').trim()
+            val distinctRealNames = nameA.isNotBlank() && nameB.isNotBlank() &&
+                !isGenericOrRandomFileName(a.name) && !isGenericOrRandomFileName(b.name) &&
+                !nameA.equals(nameB, ignoreCase = true)
+            if (distinctRealNames) return false
             if (samePath && sameKnownSize) return true
         }
         return false
     }
 
+    private fun extractRegistrableDomain(host: String): String {
+        val clean = host.trim().lowercase(Locale.ROOT).removePrefix("www.")
+        val parts = clean.split('.').filter { it.isNotBlank() }
+        if (parts.size <= 2) return clean
+        val lastTwo = "${parts[parts.size - 2]}.${parts.last()}"
+        val multiPartTlds = setOf("co.uk", "org.uk", "ac.uk", "com.au", "net.au", "co.in", "co.jp", "com.br")
+        return if (lastTwo in multiPartTlds && parts.size >= 3) {
+            "${parts[parts.size - 3]}.$lastTwo"
+        } else {
+            lastTwo
+        }
+    }
+
     /**
-     * Resolves the cleanest media filename following the 8-tier priority order:
-     * 1. Media-specific metadata
-     * 2. JSON-LD VideoObject / AudioObject metadata
-     * 3. Open Graph video metadata
-     * 4. Player configuration metadata
-     * 5. Playlist / manifest metadata
-     * 6. Download response filename (Content-Disposition)
-     * 7. Video/audio element metadata
-     * 8. Cleaned webpage title / URL fallback
+     * Resolves the cleanest media filename prioritizing actual media response/URL identity first,
+     * then genuinely media-bound metadata, and only using webpage title as a safe last resort
+     * (never allowing unrelated ad, article, or interstitial titles to override media names).
      */
     fun resolveSmartFileName(
         url: String,
@@ -395,21 +434,25 @@ internal object MediaMetadataResolver {
         val rawUrlName = extractFileNameFromUrl(url)
 
         val candidates = listOf(
-            metadata.mediaSpecificTitle,
-            metadata.jsonLdTitle,
-            metadata.ogTitle,
-            metadata.playerConfigTitle,
-            metadata.manifestTitle,
             metadata.responseDispositionName,
-            metadata.elementTitle,
             rawUrlName.takeIf { !isGenericOrRandomFileName(it) }.orEmpty(),
-            metadata.pageTitle
+            metadata.mediaSpecificTitle,
+            metadata.manifestTitle,
+            metadata.jsonLdTitle,
+            metadata.playerConfigTitle,
+            metadata.ogTitle,
+            metadata.elementTitle,
+            metadata.pageTitle.takeIf { !isLikelyUnrelatedAdOrArticleTitle(it) }.orEmpty()
         )
 
         var chosenStem = ""
         for (rawCandidate in candidates) {
+            if (rawCandidate.isBlank() || isLikelyUnrelatedAdOrArticleTitle(rawCandidate)) continue
             val cleaned = cleanTitleToStem(rawCandidate)
-            if (cleaned.isNotBlank() && !isGenericOrRandomFileName("$cleaned.$ext")) {
+            if (cleaned.isNotBlank() &&
+                !isLikelyUnrelatedAdOrArticleTitle(cleaned) &&
+                !isGenericOrRandomFileName("$cleaned.$ext")
+            ) {
                 chosenStem = cleaned
                 break
             }
@@ -443,9 +486,64 @@ internal object MediaMetadataResolver {
         return "$bounded.$ext"
     }
 
+    /**
+     * Strict RFC 3986 percent-decoding for URL path segments and RFC 5987 filenames.
+     * Preserves literal '+' characters, decodes valid %XX UTF-8 sequences, and leaves
+     * malformed '%' escapes untouched without throwing.
+     */
+    fun percentDecodePathSegment(raw: String): String {
+        if (raw.isEmpty() || raw.indexOf('%') == -1) return raw
+        val out = ByteArrayOutputStream(raw.length)
+        var i = 0
+        val len = raw.length
+        while (i < len) {
+            val ch = raw[i]
+            if (ch == '%' && i + 2 < len) {
+                val hi = hexDigitValue(raw[i + 1])
+                val lo = hexDigitValue(raw[i + 2])
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val charStr = if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(raw[i + 1])) {
+                val pair = raw.substring(i, i + 2)
+                i += 2
+                pair
+            } else {
+                i += 1
+                ch.toString()
+            }
+            out.write(charStr.toByteArray(Charsets.UTF_8))
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private fun hexDigitValue(c: Char): Int = when (c) {
+        in '0'..'9' -> c - '0'
+        in 'a'..'f' -> c - 'a' + 10
+        in 'A'..'F' -> c - 'A' + 10
+        else -> -1
+    }
+
+    private val UNRELATED_TITLE_REGEX = Regex(
+        "\\b(sponsored|advertisement|advertorial|promoted|ad\\s+content|click\\s+here|buy\\s+now|limited\\s+time\\s+offer|you\\s+won'?t\\s+believe|i'?m\\s+not\\s+a\\s+robot|verify\\s+you\\s+are\\s+human|just\\s+a\\s+moment|attention\\s+required|access\\s+denied|generate\\s+link|please\\s+wait|redirecting|loading\\.{0,3}|cookie\\s+policy|privacy\\s+policy|terms\\s+of\\s+service|subscribe\\s+now|sign\\s+in|log\\s+in|404\\s+not\\s+found|error\\s+\\d{3}|checking\\s+your\\s+browser)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val BARE_DOMAIN_TITLE_REGEX = Regex("^(?:www\\.)?[a-z0-9-]+\\.(?:com|net|org|io|co|in|tv|me|xyz|info|site|online|app)$", RegexOption.IGNORE_CASE)
+
+    fun isLikelyUnrelatedAdOrArticleTitle(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return true
+        if (UNRELATED_TITLE_REGEX.containsMatchIn(trimmed)) return true
+        if (BARE_DOMAIN_TITLE_REGEX.matches(trimmed)) return true
+        return false
+    }
+
     fun cleanTitleToStem(raw: String): String {
         if (raw.isBlank()) return ""
-        var text = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).trim()
+        var text = percentDecodePathSegment(raw).trim()
         // Drop known extensions if present at end
         text = text.replace(MEDIA_EXT_SUFFIX_REGEX, "")
         text = text.replace(LEADING_SITE_PREFIX_REGEX, "")
@@ -520,7 +618,7 @@ internal object MediaMetadataResolver {
     fun extractFileNameFromUrl(url: String): String {
         val clean = url.substringBefore('#').substringBefore('?')
         val lastSeg = clean.substringAfterLast('/', "")
-        val decoded = runCatching { URLDecoder.decode(lastSeg, "UTF-8") }.getOrDefault(lastSeg)
+        val decoded = percentDecodePathSegment(lastSeg)
         if (decoded.contains('.') && decoded.length in 4..140) {
             return decoded.replace(INVALID_FILENAME_CHARS_REGEX, "_")
         }
@@ -530,7 +628,7 @@ internal object MediaMetadataResolver {
                 val k = pair.substringBefore('=').lowercase(Locale.ROOT)
                 val v = pair.substringAfter('=', "")
                 if (k in setOf("filename", "file", "name", "title", "dl", "response-content-disposition") && v.isNotBlank()) {
-                    val dv = runCatching { URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
+                    val dv = percentDecodePathSegment(v)
                     val inner = if (dv.contains("filename=", ignoreCase = true)) {
                         parseContentDispositionFileName(dv) ?: dv
                     } else dv
@@ -547,11 +645,10 @@ internal object MediaMetadataResolver {
         val rfc5987 = CONTENT_DISP_RFC5987_REGEX
             .find(header)?.groupValues?.getOrNull(1)
         if (!rfc5987.isNullOrBlank()) {
-            val decoded = runCatching { URLDecoder.decode(rfc5987.trim().trim('"', '\''), "UTF-8") }
-                .getOrNull()
-                ?.replace(INVALID_FILENAME_CHARS_REGEX, "_")
-                ?.trim()
-            if (!decoded.isNullOrBlank()) return decoded
+            val decoded = percentDecodePathSegment(rfc5987.trim().trim('"', '\''))
+                .replace(INVALID_FILENAME_CHARS_REGEX, "_")
+                .trim()
+            if (decoded.isNotBlank()) return decoded
         }
         val plain = CONTENT_DISP_PLAIN_REGEX.find(header)
         val raw = plain?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }

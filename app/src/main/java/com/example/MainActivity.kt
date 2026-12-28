@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -56,8 +57,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -220,6 +225,27 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
     val duplicateConflict by viewModel.duplicateFileConflict.collectAsStateWithLifecycle()
     val recentFolders by viewModel.recentFolders.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val isFullscreenVideo by viewModel.isFullscreenVideo.collectAsStateWithLifecycle()
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val hideFooter = isFullscreenVideo || (isLandscape && activeMainTab == MainNavTab.BROWSER)
+    val view = LocalView.current
+
+    DisposableEffect(isFullscreenVideo, view) {
+        val window = (context as? ComponentActivity)?.window
+        val controller = window?.let { WindowInsetsControllerCompat(it, view) }
+        if (isFullscreenVideo) {
+            controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller?.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            if (isFullscreenVideo) {
+                controller?.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
     LaunchedEffect(Unit) {
@@ -282,15 +308,18 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
         contentAlignment = Alignment.TopCenter
     ) {
         Box(
-            modifier = Modifier
-                .widthIn(max = 840.dp)
+            modifier = (if (isFullscreenVideo) Modifier else Modifier.widthIn(max = 840.dp))
                 .fillMaxSize()
-                .background(p.canvas)
+                .background(if (isFullscreenVideo) androidx.compose.ui.graphics.Color.Black else p.canvas)
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.statusBars)
+                modifier = if (isFullscreenVideo) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                }
             ) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     when (activeMainTab) {
@@ -391,11 +420,13 @@ private fun UdmRootApp(viewModel: UdmViewModel) {
                     }
                 }
 
-                // Fixed Solid Bottom Footer (Transfers, Browser, Settings)
-                UdmBottomNav(
-                    activeTab = activeMainTab,
-                    onSelectTab = { viewModel.selectMainTab(it) }
-                )
+                // Fixed Solid Bottom Footer (hidden during fullscreen video or landscape browser)
+                if (!hideFooter) {
+                    UdmBottomNav(
+                        activeTab = activeMainTab,
+                        onSelectTab = { viewModel.selectMainTab(it) }
+                    )
+                }
             }
 
             // OneDM Pre-Download Confirmation Modal ("Download file!")

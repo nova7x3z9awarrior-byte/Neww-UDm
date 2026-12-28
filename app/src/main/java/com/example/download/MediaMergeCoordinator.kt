@@ -124,11 +124,11 @@ object MediaMergeCoordinator {
         }.getOrDefault(false)
         val ramGb = totalMem / (1024L * 1024L * 1024L)
         val cap = when {
-            isLowRam || (totalMem > 0L && ramGb <= 3L) -> if (isMetered) 4 else 6
-            totalMem > 0L && ramGb <= 6L -> if (isMetered) 6 else 8
-            isMetered -> 8
-            else -> DownloadPartStore.MAX_TOTAL_PARTS
+            isLowRam || (totalMem > 0L && ramGb <= 3L) -> if (isMetered) 2 else DownloadPartStore.BALANCED_MAX_PARTS
+            totalMem > 0L && ramGb <= 6L -> if (isMetered) DownloadPartStore.BALANCED_MAX_PARTS else DownloadPartStore.PERFORMANCE_MAX_PARTS
+            isMetered -> DownloadPartStore.BALANCED_MAX_PARTS
+            else -> DownloadPartStore.PERFORMANCE_MAX_PARTS
         }
-        return minOf(requested.coerceIn(1, DownloadPartStore.MAX_TOTAL_PARTS), cap).coerceAtLeast(1)
+        return minOf(requested.coerceIn(1, DownloadPartStore.ADVANCED_MAX_PARTS), cap).coerceAtLeast(1)
     }
 }

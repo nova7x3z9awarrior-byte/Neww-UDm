@@ -391,6 +391,8 @@ class DownloadEngine(
                 }
             }
         }
+        val protectedIds = HashSet<String>(knownIds).apply { addAll(activeJobs.keys) }
+        FfmpegMediaEngine.cleanupOrphanedTempFiles(activeDir, protectedIds)
         val partsRoot = File(activeDir, "parts")
         partsRoot.listFiles()?.forEach { dir ->
             if (dir.isDirectory) {

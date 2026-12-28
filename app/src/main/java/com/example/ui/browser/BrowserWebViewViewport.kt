@@ -112,32 +112,6 @@ internal fun BoxScope.BrowserWebViewViewport(
             }
         }
 
-        if (pageError != null) {
-            BrowserPageErrorOverlay(
-                error = pageError,
-                canGoBack = activeTab.canGoBack || (viewModel.getWebView(activeTab.id)?.canGoBack() == true),
-                onRetry = {
-                    if (pageError is BrowserPageError.RendererCrash) {
-                        viewModel.retryCrashedTab(activeTab.id)
-                    } else {
-                        val targetUrl = pageError.url.ifBlank { activeTab.url }
-                        viewModel.markUserInitiatedHistoryNav(activeTab.id)
-                        viewModel.updateTab(activeTab.id) {
-                            it.copy(pageError = null, slowLoading = false, isLoading = true, loadProgress = 10)
-                        }
-                        val wv = viewModel.getWebView(activeTab.id)
-                        if (wv != null && targetUrl.isNotBlank()) {
-                            wv.loadUrl(targetUrl)
-                        } else {
-                            wv?.reload()
-                        }
-                    }
-                },
-                onGoBack = { viewModel.handleBrowserBack() },
-                onOpenStartPage = { viewModel.returnTabToStartPage(activeTab.id) }
-            )
-        }
-
         if (showIndicator) {
             Surface(
                 shape = CircleShape,

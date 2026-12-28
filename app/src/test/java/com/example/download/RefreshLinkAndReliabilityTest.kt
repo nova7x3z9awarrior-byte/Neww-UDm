@@ -182,8 +182,8 @@ class RefreshLinkAndReliabilityTest {
         waitUntil { headHits.get() >= 1 && db.downloadDao().getById(id)?.status == DownloadStatus.ERROR }
         val row = db.downloadDao().getById(id)!!
         assertTrue("Expected 403 expired error message, got ${row.errorMessage}", row.errorMessage.contains("403"))
-        assertEquals("HEAD should fail fast without fallback GET", 0, getHits.get())
-        assertEquals("Should only probe once", 1, headHits.get())
+        assertEquals("Should attempt single GET Range fallback after HEAD 403", 1, getHits.get())
+        assertEquals("Should only HEAD-probe once", 1, headHits.get())
         assertEquals(partialBytes.size.toLong(), partFile.length())
     }
 

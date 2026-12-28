@@ -120,15 +120,19 @@ internal class DownloadTransferRunner(
         if (!partsDir.exists()) partsDir.mkdirs()
 
         val activeDir = activeDirProvider()
+        val existingManifest = DownloadPartStore.loadManifestWithChecksums(partsDir, downloadId, totalBytes)
+        val chunkChecksums = ConcurrentHashMap<Int, String>().apply {
+            existingManifest?.checksums?.let { putAll(it) }
+        }
         val existingChunks = downloadDao.getChunks(downloadId)
         val hasValidPartition = DownloadPartStore.isValidPartition(existingChunks, totalBytes)
         val chunks = if (hasValidPartition) {
-            DownloadPartStore.reconcileChunksWithDisk(partsDir, existingChunks)
+            DownloadPartStore.reconcileChunksWithDisk(partsDir, existingChunks, chunkChecksums)
         } else {
-            val recoveredManifest = DownloadPartStore.loadManifest(partsDir, downloadId, totalBytes)
+            val recoveredManifest = existingManifest
             if (recoveredManifest != null) {
                 Log.w("DownloadEngine", "Recovered multi-part metadata from parts.json for $downloadId")
-                val reconciled = DownloadPartStore.reconcileChunksWithDisk(partsDir, recoveredManifest)
+                val reconciled = DownloadPartStore.reconcileChunksWithDisk(partsDir, recoveredManifest.chunks, chunkChecksums)
                 if (existingChunks.isNotEmpty()) downloadDao.deleteChunks(downloadId)
                 reconciled
             } else {
@@ -151,12 +155,15 @@ internal class DownloadTransferRunner(
                 }
                 if (existingChunks.isNotEmpty()) downloadDao.deleteChunks(downloadId)
                 DownloadPartStore.deletePartsDir(activeDir, downloadId)
+                chunkChecksums.clear()
                 partsDir.mkdirs()
                 DownloadPartStore.createInitialChunks(downloadId, totalBytes, partsCount)
             }
         }
+        // Clear checksums for any chunk that is no longer completed after disk reconciliation
+        chunks.filter { !it.completed }.forEach { chunkChecksums.remove(it.chunkIndex) }
         downloadDao.upsertChunks(chunks)
-        DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, chunks)
+        DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, chunks, chunkChecksums)
 
         val splitMutex = Mutex()
         val chunkState = LinkedHashMap<Int, DownloadChunkEntity>()
@@ -232,7 +239,7 @@ internal class DownloadTransferRunner(
                     runCatching {
                         val snap = snapshotChunksForDb()
                         downloadDao.upsertChunks(snap)
-                        DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, snap)
+                        DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, snap, chunkChecksums)
                     }.onFailure { err ->
                         Log.w("DownloadEngine", "Periodic chunk flush failed for $downloadId", err)
                     }
@@ -299,10 +306,12 @@ internal class DownloadTransferRunner(
                                                 completed = completedSet.contains(c.chunkIndex) || cur > e
                                             )
                                         }
+                                        chunkChecksums.remove(updatedParent.chunkIndex)
+                                        chunkChecksums.remove(stolen.chunkIndex)
                                         runCatching {
                                             withContext(NonCancellable) {
                                                 downloadDao.upsertChunks(listOf(updatedParent, stolen))
-                                                DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, fullSnapshot)
+                                                DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, fullSnapshot, chunkChecksums)
                                             }
                                         }.onFailure { err ->
                                             Log.w("DownloadEngine", "Failed to persist split chunks for $downloadId", err)
@@ -341,7 +350,11 @@ internal class DownloadTransferRunner(
                                     val finalEnd = endByteRef.get()
                                     val finalCursor = cursorRef.get()
                                     if (finalCursor > finalEnd) {
+                                        val completedSha = DownloadPartStore.computeFileSha256(partFile)
                                         completedSet.add(taskChunk.chunkIndex)
+                                        if (completedSha.isNotEmpty()) {
+                                            chunkChecksums[taskChunk.chunkIndex] = completedSha
+                                        }
                                         splitMutex.withLock {
                                             val updated = taskChunk.copy(
                                                 endByte = finalEnd,
@@ -360,7 +373,7 @@ internal class DownloadTransferRunner(
                                             }
                                             withContext(NonCancellable) {
                                                 downloadDao.upsertChunks(listOf(updated))
-                                                DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, fullSnapshot)
+                                                DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, fullSnapshot, chunkChecksums)
                                             }
                                         }
                                     }
@@ -379,7 +392,7 @@ internal class DownloadTransferRunner(
                 withContext(NonCancellable) {
                     val snap = snapshotChunksForDb()
                     downloadDao.upsertChunks(snap)
-                    DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, snap)
+                    DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, snap, chunkChecksums)
                 }
             }.onFailure { err ->
                 Log.w("DownloadEngine", "Final chunk flush failed for $downloadId", err)
@@ -387,9 +400,10 @@ internal class DownloadTransferRunner(
         }
 
         coroutineContext.ensureActive()
-        val finalChunks = DownloadPartStore.reconcileChunksWithDisk(partsDir, snapshotChunksForDb())
+        val finalChunks = DownloadPartStore.reconcileChunksWithDisk(partsDir, snapshotChunksForDb(), chunkChecksums)
+        finalChunks.filter { !it.completed }.forEach { chunkChecksums.remove(it.chunkIndex) }
         downloadDao.upsertChunks(finalChunks)
-        DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, finalChunks)
+        DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, finalChunks, chunkChecksums)
         val incomplete = finalChunks.filter { !it.completed }
         if (incomplete.isNotEmpty()) {
             throw IllegalStateException("Download incomplete (${incomplete.size} part(s) remaining). Tap Resume.")
@@ -410,6 +424,7 @@ internal class DownloadTransferRunner(
             chunks = finalChunks,
             totalBytes = totalBytes,
             destinationFile = assembledFile,
+            checksums = chunkChecksums,
             onProgress = { written, total ->
                 val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
                 progressTracker?.updateFinalizationProgress(
@@ -461,10 +476,21 @@ internal class DownloadTransferRunner(
         val onDiskStart = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else 0L
         val expectedInitialEnd = endByteRef.get()
         val expectedInitialLen = (expectedInitialEnd - chunk.startByte + 1L).coerceAtLeast(0L)
-        if (onDiskStart > expectedInitialLen) {
-            runCatching { RandomAccessFile(partFile, "rw").use { it.setLength(expectedInitialLen) } }
+        val clampedDiskLen = if (onDiskStart > expectedInitialLen) {
+            val truncatedOk = runCatching {
+                RandomAccessFile(partFile, "rw").use { it.setLength(expectedInitialLen) }
+            }.isSuccess
+            val afterLen = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else -1L
+            if (truncatedOk && afterLen == expectedInitialLen) {
+                expectedInitialLen
+            } else {
+                // Truncation failed — discard corrupt over-length file and restart chunk cleanly
+                runCatching { partFile.delete() }
+                0L
+            }
+        } else {
+            onDiskStart
         }
-        val clampedDiskLen = minOf(onDiskStart, expectedInitialLen)
         cursorRef.set(chunk.startByte + clampedDiskLen)
 
         while (true) {
@@ -523,31 +549,37 @@ internal class DownloadTransferRunner(
                             throw IllegalStateException("Server busy (HTTP ${resp.code})")
                         }
                         if (resp.code == 200) {
-                            if (useIfRange) {
-                                val respEtag = resp.header("ETag").orEmpty()
-                                if (DownloadHelpers.isStrongEtag(etag) && DownloadHelpers.isStrongEtag(respEtag) && etag.trim() != respEtag.trim()) {
-                                    throw IllegalStateException("File changed on server (ETag mismatch). Existing data preserved.")
-                                }
-                                if (!retriedWithoutIfRange) {
-                                    useIfRange = false
-                                    retriedWithoutIfRange = true
-                                    retryWithoutIfRangeNow = true
-                                    return@use
-                                }
+                            validateResumeValidators(
+                                expectedEtag = etag,
+                                expectedLastModified = lastModified,
+                                responseEtag = resp.header("ETag").orEmpty(),
+                                responseLastModified = resp.header("Last-Modified").orEmpty()
+                            )?.let { mismatch -> throw IllegalStateException(mismatch) }
+                            if (useIfRange && !retriedWithoutIfRange) {
+                                useIfRange = false
+                                retriedWithoutIfRange = true
+                                retryWithoutIfRangeNow = true
+                                return@use
                             }
                             throw RangeNotSupportedException()
                         }
                         if (resp.code == 206) {
-                            val cr = DownloadHelpers.parseContentRangeDetails(resp.header("Content-Range"))
-                            if (cr.start == null || cr.start != cursor) {
-                                throw IllegalStateException("Server returned invalid Content-Range ${resp.header("Content-Range")} (expected start $cursor)")
-                            }
-                            if (cr.end != null && cr.end < cr.start) {
-                                throw IllegalStateException("Server returned inverted Content-Range ${resp.header("Content-Range")}")
-                            }
-                            if (expectedTotalBytes > 0L && cr.total != null && cr.total != expectedTotalBytes) {
-                                throw IllegalStateException("File size changed on server (Content-Range total ${cr.total} != $expectedTotalBytes)")
-                            }
+                            // R8: enforce ETag / Last-Modified even when servers ignore If-Range on HTTP 206
+                            validateResumeValidators(
+                                expectedEtag = etag,
+                                expectedLastModified = lastModified,
+                                responseEtag = resp.header("ETag").orEmpty(),
+                                responseLastModified = resp.header("Last-Modified").orEmpty()
+                            )?.let { mismatch -> throw IllegalStateException(mismatch) }
+                            // R9: strict Content-Range bounds & declared Content-Length consistency check
+                            val bodyContentLen = resp.body?.contentLength() ?: -1L
+                            validatePartialContentRange(
+                                rawHeader = resp.header("Content-Range"),
+                                expectedStart = cursor,
+                                maxAllowedEnd = currentEnd,
+                                expectedTotalBytes = expectedTotalBytes,
+                                bodyContentLength = bodyContentLen
+                            )?.let { err -> throw IllegalStateException(err) }
                         } else if (!resp.isSuccessful) {
                             throw IllegalStateException("HTTP ${resp.code}")
                         } else {
@@ -624,8 +656,16 @@ internal class DownloadTransferRunner(
 
                 val targetLen = (endByteRef.get() - chunk.startByte + 1L).coerceAtLeast(0L)
                 if (partFile.exists() && partFile.length() > targetLen) {
-                    runCatching { RandomAccessFile(partFile, "rw").use { it.setLength(targetLen) } }
-                    cursorRef.set(chunk.startByte + targetLen)
+                    val truncatedOk = runCatching {
+                        RandomAccessFile(partFile, "rw").use { it.setLength(targetLen) }
+                    }.isSuccess
+                    val verifiedLen = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else -1L
+                    if (truncatedOk && verifiedLen == targetLen) {
+                        cursorRef.set(chunk.startByte + targetLen)
+                    } else {
+                        runCatching { partFile.delete() }
+                        cursorRef.set(chunk.startByte)
+                    }
                 }
 
                 if (retryWithoutIfRangeNow) {
@@ -648,8 +688,11 @@ internal class DownloadTransferRunner(
                     msg.contains("File not found") ||
                     msg.contains("File changed on server") ||
                     msg.contains("File size changed on server") ||
-                    msg.contains("invalid Content-Range") ||
-                    msg.contains("inverted Content-Range") ||
+                    msg.contains("invalid Content-Range", ignoreCase = true) ||
+                    msg.contains("Unexpected Content-Range", ignoreCase = true) ||
+                    msg.contains("Content-Range exceeds", ignoreCase = true) ||
+                    msg.contains("Content-Length mismatch", ignoreCase = true) ||
+                    msg.contains("inverted Content-Range", ignoreCase = true) ||
                     msg.contains("Range not satisfiable") ||
                     msg.contains("Server returned an HTML") ||
                     msg.contains("ENOSPC", ignoreCase = true) ||
@@ -749,10 +792,12 @@ internal class DownloadTransferRunner(
                         }
 
                         if (existingBytes > 0L && resp.code == 200) {
-                            val respEtag = resp.header("ETag").orEmpty()
-                            if (DownloadHelpers.isStrongEtag(etag) && DownloadHelpers.isStrongEtag(respEtag) && etag.trim() != respEtag.trim()) {
-                                throw IllegalStateException("File changed on server (ETag mismatch). Existing ${existingBytes / 1024} KB preserved — tap Redownload.")
-                            }
+                            validateResumeValidators(
+                                expectedEtag = etag,
+                                expectedLastModified = lastModified,
+                                responseEtag = resp.header("ETag").orEmpty(),
+                                responseLastModified = resp.header("Last-Modified").orEmpty()
+                            )?.let { mismatch -> throw IllegalStateException(mismatch) }
                             if (useIfRange && !retriedWithoutIfRange) {
                                 useIfRange = false
                                 retriedWithoutIfRange = true
@@ -768,15 +813,22 @@ internal class DownloadTransferRunner(
                             DownloadHelpers.ContentRangeHeader(null, null, null)
                         }
                         if (resp.code == 206 && existingBytes > 0L) {
-                            if (contentRange.start == null || contentRange.start != existingBytes) {
-                                throw IllegalStateException("Unexpected Content-Range ${resp.header("Content-Range")} (expected start $existingBytes). Existing data preserved.")
-                            }
-                            if (contentRange.end != null && contentRange.end < contentRange.start) {
-                                throw IllegalStateException("Inverted Content-Range ${resp.header("Content-Range")}. Existing data preserved.")
-                            }
-                            if (knownTotal > 0L && contentRange.total != null && contentRange.total != knownTotal) {
-                                throw IllegalStateException("File size changed on server (Content-Range total ${contentRange.total} != $knownTotal). Existing data preserved.")
-                            }
+                            // R8: verify ETag / Last-Modified before appending to existing partial file
+                            validateResumeValidators(
+                                expectedEtag = etag,
+                                expectedLastModified = lastModified,
+                                responseEtag = resp.header("ETag").orEmpty(),
+                                responseLastModified = resp.header("Last-Modified").orEmpty()
+                            )?.let { mismatch -> throw IllegalStateException(mismatch) }
+                            // R9: strict Content-Range + Content-Length check on single-stream resume
+                            val bodyContentLen = resp.body?.contentLength() ?: -1L
+                            validatePartialContentRange(
+                                rawHeader = resp.header("Content-Range"),
+                                expectedStart = existingBytes,
+                                maxAllowedEnd = if (knownTotal > 0L) knownTotal - 1L else null,
+                                expectedTotalBytes = knownTotal,
+                                bodyContentLength = bodyContentLen
+                            )?.let { err -> throw IllegalStateException(err) }
                         }
 
                         val isResumingAppend = (resp.code == 206 && existingBytes > 0L)
@@ -907,6 +959,9 @@ internal class DownloadTransferRunner(
                     msg.contains("HTTP 200 instead of 206") ||
                     msg.contains("Server does not support resume") ||
                     msg.contains("Unexpected Content-Range") ||
+                    msg.contains("Invalid Content-Range") ||
+                    msg.contains("Content-Range exceeds") ||
+                    msg.contains("Content-Length mismatch") ||
                     msg.contains("Inverted Content-Range") ||
                     msg.contains("HTTP 416") ||
                     msg.contains("Server returned an HTML") ||
@@ -916,6 +971,78 @@ internal class DownloadTransferRunner(
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
                 delay(retryDelayMs ?: MediaMergeCoordinator.computeRetryBackoffMs(attempt = attempt, baseMs = 600L, maxMs = 4_000L))
             }
+        }
+    }
+
+    companion object {
+        /**
+         * Validates ETag (strong) and Last-Modified (when neither side provides a strong ETag)
+         * against saved resume validators. Returns an error message on mismatch, or null if safe.
+         */
+        fun validateResumeValidators(
+            expectedEtag: String,
+            expectedLastModified: String,
+            responseEtag: String,
+            responseLastModified: String
+        ): String? {
+            val expStrong = DownloadHelpers.isStrongEtag(expectedEtag)
+            val respStrong = DownloadHelpers.isStrongEtag(responseEtag)
+            if (expStrong && respStrong && expectedEtag.trim() != responseEtag.trim()) {
+                return "File changed on server (ETag mismatch). Existing data preserved — tap Redownload to restart."
+            }
+            if ((!expStrong || !respStrong) &&
+                expectedLastModified.isNotBlank() &&
+                responseLastModified.isNotBlank() &&
+                !expectedLastModified.trim().equals(responseLastModified.trim(), ignoreCase = true)
+            ) {
+                return "File changed on server (Last-Modified mismatch). Existing data preserved — tap Redownload to restart."
+            }
+            return null
+        }
+
+        /**
+         * Validates HTTP 206 Content-Range completeness, bounds, expected total length, and
+         * declared body Content-Length consistency. Returns an error message on invalid header,
+         * or null if safe to write.
+         */
+        fun validatePartialContentRange(
+            rawHeader: String?,
+            expectedStart: Long,
+            maxAllowedEnd: Long?,
+            expectedTotalBytes: Long,
+            bodyContentLength: Long
+        ): String? {
+            if (rawHeader.isNullOrBlank()) {
+                return "Invalid Content-Range (missing header on HTTP 206). Existing data preserved."
+            }
+            val cr = DownloadHelpers.parseContentRangeDetails(rawHeader)
+            if (cr.start == null || cr.end == null) {
+                return "Invalid Content-Range $rawHeader (incomplete bounds). Existing data preserved."
+            }
+            if (cr.start != expectedStart) {
+                return "Unexpected Content-Range $rawHeader (expected start $expectedStart). Existing data preserved."
+            }
+            if (cr.end < cr.start) {
+                return "Inverted Content-Range $rawHeader. Existing data preserved."
+            }
+            if (expectedTotalBytes > 0L) {
+                if (cr.total != null && cr.total != expectedTotalBytes) {
+                    return "File size changed on server (Content-Range total ${cr.total} != $expectedTotalBytes). Existing data preserved."
+                }
+                if (cr.end >= expectedTotalBytes) {
+                    return "Content-Range exceeds expected file size ($rawHeader, total=$expectedTotalBytes). Existing data preserved."
+                }
+            } else if (cr.total != null && cr.end >= cr.total) {
+                return "Content-Range exceeds declared total ($rawHeader). Existing data preserved."
+            }
+            if (maxAllowedEnd != null && maxAllowedEnd >= expectedStart && cr.end > maxAllowedEnd) {
+                return "Content-Range exceeds requested chunk end ($rawHeader > $maxAllowedEnd). Existing data preserved."
+            }
+            val declaredRangeLen = cr.end - cr.start + 1L
+            if (bodyContentLength > 0L && bodyContentLength != declaredRangeLen) {
+                return "Content-Length mismatch on HTTP 206 (body=$bodyContentLength != range=$declaredRangeLen). Existing data preserved."
+            }
+            return null
         }
     }
 }

@@ -6,6 +6,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -23,12 +26,18 @@ object DownloadPartStore {
     /** Minimum remaining bytes in a part before another idle worker may split it in half. */
     const val MIN_SPLIT_REMAINING_BYTES: Long = 1024L * 1024L // 1 MB
 
-    /** Absolute ceiling on total parts (including dynamically split parts) per download. */
-    const val MAX_TOTAL_PARTS: Int = 32
+    /** Adaptive profile caps so downloads never automatically saturate sockets or RAM. */
+    const val BALANCED_MAX_PARTS: Int = 4
+    const val PERFORMANCE_MAX_PARTS: Int = 8
+    const val ADVANCED_MAX_PARTS: Int = 16
+
+    /** Default hard ceiling on total parts (including dynamically split parts) per download. */
+    const val MAX_TOTAL_PARTS: Int = ADVANCED_MAX_PARTS
 
     /** Durable sidecar manifest inside each download's parts directory for self-healing resume. */
     const val MANIFEST_FILE_NAME: String = "parts.json"
     private const val MANIFEST_TEMP_FILE_NAME: String = "parts.json.tmp"
+    private const val MANIFEST_VERSION: Int = 2
 
     fun partsDirFor(activeDir: File, downloadId: String): File =
         File(File(activeDir, "parts"), downloadId)
@@ -66,7 +75,7 @@ object DownloadPartStore {
 
     /**
      * Adaptively chooses an optimal connection count based on file size and user-configured max,
-     * avoiding wasted sockets on small files while scaling up to 32 for large transfers.
+     * keeping socket usage conservative on mobile devices (max 16).
      */
     fun computeAdaptivePartCount(
         totalBytes: Long,
@@ -78,23 +87,23 @@ object DownloadPartStore {
         val sizeTierMax = when {
             totalBytes <= 256L * 1024L -> 1
             totalBytes <= 2L * 1024L * 1024L -> 2
-            totalBytes <= 8L * 1024L * 1024L -> 4
-            totalBytes <= 24L * 1024L * 1024L -> 8
-            totalBytes <= 64L * 1024L * 1024L -> 16
-            else -> MAX_TOTAL_PARTS
+            totalBytes <= 8L * 1024L * 1024L -> BALANCED_MAX_PARTS
+            totalBytes <= 64L * 1024L * 1024L -> PERFORMANCE_MAX_PARTS
+            else -> ADVANCED_MAX_PARTS
         }
         val byMinSlice = (totalBytes / minPartSizeBytes.coerceAtLeast(1L)).toInt().coerceAtLeast(1)
         return minOf(maxAllowed, sizeTierMax, byMinSlice).coerceAtLeast(1)
     }
 
     /**
-     * Checks that every segment file exists, matches its expected length, and covers [0, totalBytes - 1]
-     * with zero gaps or overlaps.
+     * Checks that every segment file exists, matches its expected length and optional SHA-256
+     * checksum, and covers [0, totalBytes - 1] with zero gaps, overlaps, or duplicate indexes.
      */
     fun validatePartsForAssembly(
         partsDir: File,
         chunks: List<DownloadChunkEntity>,
-        totalBytes: Long
+        totalBytes: Long,
+        checksums: Map<Int, String> = emptyMap()
     ): Boolean {
         val sorted = chunks.sortedBy { it.startByte }
         if (!isValidPartition(sorted, totalBytes)) return false
@@ -103,20 +112,38 @@ object DownloadPartStore {
             if (!f.exists() || f.length() != expectedLength(chunk)) {
                 return false
             }
+            val expectedSha = checksums[chunk.chunkIndex]?.trim().orEmpty()
+            if (expectedSha.isNotEmpty()) {
+                val actualSha = computeFileSha256(f)
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    return false
+                }
+            }
         }
         return true
     }
 
     /**
      * Verifies whether a saved list of chunks forms a gap-free, non-overlapping partition
-     * of [0, totalBytes - 1].
+     * of [0, totalBytes - 1] with unique non-negative chunk indexes and physical filenames.
      */
-    fun isValidPartition(chunks: List<DownloadChunkEntity>, totalBytes: Long): Boolean {
+    fun isValidPartition(
+        chunks: List<DownloadChunkEntity>,
+        totalBytes: Long,
+        expectedChunkCount: Int? = null
+    ): Boolean {
         if (chunks.isEmpty() || totalBytes <= 0L) return false
+        if (expectedChunkCount != null && chunks.size != expectedChunkCount) return false
+        val seenIndexes = HashSet<Int>(chunks.size)
+        val seenNames = HashSet<String>(chunks.size)
         val sorted = chunks.sortedBy { it.startByte }
         var expectedStart = 0L
         for (c in sorted) {
-            if (c.startByte != expectedStart) return false
+            if (c.chunkIndex < 0) return false
+            if (!seenIndexes.add(c.chunkIndex)) return false
+            val physicalName = "part_%03d.bin".format(c.chunkIndex)
+            if (!seenNames.add(physicalName)) return false
+            if (c.startByte < 0L || c.startByte != expectedStart) return false
             if (c.endByte < c.startByte) return false
             expectedStart = c.endByte + 1L
         }
@@ -126,12 +153,15 @@ object DownloadPartStore {
     /**
      * Reconciles database chunk metadata against actual bytes flushed on disk.
      * - If a part file is shorter or missing, cursor rolls back to actual disk size.
-     * - If a part file exceeds its range length, it is safely truncated to exact range length.
+     * - If a part file exceeds its range length, it is truncated and the resulting length is verified;
+     *   if truncation fails, the part is invalidated so it is re-downloaded safely.
+     * - If a completed part has a recorded SHA-256 checksum that fails verification, it is reset.
      * - Removes orphaned part files not referenced by any active chunk record.
      */
     fun reconcileChunksWithDisk(
         partsDir: File,
-        chunks: List<DownloadChunkEntity>
+        chunks: List<DownloadChunkEntity>,
+        checksums: Map<Int, String> = emptyMap()
     ): List<DownloadChunkEntity> {
         if (!partsDir.exists()) partsDir.mkdirs()
         val validFileNames = chunks.map { "part_%03d.bin".format(it.chunkIndex) }.toSet()
@@ -149,15 +179,52 @@ object DownloadPartStore {
             val file = partFileInDir(partsDir, chunk.chunkIndex)
             var actualLen = if (file.exists()) file.length().coerceAtLeast(0L) else 0L
             if (actualLen > expLen) {
-                runCatching {
+                val truncatedOk = runCatching {
                     RandomAccessFile(file, "rw").use { raf -> raf.setLength(expLen) }
+                }.isSuccess
+                val verifiedLen = if (file.exists()) file.length().coerceAtLeast(0L) else -1L
+                actualLen = if (truncatedOk && verifiedLen == expLen) {
+                    expLen
+                } else {
+                    // Truncation failed — never record a fabricated length; force re-download.
+                    runCatching { file.delete() }
+                    0L
                 }
-                actualLen = expLen
+            }
+            var completed = actualLen >= expLen && expLen > 0L
+            if (completed) {
+                val expectedSha = checksums[chunk.chunkIndex]?.trim().orEmpty()
+                if (expectedSha.isNotEmpty()) {
+                    val actualSha = computeFileSha256(file)
+                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                        runCatching { file.delete() }
+                        actualLen = 0L
+                        completed = false
+                    }
+                }
             }
             val reconciledCursor = chunk.startByte + actualLen
-            val completed = actualLen >= expLen && expLen > 0L
             chunk.copy(currentByte = reconciledCursor, completed = completed)
         }
+    }
+
+    /**
+     * Computes SHA-256 hex digest of a file on disk, or empty string on error.
+     */
+    fun computeFileSha256(file: File): String {
+        if (!file.exists() || !file.isFile) return ""
+        return runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            FileInputStream(file).use { fis ->
+                while (true) {
+                    val r = fis.read(buf)
+                    if (r <= 0) break
+                    md.update(buf, 0, r)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) }
+        }.getOrDefault("")
     }
 
     /**
@@ -230,11 +297,13 @@ object DownloadPartStore {
         chunks: List<DownloadChunkEntity>,
         totalBytes: Long,
         destinationFile: File,
+        checksums: Map<Int, String> = emptyMap(),
+        expectedOutputChecksum: String = "",
         onProgress: ((writtenBytes: Long, totalBytes: Long) -> Unit)? = null,
         isCancelled: () -> Boolean = { false }
     ): Boolean {
         val sorted = chunks.sortedBy { it.startByte }
-        if (!validatePartsForAssembly(partsDir, sorted, totalBytes)) return false
+        if (!validatePartsForAssembly(partsDir, sorted, totalBytes, checksums)) return false
 
         val tmpOutput = File(destinationFile.parentFile, "${destinationFile.name}.assembling")
         if (tmpOutput.exists()) tmpOutput.delete()
@@ -279,6 +348,13 @@ object DownloadPartStore {
             if (isCancelled() || writtenTotal != totalBytes || tmpOutput.length() != totalBytes) {
                 tmpOutput.delete()
                 return false
+            }
+            if (expectedOutputChecksum.isNotBlank()) {
+                val actualSha = computeFileSha256(tmpOutput)
+                if (!actualSha.equals(expectedOutputChecksum.trim(), ignoreCase = true)) {
+                    tmpOutput.delete()
+                    return false
+                }
             }
             if (!StreamContainerMuxer.replaceFileSafely(tmpOutput, destinationFile)) {
                 runCatching { tmpOutput.delete() }
@@ -347,79 +423,154 @@ object DownloadPartStore {
         return contiguousBytes
     }
 
+    /**
+     * Crash-safe manifest writer:
+     * 1. Writes JSON v2 (including optional per-part SHA-256 checksums) to a temp file.
+     * 2. Flushes and fsyncs the temp file descriptor.
+     * 3. Parses and validates the written temp manifest before touching the existing manifest.
+     * 4. Replaces the existing manifest atomically (never deleting the old valid manifest first).
+     */
     fun saveManifest(
         partsDir: File,
         downloadId: String,
         totalBytes: Long,
-        chunks: List<DownloadChunkEntity>
+        chunks: List<DownloadChunkEntity>,
+        checksums: Map<Int, String> = emptyMap()
     ): Boolean = runCatching {
         if (totalBytes <= 0L || !isValidPartition(chunks, totalBytes)) return@runCatching false
         if (!partsDir.exists()) partsDir.mkdirs()
+        val sorted = chunks.sortedBy { it.startByte }
         val array = JSONArray()
-        chunks.sortedBy { it.startByte }.forEach { c ->
-            array.put(
-                JSONObject()
-                    .put("chunkIndex", c.chunkIndex)
-                    .put("startByte", c.startByte)
-                    .put("endByte", c.endByte)
-                    .put("currentByte", c.currentByte)
-                    .put("completed", c.completed)
-                    .put("retryCount", c.retryCount)
-            )
+        sorted.forEach { c ->
+            val obj = JSONObject()
+                .put("chunkIndex", c.chunkIndex)
+                .put("startByte", c.startByte)
+                .put("endByte", c.endByte)
+                .put("currentByte", c.currentByte)
+                .put("completed", c.completed)
+                .put("retryCount", c.retryCount)
+            val sha = checksums[c.chunkIndex]?.trim().orEmpty()
+            if (sha.isNotEmpty()) {
+                obj.put("sha256", sha)
+            }
+            array.put(obj)
         }
-        val payload = JSONObject()
-            .put("version", 1)
+        val payloadBytes = JSONObject()
+            .put("version", MANIFEST_VERSION)
             .put("downloadId", downloadId)
             .put("totalBytes", totalBytes)
+            .put("chunkCount", sorted.size)
             .put("chunks", array)
             .toString()
+            .toByteArray(Charsets.UTF_8)
 
         val tmpFile = File(partsDir, MANIFEST_TEMP_FILE_NAME)
         val manifestFile = File(partsDir, MANIFEST_FILE_NAME)
-        tmpFile.writeText(payload, Charsets.UTF_8)
-        if (!tmpFile.renameTo(manifestFile)) {
-            if (manifestFile.exists()) manifestFile.delete()
-            tmpFile.copyTo(manifestFile, overwrite = true)
-            tmpFile.delete()
+
+        FileOutputStream(tmpFile, false).use { fos ->
+            fos.write(payloadBytes)
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+
+        // Validate temp manifest before replacing the old valid manifest
+        val verified = parseManifestFile(tmpFile, downloadId, totalBytes) != null
+        if (!verified) {
+            runCatching { tmpFile.delete() }
+            return@runCatching false
+        }
+
+        val movedAtomically = runCatching {
+            Files.move(
+                tmpFile.toPath(),
+                manifestFile.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING
+            )
+            true
+        }.getOrElse {
+            runCatching {
+                Files.move(
+                    tmpFile.toPath(),
+                    manifestFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+                true
+            }.getOrDefault(false)
+        }
+        if (!movedAtomically) {
+            // Leave existing manifest untouched if rename/move failed
+            runCatching { tmpFile.delete() }
+            return@runCatching false
         }
         manifestFile.exists() && manifestFile.length() > 0L
     }.getOrDefault(false)
 
-    fun loadManifest(
-        partsDir: File,
+    data class LoadedManifest(
+        val chunks: List<DownloadChunkEntity>,
+        val checksums: Map<Int, String>
+    )
+
+    private fun parseManifestFile(
+        manifestFile: File,
         expectedDownloadId: String,
         expectedTotalBytes: Long
-    ): List<DownloadChunkEntity>? = runCatching {
-        val manifestFile = File(partsDir, MANIFEST_FILE_NAME)
+    ): LoadedManifest? = runCatching {
         if (!manifestFile.exists() || !manifestFile.isFile) return@runCatching null
         val root = JSONObject(manifestFile.readText(Charsets.UTF_8))
+        val version = root.optInt("version", 1)
+        if (version != 1 && version != MANIFEST_VERSION) return@runCatching null
         val id = root.optString("downloadId")
         val total = root.optLong("totalBytes", -1L)
         if (id != expectedDownloadId || total <= 0L || (expectedTotalBytes > 0L && total != expectedTotalBytes)) {
             return@runCatching null
         }
         val arr = root.optJSONArray("chunks") ?: return@runCatching null
+        val declaredCount = if (root.has("chunkCount")) root.optInt("chunkCount", -1) else null
+        val checksums = HashMap<Int, String>()
         val loaded = buildList {
             for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
+                val obj = arr.optJSONObject(i) ?: return@runCatching null
+                val idx = obj.optInt("chunkIndex", -1)
+                val start = obj.optLong("startByte", -1L)
+                val end = obj.optLong("endByte", -1L)
+                val current = obj.optLong("currentByte", 0L)
+                val completed = obj.optBoolean("completed", false)
+                val retry = obj.optInt("retryCount", 0)
                 add(
                     DownloadChunkEntity(
                         downloadId = expectedDownloadId,
-                        chunkIndex = obj.optInt("chunkIndex", -1),
-                        startByte = obj.optLong("startByte", -1L),
-                        endByte = obj.optLong("endByte", -1L),
-                        currentByte = obj.optLong("currentByte", 0L),
-                        completed = obj.optBoolean("completed", false),
-                        retryCount = obj.optInt("retryCount", 0)
+                        chunkIndex = idx,
+                        startByte = start,
+                        endByte = end,
+                        currentByte = current,
+                        completed = completed,
+                        retryCount = retry
                     )
                 )
+                val sha = obj.optString("sha256", "").trim()
+                if (sha.isNotEmpty()) checksums[idx] = sha
             }
         }
-        if (loaded.any { it.chunkIndex < 0 } || !isValidPartition(loaded, total)) {
+        if (!isValidPartition(loaded, total, expectedChunkCount = declaredCount)) {
             return@runCatching null
         }
-        loaded
+        LoadedManifest(chunks = loaded, checksums = checksums)
     }.getOrNull()
+
+    fun loadManifest(
+        partsDir: File,
+        expectedDownloadId: String,
+        expectedTotalBytes: Long
+    ): List<DownloadChunkEntity>? =
+        parseManifestFile(File(partsDir, MANIFEST_FILE_NAME), expectedDownloadId, expectedTotalBytes)?.chunks
+
+    fun loadManifestWithChecksums(
+        partsDir: File,
+        expectedDownloadId: String,
+        expectedTotalBytes: Long
+    ): LoadedManifest? =
+        parseManifestFile(File(partsDir, MANIFEST_FILE_NAME), expectedDownloadId, expectedTotalBytes)
 
     fun deletePartsDir(activeDir: File, downloadId: String) {
         runCatching { partsDirFor(activeDir, downloadId).deleteRecursively() }

@@ -7,11 +7,16 @@ import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.SettingsRepository
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Handles post-download finalization: optional FFmpeg container remuxing/conversion,
- * media plausibility & SHA-256 verification, MediaStore export (or app-private fallback),
- * DB completion commit, temp cleanup, and completion notification.
+ * media plausibility & SHA-256 verification, MediaStore export (or verified app-private fallback),
+ * idempotent DB completion commit, deferred temp/source cleanup, and completion notification.
  */
 internal class DownloadFinalizer(
     private val context: Context,
@@ -22,10 +27,41 @@ internal class DownloadFinalizer(
     private val activeDirProvider: () -> File,
     private val onDownloadFinished: (id: String) -> Unit
 ) {
+    private val finalizeLocks = ConcurrentHashMap<String, Mutex>()
+
+    private fun lockFor(id: String): Mutex = finalizeLocks.getOrPut(id) { Mutex() }
+
     suspend fun finalizeCompletedFile(item: DownloadEntity, sourcePartFile: File) {
+        lockFor(item.id).withLock {
+            try {
+                finalizeCompletedFileLocked(item, sourcePartFile)
+            } finally {
+                finalizeLocks.remove(item.id)
+            }
+        }
+    }
+
+    private suspend fun finalizeCompletedFileLocked(item: DownloadEntity, sourcePartFile: File) {
         val activeDir = activeDirProvider()
         val settings = settingsRepository.getCurrent()
         val latestDb = downloadDao.getById(item.id)
+
+        // R18: Idempotency guard — never duplicate files or double-count stats if already FINISHED
+        if (latestDb != null && latestDb.status == DownloadStatus.FINISHED) {
+            val existingLocalOk = latestDb.localPath.isNotBlank() && File(latestDb.localPath).let { f ->
+                f.exists() && f.isFile && f.canRead() && f.length() > 0L &&
+                    (latestDb.totalBytes <= 0L || f.length() == latestDb.totalBytes)
+            }
+            val existingUriOk = latestDb.contentUri.startsWith("content://") &&
+                mediaStore.verifyExportedUri(latestDb.contentUri, latestDb.totalBytes)
+            if (existingLocalOk || existingUriOk) {
+                progressTracker.clearItem(item.id)
+                downloadDao.deleteChunks(item.id)
+                DownloadPartStore.deletePartsDir(activeDir, item.id)
+                return
+            }
+        }
+
         var effectiveItem = if (latestDb != null) {
             item.copy(
                 outputContainer = latestDb.outputContainer,
@@ -35,6 +71,7 @@ internal class DownloadFinalizer(
             item
         }
         var effectiveSource = sourcePartFile
+        var remuxedTempFile: File? = null
 
         val desiredExt = FfmpegMediaEngine.normalizeOutputContainer(effectiveItem.outputContainer)
         val currentExt = effectiveItem.fileName.substringAfterLast('.', "").lowercase()
@@ -76,17 +113,21 @@ internal class DownloadFinalizer(
             if (remuxResult.success && remuxedFile.exists() && remuxedFile.length() > 0L) {
                 val baseName = item.fileName.substringBeforeLast('.')
                 val nextName = if (baseName.isNotBlank()) "$baseName.$desiredExt" else "${item.fileName}.$desiredExt"
-                effectiveItem = item.copy(
+                effectiveItem = effectiveItem.copy(
                     fileName = nextName,
                     mimeType = remuxResult.mimeType,
                     outputContainer = desiredExt
                 )
                 effectiveSource = remuxedFile
-                runCatching { sourcePartFile.delete() }
+                remuxedTempFile = remuxedFile
+                // R16: Keep sourcePartFile intact until final destination is verified & DB is committed!
             }
         }
 
         val finalSize = effectiveSource.length()
+        if (!effectiveSource.exists() || finalSize <= 0L) {
+            throw IllegalStateException("Completed source file is missing or empty.")
+        }
         progressTracker.updateFinalizationProgress(
             downloadId = item.id,
             stage = TransferStage.VERIFYING,
@@ -98,12 +139,13 @@ internal class DownloadFinalizer(
         if (!StreamContainerMuxer.isPlausibleMediaOutput(effectiveSource, effectiveItem.fileName)) {
             throw IllegalStateException("Downloaded file appears invalid or is an HTML error page instead of media.")
         }
+        val sourceSha256 = DownloadHelpers.computeSha256(effectiveSource)
         if (effectiveItem.expectedChecksum.isNotBlank()) {
-            val actualSha = DownloadHelpers.computeSha256(effectiveSource)
-            if (!actualSha.equals(effectiveItem.expectedChecksum.trim(), ignoreCase = true)) {
+            if (!sourceSha256.equals(effectiveItem.expectedChecksum.trim(), ignoreCase = true)) {
                 throw IllegalStateException("Checksum verification failed. Part files preserved — tap Resume to verify.")
             }
         }
+
         progressTracker.updateFinalizationProgress(
             downloadId = item.id,
             stage = TransferStage.SAVING,
@@ -120,19 +162,20 @@ internal class DownloadFinalizer(
         var finalLocalPath = ""
         var exportedContentUri = ""
         var savedName = effectiveItem.fileName
+        var movedSourceDirectly = false
 
         var mediaStoreFallbackNote = ""
         if (!effectiveItem.hiddenFile && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val exported = mediaStore.exportToMediaStoreDownloads(
-                effectiveSource,
-                effectiveItem.fileName,
-                effectiveItem.mimeType,
-                categorizedFolder
+                srcFile = effectiveSource,
+                fileName = effectiveItem.fileName,
+                mimeType = effectiveItem.mimeType,
+                saveFolder = categorizedFolder,
+                expectedSha256 = sourceSha256
             )
             if (exported != null) {
                 exportedContentUri = exported.first
                 savedName = exported.second
-                effectiveSource.delete()
             } else {
                 mediaStoreFallbackNote = "Saved in app-private storage (public Downloads export unavailable)"
             }
@@ -141,18 +184,22 @@ internal class DownloadFinalizer(
         if (exportedContentUri.isBlank()) {
             val destDir = mediaStore.resolveLocalDirForFolder(categorizedFolder, effectiveItem.hiddenFile)
             val finalAppFile = mediaStore.uniqueFile(destDir, effectiveItem.fileName)
-            if (!effectiveSource.renameTo(finalAppFile)) {
-                effectiveSource.inputStream().use { input ->
-                    finalAppFile.outputStream().use { output ->
-                        input.copyTo(output, bufferSize = 65536)
-                    }
-                }
-                effectiveSource.delete()
+            val verifiedOk = moveOrCopyVerified(
+                sourceFile = effectiveSource,
+                destFile = finalAppFile,
+                expectedSize = finalSize,
+                expectedSha256 = sourceSha256
+            )
+            if (!verifiedOk) {
+                throw IllegalStateException("Failed to verify saved file integrity. Source file preserved — tap Resume to retry.")
             }
+            // Note if renameTo relocated effectiveSource directly so we don't report missing later
+            movedSourceDirectly = !effectiveSource.exists()
             finalLocalPath = finalAppFile.absolutePath
             savedName = finalAppFile.name
         }
 
+        // R16: Commit DB FINISHED BEFORE deleting source/temp working files
         downloadDao.upsert(
             effectiveItem.copy(
                 fileName = savedName,
@@ -168,6 +215,27 @@ internal class DownloadFinalizer(
         )
         downloadDao.deleteChunks(effectiveItem.id)
         DownloadPartStore.deletePartsDir(activeDir, effectiveItem.id)
+
+        // Delete temp/source files only after final destination verification and DB commit
+        remuxedTempFile?.let { tmp ->
+            if (tmp.exists() && tmp.absolutePath != finalLocalPath) {
+                runCatching { tmp.delete() }
+            }
+        }
+        if (!movedSourceDirectly &&
+            sourcePartFile.exists() &&
+            sourcePartFile.absolutePath != finalLocalPath
+        ) {
+            runCatching { sourcePartFile.delete() }
+        }
+        if (!movedSourceDirectly &&
+            effectiveSource.exists() &&
+            effectiveSource.absolutePath != finalLocalPath &&
+            effectiveSource.absolutePath != sourcePartFile.absolutePath
+        ) {
+            runCatching { effectiveSource.delete() }
+        }
+
         progressTracker.clearItem(effectiveItem.id)
         onDownloadFinished(effectiveItem.id)
 
@@ -178,6 +246,65 @@ internal class DownloadFinalizer(
             )
         }
         DownloadForegroundService.notifyCompletion(context, savedName, settingsRepository.getCurrent())
+    }
+
+    /**
+     * R17: Safely moves or copies [sourceFile] to [destFile].
+     * On copy fallback, writes into a temp file first, fsyncs, verifies exact size, readability,
+     * and SHA-256 against [expectedSha256], then atomically replaces [destFile].
+     * Preserves [sourceFile] untouched if any verification step fails.
+     */
+    internal fun moveOrCopyVerified(
+        sourceFile: File,
+        destFile: File,
+        expectedSize: Long,
+        expectedSha256: String
+    ): Boolean {
+        val parent = destFile.parentFile ?: return false
+        if (!parent.exists() && !parent.mkdirs()) return false
+
+        // Prefer atomic rename on same filesystem when possible
+        if (sourceFile.renameTo(destFile)) {
+            val ok = destFile.exists() &&
+                destFile.isFile &&
+                destFile.canRead() &&
+                destFile.length() == expectedSize
+            if (ok) return true
+            // Attempt rollback if rename produced unexpected state
+            runCatching { destFile.renameTo(sourceFile) }
+            return false
+        }
+
+        val tmpDest = File(parent, ".${destFile.name}.udmtmp")
+        if (tmpDest.exists()) runCatching { tmpDest.delete() }
+        return try {
+            FileInputStream(sourceFile).use { input ->
+                FileOutputStream(tmpDest, false).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                    output.flush()
+                    runCatching { output.fd.sync() }
+                }
+            }
+            if (!tmpDest.exists() || !tmpDest.canRead() || tmpDest.length() != expectedSize) {
+                runCatching { tmpDest.delete() }
+                return false
+            }
+            if (expectedSha256.isNotBlank()) {
+                val actualSha = DownloadHelpers.computeSha256(tmpDest)
+                if (!actualSha.equals(expectedSha256.trim(), ignoreCase = true)) {
+                    runCatching { tmpDest.delete() }
+                    return false
+                }
+            }
+            if (!StreamContainerMuxer.replaceFileSafely(tmpDest, destFile)) {
+                runCatching { tmpDest.delete() }
+                return false
+            }
+            destFile.exists() && destFile.isFile && destFile.canRead() && destFile.length() == expectedSize
+        } catch (_: Exception) {
+            runCatching { tmpDest.delete() }
+            false
+        }
     }
 
     private companion object {

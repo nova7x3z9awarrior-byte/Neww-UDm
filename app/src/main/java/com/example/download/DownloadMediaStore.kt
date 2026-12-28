@@ -31,9 +31,12 @@ internal class DownloadMediaStore(
         srcFile: File,
         fileName: String,
         mimeType: String,
-        saveFolder: String
+        saveFolder: String,
+        expectedSha256: String = ""
     ): Pair<String, String>? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val expectedSize = srcFile.length()
+        if (!srcFile.exists() || expectedSize <= 0L) return null
         val resolver = context.contentResolver
         val subFolder = DownloadHelpers.toMediaStoreRelativeSubfolder(saveFolder)
         val values = ContentValues().apply {
@@ -55,6 +58,10 @@ internal class DownloadMediaStore(
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
 
+            if (!verifyExportedUri(uri.toString(), expectedSize, expectedSha256)) {
+                throw IOException("MediaStore export verification failed (size/readability/checksum)")
+            }
+
             val actualName = resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getString(0) else null
             } ?: fileName
@@ -63,6 +70,48 @@ internal class DownloadMediaStore(
             runCatching { resolver.delete(uri, null, null) }
             null
         }
+    }
+
+    fun verifyExportedUri(
+        contentUri: String,
+        expectedSize: Long,
+        expectedSha256: String = ""
+    ): Boolean {
+        if (!contentUri.startsWith("content://")) return false
+        return runCatching {
+            val uri = Uri.parse(contentUri)
+            val resolver = context.contentResolver
+            val reportedSize = resolver.query(uri, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getLong(0) else -1L
+            } ?: -1L
+            if (expectedSize > 0L && reportedSize > 0L && reportedSize != expectedSize) {
+                return@runCatching false
+            }
+            if (expectedSha256.isNotBlank()) {
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                var totalRead = 0L
+                val buf = ByteArray(64 * 1024)
+                val stream = resolver.openInputStream(uri) ?: return@runCatching false
+                stream.use { input ->
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        md.update(buf, 0, r)
+                        totalRead += r
+                    }
+                }
+                if (expectedSize > 0L && totalRead != expectedSize) return@runCatching false
+                val actualSha = md.digest().joinToString("") { "%02x".format(it) }
+                actualSha.equals(expectedSha256.trim(), ignoreCase = true)
+            } else {
+                val stream = resolver.openInputStream(uri) ?: return@runCatching false
+                stream.use { input ->
+                    val probe = ByteArray(1)
+                    val firstRead = input.read(probe)
+                    firstRead > 0 || expectedSize == 0L
+                }
+            }
+        }.getOrDefault(false)
     }
 
     fun findMediaStoreFileSize(fileName: String, saveFolder: String): Long {

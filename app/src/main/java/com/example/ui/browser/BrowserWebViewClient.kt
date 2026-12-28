@@ -143,42 +143,6 @@ internal fun createUdmWebViewClient(
             viewModel.adBlockEngine.isCompatProtectedUrl(url) ||
             viewModel.adBlockEngine.isSearchEngineHost(url)
 
-    private fun isDeviceOffline(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val network = cm.activeNetwork ?: return true
-        val caps = cm.getNetworkCapabilities(network) ?: return true
-        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    }
-
-    private fun classifyWebError(url: String, errorCode: Int, description: String): BrowserPageError {
-        val offline = isDeviceOffline()
-        return when {
-            offline -> BrowserPageError.NoInternet(url = url, errorCode = errorCode)
-            errorCode == ERROR_FAILED_SSL_HANDSHAKE -> BrowserPageError.SslCertificateError(
-                url = url,
-                primaryError = SslError.SSL_INVALID,
-                reason = "Secure TLS/SSL handshake failed."
-            )
-            errorCode == ERROR_HOST_LOOKUP -> BrowserPageError.DnsFailure(url = url, errorCode = errorCode)
-            errorCode == ERROR_TIMEOUT -> BrowserPageError.Timeout(url = url, errorCode = errorCode)
-            errorCode == ERROR_UNSUPPORTED_SCHEME ||
-                errorCode == ERROR_BAD_URL ||
-                errorCode == ERROR_FILE_NOT_FOUND -> BrowserPageError.InvalidUrl(url = url, errorCode = errorCode)
-            description.contains("ERR_CLEARTEXT_NOT_PERMITTED", ignoreCase = true) ||
-                (description.contains("cleartext", ignoreCase = true) && description.contains("not permitted", ignoreCase = true)) ->
-                BrowserPageError.ConnectionFailed(
-                    url = url,
-                    errorCode = errorCode,
-                    detail = DownloadHelpers.CLEARTEXT_BLOCKED_MESSAGE
-                )
-            else -> BrowserPageError.ConnectionFailed(
-                url = url,
-                errorCode = errorCode,
-                detail = description.takeIf { it.isNotBlank() }.orEmpty()
-            )
-        }
-    }
-
     private fun mapSslErrorReason(primaryError: Int): String = when (primaryError) {
         SslError.SSL_EXPIRED -> "The site's security certificate has expired."
         SslError.SSL_NOTYETVALID -> "The site's security certificate is not yet valid."
@@ -942,17 +906,12 @@ internal fun createUdmWebViewClient(
             return
         }
         (view?.tag as? WebViewUiCallbacks)?.onLoadFinished?.invoke()
-        val mapped = classifyWebError(
-            url = failingUrl.ifBlank { latestTab().url },
-            errorCode = code,
-            description = error?.description?.toString().orEmpty()
-        )
         viewModel.updateTab(tabId) {
             it.copy(
                 isLoading = false,
                 loadProgress = 0,
                 slowLoading = false,
-                pageError = mapped
+                pageError = null
             )
         }
     }
@@ -977,26 +936,15 @@ internal fun createUdmWebViewClient(
             extractHost = viewModel.adBlockEngine::extractHost
         )
         if (!isMainFrameSsl) return
-        val currentMain = cbMain.ifBlank { latestTab().url }.ifBlank { recentNavUrl }
         (view?.tag as? WebViewUiCallbacks)?.onLoadFinished?.invoke()
         val primary = error?.primaryError ?: SslError.SSL_INVALID
-        val cert = error?.certificate
-        val validUntilStr = cert?.validNotAfterDate?.let {
-            runCatching { DateFormat.getDateInstance(DateFormat.MEDIUM).format(it) }.getOrNull()
-        }.orEmpty()
+        viewModel.showToast("Blocked unsafe TLS connection: ${mapSslErrorReason(primary)}")
         viewModel.updateTab(tabId) {
             it.copy(
                 isLoading = false,
                 loadProgress = 0,
                 slowLoading = false,
-                pageError = BrowserPageError.SslCertificateError(
-                    url = errUrl.ifBlank { currentMain },
-                    primaryError = primary,
-                    reason = mapSslErrorReason(primary),
-                    issuedTo = cert?.issuedTo?.cName.orEmpty(),
-                    issuedBy = cert?.issuedBy?.cName.orEmpty(),
-                    validUntil = validUntilStr
-                )
+                pageError = null
             )
         }
     }

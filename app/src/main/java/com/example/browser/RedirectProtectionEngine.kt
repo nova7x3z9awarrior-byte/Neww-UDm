@@ -116,6 +116,15 @@ class RedirectProtectionEngine(
     }
     private val reputationLock = Any()
 
+    enum class DownloadFileRisk {
+        MEDIA,
+        DOCUMENT,
+        ARCHIVE,
+        APK_PACKAGE,
+        EXECUTABLE,
+        UNKNOWN
+    }
+
     private val trustedCdnHosts = setOf(
         "akamaized.net", "akamaihd.net", "fastly.net",
         "cloudflarestorage.com", "objects.githubusercontent.com",
@@ -124,18 +133,34 @@ class RedirectProtectionEngine(
         "onedrive.live.com", "archive.org", "cdn.jsdelivr.net", "unpkg.com"
     )
 
+    // Weak signal only — never sufficient by itself to auto-trust an unknown domain.
     private val cdnSubdomainPrefixes = listOf(
         "cdn.", "cdn1.", "cdn2.", "cdn3.", "dl.", "dl1.", "dl2.", "download.",
         "downloads.", "files.", "file.", "media.", "video.", "stream.", "assets.",
         "static.", "mirror.", "edge.", "cache."
     )
 
-    private val downloadExtensions = setOf(
+    private val mediaExtensions = setOf(
         ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".flv", ".3gp", ".wmv",
         ".ts", ".m2ts", ".m4s", ".m3u8", ".mpd", ".ogv", ".mpeg", ".mpg",
-        ".mp3", ".aac", ".m4a", ".ogg", ".flac", ".wav", ".vtt", ".srt",
-        ".zip", ".rar", ".7z", ".tar", ".gz", ".pdf", ".apk", ".iso", ".epub",
-        ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".exe", ".dmg"
+        ".mp3", ".aac", ".m4a", ".ogg", ".flac", ".wav", ".vtt", ".srt"
+    )
+
+    private val documentExtensions = setOf(
+        ".pdf", ".epub", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"
+    )
+
+    private val archiveExtensions = setOf(
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".iso"
+    )
+
+    private val apkExtensions = setOf(
+        ".apk", ".xapk", ".apkm", ".aab"
+    )
+
+    private val executableExtensions = setOf(
+        ".exe", ".msi", ".dmg", ".pkg", ".bat", ".cmd", ".scr", ".ps1", ".sh",
+        ".deb", ".rpm", ".appimage"
     )
 
     private val promoRedirectKeywords = listOf(
@@ -143,6 +168,76 @@ class RedirectProtectionEngine(
         "/claim", "/spin", "/casino", "/betting", "/sweepstakes", "/install-app",
         "/download-manager", "/update-browser", "afu.php", "apu.php", "ntfc.php"
     )
+
+    private val stateWriteCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun classifyDownloadExtension(url: String): DownloadFileRisk {
+        val path = url.lowercase().substringBefore('?').substringBefore('#')
+        val dot = path.lastIndexOf('.')
+        if (dot == -1) return DownloadFileRisk.UNKNOWN
+        val ext = path.substring(dot)
+        return when {
+            ext in mediaExtensions -> DownloadFileRisk.MEDIA
+            ext in documentExtensions -> DownloadFileRisk.DOCUMENT
+            ext in archiveExtensions -> DownloadFileRisk.ARCHIVE
+            ext in apkExtensions -> DownloadFileRisk.APK_PACKAGE
+            ext in executableExtensions -> DownloadFileRisk.EXECUTABLE
+            else -> DownloadFileRisk.UNKNOWN
+        }
+    }
+
+    fun hasWeakCdnSubdomainHint(host: String?): Boolean {
+        if (host.isNullOrBlank()) return false
+        val cleanHost = host.lowercase().removePrefix("www.")
+        return cdnSubdomainPrefixes.any { cleanHost.startsWith(it) }
+    }
+
+    fun pruneExpiredState(nowMs: Long = System.currentTimeMillis()) {
+        // Prune expired JS navigation hints (> 2.5s old) and enforce bounded size
+        perTabJsHints.entries.removeIf { nowMs - it.value.timestampMs > JS_HINT_TTL_MS }
+        if (perTabJsHints.size > MAX_JS_HINTS) {
+            perTabJsHints.entries
+                .sortedBy { it.value.timestampMs }
+                .take(perTabJsHints.size - MAX_JS_HINTS)
+                .forEach { perTabJsHints.remove(it.key, it.value) }
+        }
+
+        // Prune expired one-time approval tokens and enforce bounded size
+        oneTimeTokens.entries.removeIf { nowMs > it.value.expiresAtMs }
+        if (oneTimeTokens.size > MAX_ONE_TIME_TOKENS) {
+            oneTimeTokens.entries
+                .sortedBy { it.value.expiresAtMs }
+                .take(oneTimeTokens.size - MAX_ONE_TIME_TOKENS)
+                .forEach { oneTimeTokens.remove(it.key, it.value) }
+        }
+
+        // Prune expired cooldown entries and remove empty tab maps
+        val emptyTabs = mutableListOf<String>()
+        for ((tabId, map) in perTabCooldowns.entries) {
+            map.entries.removeIf { nowMs > it.value }
+            if (map.isEmpty()) emptyTabs.add(tabId)
+        }
+        emptyTabs.forEach { perTabCooldowns.remove(it) }
+        if (perTabCooldowns.size > MAX_COOLDOWN_TABS) {
+            perTabCooldowns.keys
+                .take(perTabCooldowns.size - MAX_COOLDOWN_TABS)
+                .forEach { perTabCooldowns.remove(it) }
+        }
+    }
+
+    private fun maybePruneExpiredState(nowMs: Long) {
+        val count = stateWriteCounter.incrementAndGet()
+        if (count % 32 == 0 ||
+            oneTimeTokens.size > MAX_ONE_TIME_TOKENS ||
+            perTabJsHints.size > MAX_JS_HINTS ||
+            perTabCooldowns.size > MAX_COOLDOWN_TABS
+        ) {
+            pruneExpiredState(nowMs)
+        }
+    }
+
+    internal fun debugStateSizes(): Triple<Int, Int, Int> =
+        Triple(oneTimeTokens.size, perTabJsHints.size, perTabCooldowns.size)
 
     fun recordJsNavigationHint(
         tabId: String,
@@ -166,6 +261,7 @@ class RedirectProtectionEngine(
             hasGesture = hasGesture,
             timestampMs = nowMs
         )
+        maybePruneExpiredState(nowMs)
     }
 
     fun consumeRecentJsInitiation(
@@ -196,8 +292,9 @@ class RedirectProtectionEngine(
             tabId = tabId,
             exactUrl = clean,
             targetBaseDomain = base,
-            expiresAtMs = nowMs + 15_000L
+            expiresAtMs = nowMs + ONE_TIME_TOKEN_TTL_MS
         )
+        maybePruneExpiredState(nowMs)
     }
 
     fun consumeOneTimeApproval(
@@ -240,6 +337,7 @@ class RedirectProtectionEngine(
         val base = adBlockEngine.extractHost(targetUrl)?.let(adBlockEngine::extractBaseDomain) ?: return
         val map = perTabCooldowns.getOrPut(tabId) { ConcurrentHashMap() }
         map[base] = nowMs + durationMs
+        maybePruneExpiredState(nowMs)
     }
 
     fun isWithinBlockCooldown(
@@ -260,6 +358,7 @@ class RedirectProtectionEngine(
         perTabCooldowns.remove(tabId)
         val keys = oneTimeTokens.keys.filter { it.startsWith("$tabId|") }
         keys.forEach { oneTimeTokens.remove(it) }
+        pruneExpiredState()
         adBlockEngine.clearTabState(tabId)
     }
 
@@ -271,13 +370,16 @@ class RedirectProtectionEngine(
 
     fun isCdnOrDownloadDestination(url: String, host: String?): Boolean {
         if (url.isBlank()) return false
-        val path = url.lowercase().substringBefore('?')
-        val dot = path.lastIndexOf('.')
-        if (dot != -1 && path.substring(dot) in downloadExtensions) return true
+        val extRisk = classifyDownloadExtension(url)
+        // Dangerous binaries and Android packages are never auto-trusted by extension alone
+        if (extRisk == DownloadFileRisk.MEDIA || extRisk == DownloadFileRisk.DOCUMENT) {
+            return true
+        }
         if (host.isNullOrBlank()) return false
         val cleanHost = host.lowercase().removePrefix("www.")
+        // Only verified trusted CDN/file-host suffixes qualify; generic prefixes like "cdn." or "dl."
+        // are treated strictly as weak signals via hasWeakCdnSubdomainHint().
         if (trustedCdnHosts.any { cleanHost == it || cleanHost.endsWith(".$it") }) return true
-        if (cdnSubdomainPrefixes.any { cleanHost.startsWith(it) }) return true
         return false
     }
 
@@ -468,13 +570,37 @@ class RedirectProtectionEngine(
             )
         }
 
+        val extRisk = classifyDownloadExtension(cleanUrl)
+        val isDangerousBinary = extRisk == DownloadFileRisk.APK_PACKAGE || extRisk == DownloadFileRisk.EXECUTABLE
+        val isTrustedCdnHost = trustedCdnHosts.any {
+            destHost.lowercase().removePrefix("www.").let { ch -> ch == it || ch.endsWith(".$it") }
+        }
+        if (isDangerousBinary && isCrossDomain && !isTrustedCdnHost) {
+            val isSilentOrPopup = context.isNewWindow ||
+                !context.hasUserGesture ||
+                context.initiationMethod == NavigationInitiation.JS_LOCATION ||
+                context.initiationMethod == NavigationInitiation.JS_OPEN ||
+                context.initiationMethod == NavigationInitiation.META_REFRESH
+            val label = if (extRisk == DownloadFileRisk.APK_PACKAGE) "Android package (APK)" else "executable file"
+            return RedirectDecision(
+                category = if (isSilentOrPopup) RedirectCategory.HIGHLY_SUSPICIOUS else RedirectCategory.SUSPICIOUS_REDIRECT,
+                action = if (isSilentOrPopup && !context.hasUserGesture) RedirectAction.BLOCK else RedirectAction.CONFIRM,
+                riskScore = if (isSilentOrPopup) 80 else 60,
+                reason = "Cross-domain redirect to $label requires confirmation",
+                sourceDomain = srcDomainDisplay,
+                destinationDomain = destDomainDisplay,
+                resolvedUrl = cleanUrl,
+                triggeredSignals = listOf("dangerous_download_ext", extRisk.name.lowercase())
+            )
+        }
+
         val isDownloadOrCdn = rep.isDownloadOrCdnHost || isCdnOrDownloadDestination(cleanUrl, destHost)
-        val cleanPath = cleanUrl.lowercase().substringBefore('?')
-        val cleanDot = cleanPath.lastIndexOf('.')
-        val hasExplicitMediaOrTrustedCdn = (cleanDot != -1 && cleanPath.substring(cleanDot) in downloadExtensions) ||
-            trustedCdnHosts.any { destHost.lowercase().removePrefix("www.").let { ch -> ch == it || ch.endsWith(".$it") } }
+        val hasSafeMediaOrTrustedCdn = (extRisk == DownloadFileRisk.MEDIA) ||
+            (extRisk == DownloadFileRisk.DOCUMENT && !context.isNewWindow && context.hasUserGesture) ||
+            isTrustedCdnHost
         val allowCdnAutoBypass = isDownloadOrCdn &&
-            (!context.isNewWindow || hasExplicitMediaOrTrustedCdn) &&
+            !isDangerousBinary &&
+            (!context.isNewWindow || hasSafeMediaOrTrustedCdn) &&
             threat.score < 40 &&
             !isAdFilterMatched(cleanUrl, context.sourceUrl, context.isNewWindow, adBlockingEnabled, enabledLists)
         if (allowCdnAutoBypass) {
@@ -831,6 +957,12 @@ class RedirectProtectionEngine(
         url.trim().trimEnd('/')
 
     private companion object {
+        const val JS_HINT_TTL_MS = 2_500L
+        const val ONE_TIME_TOKEN_TTL_MS = 15_000L
+        const val MAX_ONE_TIME_TOKENS = 500
+        const val MAX_JS_HINTS = 200
+        const val MAX_COOLDOWN_TABS = 200
+
         val SAME_SITE_REDIRECTOR_REGEX = Regex(
             "(/go/|/out/|/visit/|/jump/|/clk/|/redir|[?&](url|to|target|dest)=)",
             RegexOption.IGNORE_CASE

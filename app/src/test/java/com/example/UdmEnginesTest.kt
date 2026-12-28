@@ -1245,7 +1245,7 @@ class UdmEnginesTest {
         val dlLegit = eval(
             tabId = "tab-dl-legit",
             sourceUrl = "https://files-hub.example/page",
-            destinationUrl = "https://dl.cdn-storage.org/releases/app-v2.zip",
+            destinationUrl = "https://objects.githubusercontent.com/org/repo/releases/app-v2.zip",
             hasUserGesture = true,
             initiationMethod = NavigationInitiation.DOWNLOAD_BUTTON,
             tapType = "download"

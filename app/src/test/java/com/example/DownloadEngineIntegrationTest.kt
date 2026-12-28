@@ -164,8 +164,8 @@ class DownloadEngineIntegrationTest {
         assertEquals(2, DownloadPartStore.computeAdaptivePartCount(1L * 1024L * 1024L, 32))
         assertEquals(4, DownloadPartStore.computeAdaptivePartCount(5L * 1024L * 1024L, 32))
         assertEquals(8, DownloadPartStore.computeAdaptivePartCount(16L * 1024L * 1024L, 32))
-        assertEquals(16, DownloadPartStore.computeAdaptivePartCount(40L * 1024L * 1024L, 32))
-        assertEquals(32, DownloadPartStore.computeAdaptivePartCount(120L * 1024L * 1024L, 32))
+        assertEquals(8, DownloadPartStore.computeAdaptivePartCount(40L * 1024L * 1024L, 32))
+        assertEquals(16, DownloadPartStore.computeAdaptivePartCount(120L * 1024L * 1024L, 32))
         assertEquals(6, DownloadPartStore.computeAdaptivePartCount(120L * 1024L * 1024L, 6))
         assertEquals(1, DownloadPartStore.computeAdaptivePartCount(120L * 1024L * 1024L, 1))
     }

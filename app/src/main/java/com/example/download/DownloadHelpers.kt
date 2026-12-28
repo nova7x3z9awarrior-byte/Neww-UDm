@@ -192,7 +192,7 @@ object DownloadHelpers {
                 if (eq <= 0) continue
                 val k = pair.substring(0, eq).lowercase()
                 if (k !in QUERY_FILE_KEYS) continue
-                val rawVal = URLDecoder.decode(pair.substring(eq + 1), "UTF-8").trim()
+                val rawVal = com.example.browser.MediaMetadataResolver.percentDecodePathSegment(pair.substring(eq + 1)).trim()
                 val dispMatch = DISPOSITION_FILE_REGEX.find(rawVal)
                 val candidate = (dispMatch?.groupValues?.getOrNull(1) ?: rawVal)
                     .substringAfterLast('/')
@@ -206,7 +206,7 @@ object DownloadHelpers {
 
         val fromPath = runCatching {
             val seg = URI(url).path?.substringAfterLast('/') ?: ""
-            val decoded = runCatching { URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg)
+            val decoded = com.example.browser.MediaMetadataResolver.percentDecodePathSegment(seg)
             decoded.takeIf { it.isNotBlank() && it.contains('.') }
         }.getOrNull()
 

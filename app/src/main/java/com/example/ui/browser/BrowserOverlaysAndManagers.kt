@@ -27,27 +27,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.GppBad
 import androidx.compose.material.icons.rounded.HourglassTop
-import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.TimerOff
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -76,7 +68,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.example.browser.BrowserPageError
 import com.example.browser.EffectiveSiteProtection
 import com.example.browser.ProtectionCategoryCounts
 import com.example.browser.ProtectionStatsSnapshot
@@ -90,211 +81,6 @@ import com.example.ui.components.UdmSwitch
 import com.example.ui.theme.LocalUdmPalette
 import com.example.ui.theme.UdmMonoTextStyle
 import java.util.Locale
-
-@Composable
-internal fun BrowserPageErrorOverlay(
-    error: BrowserPageError,
-    canGoBack: Boolean,
-    onRetry: () -> Unit,
-    onGoBack: () -> Unit,
-    onOpenStartPage: () -> Unit
-) {
-    val p = LocalUdmPalette.current
-    var showCertDetails by remember(error) { mutableStateOf(false) }
-    val isSsl = error is BrowserPageError.SslCertificateError
-    val icon = when (error) {
-        is BrowserPageError.NoInternet -> Icons.Rounded.WifiOff
-        is BrowserPageError.DnsFailure -> Icons.Rounded.Dns
-        is BrowserPageError.Timeout -> Icons.Rounded.TimerOff
-        is BrowserPageError.InvalidUrl -> Icons.Rounded.LinkOff
-        is BrowserPageError.SslCertificateError -> Icons.Rounded.GppBad
-        is BrowserPageError.RendererCrash -> Icons.Rounded.WarningAmber
-        is BrowserPageError.ConnectionFailed -> Icons.Rounded.CloudOff
-    }
-    val tint = if (isSsl || error is BrowserPageError.RendererCrash) p.danger else p.accent
-    val badgeBg = if (isSsl || error is BrowserPageError.RendererCrash) p.dangerBg else p.accentSoft
-    val badgeBorder = if (isSsl || error is BrowserPageError.RendererCrash) p.dangerBorder else p.accent.copy(alpha = 0.45f)
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(p.canvas)
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp)
-            .testTag("browser_error_overlay"),
-        contentAlignment = Alignment.Center
-    ) {
-        BentoCard(
-            shape = RoundedCornerShape(24.dp),
-            backgroundColor = p.surface,
-            borderColor = if (isSsl) p.dangerBorder else p.borderSubtle,
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 440.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(54.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(badgeBg)
-                        .border(1.dp, badgeBorder, RoundedCornerShape(16.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(icon, contentDescription = error.title, tint = tint, modifier = Modifier.size(28.dp))
-                }
-                Text(
-                    text = error.title,
-                    color = p.textPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center
-                )
-                Text(
-                    text = error.description,
-                    color = p.textSecondary,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                    textAlign = TextAlign.Center
-                )
-                if (error.url.isNotBlank()) {
-                    Text(
-                        text = error.url,
-                        style = UdmMonoTextStyle,
-                        color = p.textSecondary,
-                        fontSize = 11.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(p.input)
-                            .border(1.dp, p.borderSubtle, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                    )
-                }
-                if (error is BrowserPageError.SslCertificateError) {
-                    Text(
-                        text = "Connection blocked for security. Unsafe TLS certificates are never bypassed automatically.",
-                        color = p.danger,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        textAlign = TextAlign.Center
-                    )
-                    OutlinedButton(
-                        onClick = { showCertDetails = !showCertDetails },
-                        border = BorderStroke(1.dp, p.borderSubtle),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("ssl_details_toggle_btn")
-                    ) {
-                        Text(
-                            text = if (showCertDetails) "Hide Certificate Details" else "View Certificate Details",
-                            color = p.textPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                    AnimatedVisibility(visible = showCertDetails) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(p.input)
-                                .border(1.dp, p.borderSubtle, RoundedCornerShape(12.dp))
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text("Error code: SSL_${error.primaryError}", style = UdmMonoTextStyle, color = p.danger, fontSize = 11.sp)
-                            if (error.issuedTo.isNotBlank()) Text("Issued to: ${error.issuedTo}", style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 11.sp)
-                            if (error.issuedBy.isNotBlank()) Text("Issued by: ${error.issuedBy}", style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 11.sp)
-                            if (error.validUntil.isNotBlank()) Text("Expires: ${error.validUntil}", style = UdmMonoTextStyle, color = p.textSecondary, fontSize = 11.sp)
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (canGoBack) {
-                        OutlinedButton(
-                            onClick = onGoBack,
-                            border = BorderStroke(1.dp, p.borderStrong),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("error_go_back_btn")
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.size(6.dp))
-                            Text("Go Back", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    Button(
-                        onClick = if (isSsl && canGoBack) onGoBack else onRetry,
-                        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("error_retry_btn")
-                    ) {
-                        Icon(
-                            imageVector = if (isSsl && canGoBack) Icons.Rounded.Security else Icons.Rounded.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.size(6.dp))
-                        Text(
-                            text = when {
-                                isSsl && canGoBack -> "Back to Safety"
-                                isSsl -> "Recheck TLS"
-                                error is BrowserPageError.RendererCrash -> "Reload Tab"
-                                else -> "Try Again"
-                            },
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-                if (isSsl && canGoBack) {
-                    OutlinedButton(
-                        onClick = onRetry,
-                        border = BorderStroke(1.dp, p.borderSubtle),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("ssl_recheck_btn")
-                    ) {
-                        Text("Recheck Certificate", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-                OutlinedButton(
-                    onClick = onOpenStartPage,
-                    border = BorderStroke(1.dp, p.borderSubtle),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("error_start_page_btn")
-                ) {
-                    Text("Open Start Page", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
-            }
-        }
-    }
-}
 
 @Composable
 internal fun SlowLoadingBanner(

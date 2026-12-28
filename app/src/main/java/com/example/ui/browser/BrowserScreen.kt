@@ -792,6 +792,14 @@ fun BrowserScreen(
                 fullscreenCustomView?.let { v -> runCatching { (v.parent as? ViewGroup)?.removeView(v) } }
                 fullscreenCustomView = null
                 fullscreenCallback = null
+                viewModel.setFullscreenVideo(false)
+            }
+        }
+
+        DisposableEffect(fullscreenCustomView) {
+            viewModel.setFullscreenVideo(fullscreenCustomView != null)
+            onDispose {
+                viewModel.setFullscreenVideo(false)
             }
         }
 
