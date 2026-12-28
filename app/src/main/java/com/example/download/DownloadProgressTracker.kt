@@ -40,7 +40,11 @@ data class DownloadLiveTelemetry(
     val networkSpeedBps: Long = 0L,
     val isNetworkActive: Boolean = false,
     val detailText: String = "",
-    val updatedAtMs: Long = 0L
+    val updatedAtMs: Long = 0L,
+    val localSpeedBps: Long = 0L,
+    val etaMs: Long? = null,
+    val totalElapsedMs: Long = 0L,
+    val stageElapsedMs: Long = 0L
 )
 
 /**
@@ -62,7 +66,8 @@ data class BulkQueueState(
 class DownloadProgressTracker(
     private val scope: CoroutineScope,
     private val sampleIntervalMs: Long = 900L,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    val timerStore: DownloadTimerStore? = null
 ) {
     private class ByteCounter {
         val pendingBytes = AtomicLong(0L)
@@ -70,7 +75,15 @@ class DownloadProgressTracker(
         @Volatile var activeNetwork: Boolean = true
     }
 
+    private class LocalSpeedState(
+        var lastStage: TransferStage,
+        var lastBytes: Long,
+        var lastTimeMs: Long,
+        var smoothedBps: Long = 0L
+    )
+
     private val counters = ConcurrentHashMap<String, ByteCounter>()
+    private val localSpeeds = ConcurrentHashMap<String, LocalSpeedState>()
     private val samplerLock = Any()
     private var samplerJob: Job? = null
     @Volatile private var samplerRunning: Boolean = false
@@ -152,6 +165,10 @@ class DownloadProgressTracker(
             null
         }
         val currentSpeed = counter.lastSampleSpeedBps
+        val totalElapsed = timerStore?.totalElapsedMs(downloadId) ?: 0L
+        val netEtaMs = if (totalBytes > 0L && currentSpeed > 0L) {
+            DownloadTimerStore.computeLocalEtaMs((totalBytes - downloadedBytes).coerceAtLeast(0L), currentSpeed)
+        } else null
         _telemetryById.update { map ->
             map + (
                 downloadId to DownloadLiveTelemetry(
@@ -163,7 +180,9 @@ class DownloadProgressTracker(
                     networkSpeedBps = currentSpeed,
                     isNetworkActive = true,
                     detailText = detailText,
-                    updatedAtMs = now
+                    updatedAtMs = now,
+                    etaMs = netEtaMs,
+                    totalElapsedMs = totalElapsed
                 )
             )
         }
@@ -190,21 +209,63 @@ class DownloadProgressTracker(
             else -> null
         }
         val now = clockMs()
+        val safeProcessed = processedBytes.coerceAtLeast(0L)
+        val localBps = if (stage == TransferStage.PAUSING) {
+            localSpeeds.remove(downloadId)
+            0L
+        } else {
+            updateLocalSpeed(downloadId, stage, safeProcessed, now)
+        }
+        val etaMs = if (totalBytes > 0L && safeProcessed < totalBytes && localBps > 0L) {
+            DownloadTimerStore.computeLocalEtaMs(totalBytes - safeProcessed, localBps)
+        } else {
+            null
+        }
+        val totalElapsed = timerStore?.totalElapsedMs(downloadId) ?: 0L
+        val stageElapsed = timerStore?.assemblyElapsedMs(downloadId) ?: 0L
         _telemetryById.update { map ->
             map + (
                 downloadId to DownloadLiveTelemetry(
                     downloadId = downloadId,
                     stage = stage,
-                    processedBytes = processedBytes.coerceAtLeast(0L),
+                    processedBytes = safeProcessed,
                     totalBytes = totalBytes,
                     percent = computedPct,
                     networkSpeedBps = 0L,
                     isNetworkActive = false,
                     detailText = detailText.ifBlank { stage.label },
-                    updatedAtMs = now
+                    updatedAtMs = now,
+                    localSpeedBps = localBps,
+                    etaMs = etaMs,
+                    totalElapsedMs = totalElapsed,
+                    stageElapsedMs = stageElapsed
                 )
             )
         }
+    }
+
+    private fun updateLocalSpeed(
+        downloadId: String,
+        stage: TransferStage,
+        processedBytes: Long,
+        nowMs: Long
+    ): Long {
+        val state = localSpeeds[downloadId]
+        if (state == null || state.lastStage != stage || processedBytes < state.lastBytes) {
+            localSpeeds[downloadId] = LocalSpeedState(stage, processedBytes, nowMs, 0L)
+            return 0L
+        }
+        val deltaMs = nowMs - state.lastTimeMs
+        val deltaBytes = processedBytes - state.lastBytes
+        if (deltaMs < 250L || deltaBytes <= 0L) {
+            return state.smoothedBps
+        }
+        val instantBps = (deltaBytes * 1000L) / deltaMs.coerceAtLeast(1L)
+        val nextBps = if (state.smoothedBps <= 0L) instantBps else ((state.smoothedBps * 7L) + (instantBps * 3L)) / 10L
+        state.lastBytes = processedBytes
+        state.lastTimeMs = nowMs
+        state.smoothedBps = nextBps
+        return nextBps
     }
 
     /**
@@ -233,6 +294,7 @@ class DownloadProgressTracker(
 
     fun clearItem(downloadId: String) {
         stopNetworkCounter(downloadId)
+        localSpeeds.remove(downloadId)
         _telemetryById.update { map ->
             if (map.containsKey(downloadId)) map - downloadId else map
         }
@@ -240,6 +302,7 @@ class DownloadProgressTracker(
 
     fun clearAll() {
         counters.clear()
+        localSpeeds.clear()
         _telemetryById.value = emptyMap()
         _totalNetworkSpeedBps.value = 0L
         synchronized(samplerLock) {

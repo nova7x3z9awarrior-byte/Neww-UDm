@@ -436,14 +436,27 @@ object DownloadHelpers {
         }
     }
 
-    fun computeSha256(file: java.io.File): String {
+    fun computeSha256(
+        file: java.io.File,
+        onProgress: ((readBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(65536)
+        val total = file.length().coerceAtLeast(0L)
+        val buf = ByteArray(512 * 1024)
+        var readTotal = 0L
+        var lastReported = 0L
+        val step = (total / 100L).coerceIn(512L * 1024L, 4L * 1024L * 1024L)
+        onProgress?.invoke(0L, total)
         java.io.FileInputStream(file).use { input ->
             while (true) {
                 val read = input.read(buf)
                 if (read == -1) break
                 digest.update(buf, 0, read)
+                readTotal += read
+                if (onProgress != null && (readTotal - lastReported >= step || readTotal == total)) {
+                    lastReported = readTotal
+                    onProgress.invoke(readTotal, total)
+                }
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }

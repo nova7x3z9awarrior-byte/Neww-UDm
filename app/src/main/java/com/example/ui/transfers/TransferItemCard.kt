@@ -52,6 +52,7 @@ import com.example.data.preferences.UdmSettings
 import com.example.download.DownloadHelpers
 import com.example.download.DownloadLiveTelemetry
 import com.example.download.DownloadProgressTracker
+import com.example.download.DownloadTimerStore
 import com.example.download.FfmpegMediaEngine
 import com.example.download.TransferStage
 import com.example.ui.UdmViewModel
@@ -65,6 +66,7 @@ internal fun TransferItemCard(
     item: DownloadEntity,
     settings: UdmSettings,
     telemetry: DownloadLiveTelemetry? = null,
+    finishedElapsedMs: Long = 0L,
     onTogglePauseResume: () -> Unit,
     onOpenMenu: () -> Unit,
     onCardClick: () -> Unit
@@ -93,8 +95,9 @@ internal fun TransferItemCard(
         else -> item.speedBytesPerSec
     }
 
-    val muxStageLabel = remember(item.status, telemetry?.stage, item.errorMessage) {
-        telemetry?.stage?.label
+    val muxStageLabel = remember(item.status, telemetry?.stage, telemetry?.detailText, item.errorMessage) {
+        telemetry?.detailText?.takeIf { it.isNotBlank() }
+            ?: telemetry?.stage?.label
             ?: item.errorMessage.takeIf { it.isNotBlank() }
             ?: "Merging"
     }
@@ -147,14 +150,39 @@ internal fun TransferItemCard(
         } else if (displayDownloadedBytes > 0L) {
             append(" • ${formatBytes(displayDownloadedBytes)}")
         }
+        val stageElapsed = telemetry?.stageElapsedMs ?: 0L
+        val totalElapsed = telemetry?.totalElapsedMs ?: 0L
+        if (stageElapsed > 0L) {
+            append(" • ${DownloadTimerStore.formatCompactDuration(stageElapsed)} elapsed")
+        }
+        if (telemetry != null) {
+            val etaMs = telemetry.etaMs
+            if (etaMs != null && etaMs > 0L) {
+                append(" • ${DownloadTimerStore.formatCompactDuration(etaMs)} left")
+            } else if (telemetry.stage != TransferStage.PAUSING) {
+                append(" • Estimating remaining time...")
+            }
+        }
+        if (totalElapsed > stageElapsed + 1_000L) {
+            append(" • ${DownloadTimerStore.formatCompactDuration(totalElapsed)} total")
+        }
     }
+
+    val downloadingElapsedSuffix = telemetry?.totalElapsedMs
+        ?.takeIf { it > 0L }
+        ?.let { " • ${DownloadTimerStore.formatCompactDuration(it)}" }
+        .orEmpty()
+    val finishedElapsedSuffix = finishedElapsedMs
+        .takeIf { it > 0L }
+        ?.let { " • ${DownloadTimerStore.formatCompactDuration(it)}" }
+        .orEmpty()
 
     val leftMeta = if (isPausing) {
         "$sizeProgressStr • Pausing..."
     } else if (settings.downloadPageStyle == DownloadPageStyle.COMPACT) {
         when (item.status) {
-            DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
-            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(displaySpeedBps)} • ${formatEta(displayDownloadedBytes, displayTotalBytes, displaySpeedBps)}"
+            DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished$finishedElapsedSuffix"
+            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(displaySpeedBps)} • ${formatEta(displayDownloadedBytes, displayTotalBytes, displaySpeedBps)}$downloadingElapsedSuffix"
             DownloadStatus.MUXING -> muxMeta
             DownloadStatus.QUEUED -> "$sizeProgressStr • Queued"
             DownloadStatus.ERROR -> item.errorMessage.ifBlank { "Error • Tap menu to Refresh link" }
@@ -162,8 +190,8 @@ internal fun TransferItemCard(
         }
     } else {
         when (item.status) {
-            DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished"
-            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(displaySpeedBps)} • ${formatEta(displayDownloadedBytes, displayTotalBytes, displaySpeedBps)}"
+            DownloadStatus.FINISHED -> "${formatBytes(item.totalBytes.coerceAtLeast(item.downloadedBytes))} • Finished$finishedElapsedSuffix"
+            DownloadStatus.DOWNLOADING -> "$sizeProgressStr • ${formatSpeed(displaySpeedBps)} • ${formatEta(displayDownloadedBytes, displayTotalBytes, displaySpeedBps)}$downloadingElapsedSuffix"
             DownloadStatus.MUXING -> muxMeta
             DownloadStatus.QUEUED -> "$sizeProgressStr • Queued"
             DownloadStatus.ERROR -> item.errorMessage.ifBlank { "Failed • Tap Refresh link" }
@@ -319,7 +347,7 @@ internal fun TransferItemCard(
                     style = UdmMonoTextStyle,
                     color = if (isError) p.danger else p.textSecondary,
                     fontSize = 11.sp,
-                    maxLines = 1,
+                    maxLines = if (isMuxing) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )

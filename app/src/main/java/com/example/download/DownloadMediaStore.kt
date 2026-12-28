@@ -32,7 +32,10 @@ internal class DownloadMediaStore(
         fileName: String,
         mimeType: String,
         saveFolder: String,
-        expectedSha256: String = ""
+        expectedSha256: String = "",
+        verifyContentChecksum: Boolean = expectedSha256.isNotBlank(),
+        onProgress: ((writtenBytes: Long, totalBytes: Long) -> Unit)? = null,
+        onVerifyProgress: ((readBytes: Long, totalBytes: Long) -> Unit)? = null
     ): Pair<String, String>? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val expectedSize = srcFile.length()
@@ -50,15 +53,43 @@ internal class DownloadMediaStore(
         return try {
             val outStream = resolver.openOutputStream(uri)
                 ?: throw IOException("Failed to open MediaStore output stream")
+            val digest = if (verifyContentChecksum && expectedSha256.isBlank()) {
+                java.security.MessageDigest.getInstance("SHA-256")
+            } else null
+            val buf = ByteArray(1024 * 1024)
+            var writtenTotal = 0L
+            var lastReported = 0L
+            val reportStep = (expectedSize / 100L).coerceIn(512L * 1024L, 4L * 1024L * 1024L)
+            onProgress?.invoke(0L, expectedSize)
             outStream.use { out ->
-                FileInputStream(srcFile).use { input -> input.copyTo(out, bufferSize = 256 * 1024) }
+                FileInputStream(srcFile).use { input ->
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                        digest?.update(buf, 0, r)
+                        writtenTotal += r
+                        if (onProgress != null && (writtenTotal - lastReported >= reportStep || writtenTotal == expectedSize)) {
+                            lastReported = writtenTotal
+                            onProgress.invoke(writtenTotal, expectedSize)
+                        }
+                    }
+                }
                 out.flush()
+            }
+            if (writtenTotal != expectedSize) {
+                throw IOException("MediaStore copy byte count mismatch ($writtenTotal != $expectedSize)")
             }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
 
-            if (!verifyExportedUri(uri.toString(), expectedSize, expectedSha256)) {
+            val shaToVerify = if (verifyContentChecksum) {
+                expectedSha256.ifBlank { digest?.digest()?.joinToString("") { "%02x".format(it) }.orEmpty() }
+            } else {
+                ""
+            }
+            if (!verifyExportedUri(uri.toString(), expectedSize, shaToVerify, onVerifyProgress)) {
                 throw IOException("MediaStore export verification failed (size/readability/checksum)")
             }
 
@@ -75,7 +106,8 @@ internal class DownloadMediaStore(
     fun verifyExportedUri(
         contentUri: String,
         expectedSize: Long,
-        expectedSha256: String = ""
+        expectedSha256: String = "",
+        onProgress: ((readBytes: Long, totalBytes: Long) -> Unit)? = null
     ): Boolean {
         if (!contentUri.startsWith("content://")) return false
         return runCatching {
@@ -90,14 +122,21 @@ internal class DownloadMediaStore(
             if (expectedSha256.isNotBlank()) {
                 val md = java.security.MessageDigest.getInstance("SHA-256")
                 var totalRead = 0L
-                val buf = ByteArray(64 * 1024)
+                var lastReported = 0L
+                val step = (expectedSize / 100L).coerceIn(512L * 1024L, 4L * 1024L * 1024L)
+                val buf = ByteArray(1024 * 1024)
                 val stream = resolver.openInputStream(uri) ?: return@runCatching false
+                onProgress?.invoke(0L, expectedSize)
                 stream.use { input ->
                     while (true) {
                         val r = input.read(buf)
                         if (r <= 0) break
                         md.update(buf, 0, r)
                         totalRead += r
+                        if (onProgress != null && expectedSize > 0L && (totalRead - lastReported >= step || totalRead == expectedSize)) {
+                            lastReported = totalRead
+                            onProgress.invoke(totalRead, expectedSize)
+                        }
                     }
                 }
                 if (expectedSize > 0L && totalRead != expectedSize) return@runCatching false

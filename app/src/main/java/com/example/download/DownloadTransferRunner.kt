@@ -506,13 +506,24 @@ internal class DownloadTransferRunner(
         }
 
         coroutineContext.ensureActive()
-        val finalChunks = DownloadPartStore.reconcileChunksWithDisk(partsDir, snapshotChunksForDb(), chunkChecksums)
+        val finalChunks = DownloadPartStore.reconcileChunksWithDisk(
+            partsDir = partsDir,
+            chunks = snapshotChunksForDb(),
+            checksums = chunkChecksums,
+            verifyChecksums = false
+        )
         finalChunks.filter { !it.completed }.forEach { chunkChecksums.remove(it.chunkIndex) }
         downloadDao.upsertChunks(finalChunks)
         DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, finalChunks, chunkChecksums)
 
-        // R2/R3: Thoroughly verify every part BEFORE transitioning UI/DB to ASSEMBLING (MUXING).
-        val inspection = DownloadPartStore.inspectPartsForAssembly(partsDir, finalChunks, totalBytes, chunkChecksums)
+        // R2/R3: Thoroughly verify every part ONCE (incl. checksums) BEFORE transitioning UI/DB to ASSEMBLING (MUXING).
+        val inspection = DownloadPartStore.inspectPartsForAssembly(
+            partsDir = partsDir,
+            chunks = finalChunks,
+            totalBytes = totalBytes,
+            checksums = chunkChecksums,
+            verifyChecksums = true
+        )
         if (!inspection.isReady) {
             val savedKb = DownloadPartStore.totalBytesOnDisk(partsDir, finalChunks) / 1024L
             throw DownloadAssemblyException(
@@ -523,42 +534,71 @@ internal class DownloadTransferRunner(
         }
 
         val job = coroutineContext[Job]
+        progressTracker?.timerStore?.startOrResumeAssembly(downloadId)
+        var currentStage = TransferStage.ASSEMBLING
+        var currentDetail = "Assembling parts"
+        var lastWrittenBytes = 0L
         progressTracker?.updateFinalizationProgress(
             downloadId = downloadId,
             stage = TransferStage.ASSEMBLING,
             processedBytes = 0L,
             totalBytes = totalBytes,
             percent = 0,
-            detailText = "Assembling"
+            detailText = currentDetail
         )
         downloadDao.updateStatus(downloadId, DownloadStatus.MUXING, "Assembling parts")
-        val assembledOk = DownloadPartStore.assemblePartsToFile(
+        val assemblyResult = DownloadPartStore.assemblePartsDetailed(
             partsDir = partsDir,
             chunks = finalChunks,
             totalBytes = totalBytes,
             destinationFile = assembledFile,
             checksums = chunkChecksums,
+            skipPreValidationChecksums = true,
+            allowSinglePartMove = true,
+            onStage = { stage, detail ->
+                currentStage = stage
+                currentDetail = detail
+                val pct = if (totalBytes > 0L) ((lastWrittenBytes * 100L) / totalBytes).toInt().coerceIn(0, 99) else null
+                progressTracker?.updateFinalizationProgress(
+                    downloadId = downloadId,
+                    stage = stage,
+                    processedBytes = lastWrittenBytes,
+                    totalBytes = totalBytes,
+                    percent = pct,
+                    detailText = detail
+                )
+            },
             onProgress = { written, total ->
+                lastWrittenBytes = written
                 val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
                 progressTracker?.updateFinalizationProgress(
                     downloadId = downloadId,
-                    stage = TransferStage.ASSEMBLING,
+                    stage = currentStage,
                     processedBytes = written,
                     totalBytes = total,
                     percent = pct,
-                    detailText = "Assembling"
+                    detailText = currentDetail
                 )
             },
             isCancelled = { job?.isActive == false }
         )
         coroutineContext.ensureActive()
-        if (!assembledOk) {
+        Log.i(
+            "DownloadEngine",
+            "Assembly finished for $downloadId ok=${assemblyResult.success} type=${assemblyResult.errorType} " +
+                "directMove=${assemblyResult.usedDirectSinglePartMove} " +
+                "validateMs=${assemblyResult.timings.validateMs} mergeMs=${assemblyResult.timings.mergeMs} " +
+                "flushMs=${assemblyResult.timings.flushSyncMs} checksumMs=${assemblyResult.timings.checksumMs} " +
+                "replaceMs=${assemblyResult.timings.replaceMs} totalMs=${assemblyResult.timings.totalMs}"
+        )
+        if (!assemblyResult.success) {
             progressTracker?.clearItem(downloadId)
-            val recheck = DownloadPartStore.inspectPartsForAssembly(partsDir, finalChunks, totalBytes, chunkChecksums)
-            val detail = if (!recheck.isReady) recheck.summarize() else "Local merge/write did not complete."
+            val partLabel = DownloadPartStore.formatPartCountLabel(inspection.validParts, inspection.totalParts)
+            val errCode = assemblyResult.errorType?.name ?: "IO_ERROR"
             throw DownloadAssemblyException(
-                message = "Assembly failed: $detail All valid part files preserved — tap Resume to retry assembly.",
-                missingOrInvalidParts = recheck.affectedPartIndexes
+                message = "Assembly failed [$errCode]: ${assemblyResult.errorMessage} " +
+                    "($partLabel preserved — tap Resume to retry assembly.)",
+                missingOrInvalidParts = assemblyResult.affectedPartIndexes.ifEmpty { inspection.affectedPartIndexes }
             )
         }
     }

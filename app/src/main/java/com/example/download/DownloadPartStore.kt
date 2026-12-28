@@ -4,7 +4,10 @@ import com.example.data.local.DownloadChunkEntity
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
+import java.io.SyncFailedException
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -131,6 +134,46 @@ object DownloadPartStore {
         }
     }
 
+    enum class AssemblyErrorType {
+        MISSING_PART,
+        INVALID_PART,
+        LENGTH_MISMATCH,
+        CORRUPTED_MANIFEST,
+        CHECKSUM_MISMATCH,
+        STORAGE_FULL,
+        READ_ERROR,
+        WRITE_ERROR,
+        SYNC_FAILED,
+        REPLACE_FAILED,
+        CANCELLED,
+        IO_ERROR
+    }
+
+    data class AssemblyStageTimings(
+        val validateMs: Long = 0L,
+        val mergeMs: Long = 0L,
+        val flushSyncMs: Long = 0L,
+        val checksumMs: Long = 0L,
+        val replaceMs: Long = 0L,
+        val totalMs: Long = 0L
+    )
+
+    data class AssemblyResult(
+        val success: Boolean,
+        val errorType: AssemblyErrorType? = null,
+        val errorMessage: String = "",
+        val outputSha256: String = "",
+        val bytesWritten: Long = 0L,
+        val affectedPartIndexes: List<Int> = emptyList(),
+        val timings: AssemblyStageTimings = AssemblyStageTimings(),
+        val usedDirectSinglePartMove: Boolean = false
+    )
+
+    fun formatPartCountLabel(validParts: Int, totalParts: Int): String {
+        val noun = if (totalParts == 1) "part" else "parts"
+        return "$validParts/$totalParts $noun"
+    }
+
     /**
      * Thoroughly inspects all chunks and part files on disk before assembly.
      * Verifies unique non-negative indexes, gap-free non-overlapping byte ranges covering
@@ -140,7 +183,8 @@ object DownloadPartStore {
         partsDir: File,
         chunks: List<DownloadChunkEntity>,
         totalBytes: Long,
-        checksums: Map<Int, String> = emptyMap()
+        checksums: Map<Int, String> = emptyMap(),
+        verifyChecksums: Boolean = true
     ): AssemblyInspection {
         if (chunks.isEmpty()) {
             return AssemblyInspection(
@@ -228,18 +272,20 @@ object DownloadPartStore {
                 )
                 continue
             }
-            val expectedSha = checksums[chunk.chunkIndex]?.trim().orEmpty()
-            if (expectedSha.isNotEmpty()) {
-                val actualSha = computeFileSha256(f)
-                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                    issues.add(
-                        PartIssue(
-                            PartIssueType.CHECKSUM_MISMATCH,
-                            chunk.chunkIndex,
-                            "Part #${chunk.chunkIndex + 1} failed checksum verification."
+            if (verifyChecksums) {
+                val expectedSha = checksums[chunk.chunkIndex]?.trim().orEmpty()
+                if (expectedSha.isNotEmpty()) {
+                    val actualSha = computeFileSha256(f)
+                    if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                        issues.add(
+                            PartIssue(
+                                PartIssueType.CHECKSUM_MISMATCH,
+                                chunk.chunkIndex,
+                                "Part #${chunk.chunkIndex + 1} failed checksum verification."
+                            )
                         )
-                    )
-                    continue
+                        continue
+                    }
                 }
             }
             validCount++
@@ -312,7 +358,8 @@ object DownloadPartStore {
     fun reconcileChunksWithDisk(
         partsDir: File,
         chunks: List<DownloadChunkEntity>,
-        checksums: Map<Int, String> = emptyMap()
+        checksums: Map<Int, String> = emptyMap(),
+        verifyChecksums: Boolean = true
     ): List<DownloadChunkEntity> {
         if (!partsDir.exists()) partsDir.mkdirs()
         val validFileNames = chunks.map { "part_%03d.bin".format(it.chunkIndex) }.toSet()
@@ -343,7 +390,7 @@ object DownloadPartStore {
                 }
             }
             var completed = actualLen >= expLen && expLen > 0L
-            if (completed) {
+            if (completed && verifyChecksums) {
                 val expectedSha = checksums[chunk.chunkIndex]?.trim().orEmpty()
                 if (expectedSha.isNotEmpty()) {
                     val actualSha = computeFileSha256(file)
@@ -360,13 +407,14 @@ object DownloadPartStore {
     }
 
     /**
-     * Computes SHA-256 hex digest of a file on disk, or empty string on error.
+     * Computes SHA-256 hex digest of a file on disk using a 512 KB streaming buffer,
+     * or empty string on error.
      */
     fun computeFileSha256(file: File): String {
         if (!file.exists() || !file.isFile) return ""
         return runCatching {
             val md = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(64 * 1024)
+            val buf = ByteArray(512 * 1024)
             FileInputStream(file).use { fis ->
                 while (true) {
                     val r = fis.read(buf)
@@ -439,9 +487,7 @@ object DownloadPartStore {
     }
 
     /**
-     * Assembles all verified part files in ascending byte order into [destinationFile]
-     * using zero-copy FileChannel transfers, verifying the final byte count exactly matches
-     * [totalBytes]. Writes to a temp file first and atomically renames on success.
+     * Backward-compatible boolean wrapper around [assemblePartsDetailed].
      */
     fun assemblePartsToFile(
         partsDir: File,
@@ -452,81 +498,468 @@ object DownloadPartStore {
         expectedOutputChecksum: String = "",
         onProgress: ((writtenBytes: Long, totalBytes: Long) -> Unit)? = null,
         isCancelled: () -> Boolean = { false }
-    ): Boolean {
-        val sorted = chunks.sortedBy { it.startByte }
-        if (!validatePartsForAssembly(partsDir, sorted, totalBytes, checksums)) return false
+    ): Boolean = assemblePartsDetailed(
+        partsDir = partsDir,
+        chunks = chunks,
+        totalBytes = totalBytes,
+        destinationFile = destinationFile,
+        checksums = checksums,
+        expectedOutputChecksum = expectedOutputChecksum,
+        skipPreValidationChecksums = false,
+        computeOutputSha256 = false,
+        allowSinglePartMove = false,
+        onProgress = onProgress,
+        isCancelled = isCancelled
+    ).success
 
-        val parentDir = destinationFile.absoluteFile.parentFile ?: return false
-        if (!parentDir.exists() && !parentDir.mkdirs()) return false
+    /**
+     * High-efficiency, error-preserving local assembly engine.
+     *
+     * Key optimizations for multi-GB files:
+     * - When [allowSinglePartMove] is true and there is exactly 1 verified part on the same
+     *   filesystem, renames it into [destinationFile] in O(1) with 0 extra disk space.
+     * - When [skipPreValidationChecksums] is true (caller already verified SHA-256), skips
+     *   redundant full-file re-hashing before merge.
+     * - When [computeOutputSha256] or [expectedOutputChecksum] is requested, computes SHA-256
+     *   in a single streaming pass during merge (1 MB buffer) rather than a second full read.
+     * - Uses 16 MB FileChannel.transferTo steps with automatic 1 MB buffered fallback.
+     * - Checks free disk space upfront and returns structured [AssemblyErrorType] details
+     *   instead of swallowing exceptions behind a generic false.
+     */
+    fun assemblePartsDetailed(
+        partsDir: File,
+        chunks: List<DownloadChunkEntity>,
+        totalBytes: Long,
+        destinationFile: File,
+        checksums: Map<Int, String> = emptyMap(),
+        expectedOutputChecksum: String = "",
+        skipPreValidationChecksums: Boolean = false,
+        computeOutputSha256: Boolean = false,
+        allowSinglePartMove: Boolean = false,
+        onProgress: ((writtenBytes: Long, totalBytes: Long) -> Unit)? = null,
+        onStage: ((stage: TransferStage, detail: String) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false },
+        syncAction: (FileOutputStream) -> Unit = { fos -> fos.fd.sync() },
+        replaceAction: (File, File) -> Boolean = { tmp, dst -> StreamContainerMuxer.replaceFileSafely(tmp, dst) },
+        usableSpaceProvider: (File) -> Long = { dir -> dir.usableSpace }
+    ): AssemblyResult {
+        val totalStartNs = System.nanoTime()
+        fun elapsedMs(sinceNs: Long): Long = ((System.nanoTime() - sinceNs) / 1_000_000L).coerceAtLeast(0L)
+
+        val sorted = chunks.sortedBy { it.startByte }
+        val validateStartNs = System.nanoTime()
+        val inspection = inspectPartsForAssembly(
+            partsDir = partsDir,
+            chunks = sorted,
+            totalBytes = totalBytes,
+            checksums = checksums,
+            verifyChecksums = !skipPreValidationChecksums
+        )
+        val validateMs = elapsedMs(validateStartNs)
+        if (!inspection.isReady) {
+            val structuralIssue = inspection.issues.firstOrNull {
+                it.type == PartIssueType.NO_CHUNKS ||
+                    it.type == PartIssueType.INVALID_TOTAL_SIZE ||
+                    it.type == PartIssueType.DUPLICATE_INDEX ||
+                    it.type == PartIssueType.INVALID_RANGE ||
+                    it.type == PartIssueType.GAP_OR_OVERLAP
+            }
+            val primaryType = structuralIssue?.type ?: inspection.issues.firstOrNull()?.type
+            val mappedType = when (primaryType) {
+                PartIssueType.MISSING_FILE -> AssemblyErrorType.MISSING_PART
+                PartIssueType.INCOMPLETE_FILE, PartIssueType.OVERSIZED_FILE, PartIssueType.TOTAL_MISMATCH -> AssemblyErrorType.LENGTH_MISMATCH
+                PartIssueType.CHECKSUM_MISMATCH -> AssemblyErrorType.CHECKSUM_MISMATCH
+                PartIssueType.UNREADABLE_FILE -> AssemblyErrorType.READ_ERROR
+                else -> AssemblyErrorType.INVALID_PART
+            }
+            return AssemblyResult(
+                success = false,
+                errorType = mappedType,
+                errorMessage = structuralIssue?.detail ?: inspection.summarize(),
+                affectedPartIndexes = inspection.affectedPartIndexes,
+                timings = AssemblyStageTimings(validateMs = validateMs, totalMs = elapsedMs(totalStartNs))
+            )
+        }
+
+        val parentDir = destinationFile.absoluteFile.parentFile
+            ?: return AssemblyResult(
+                success = false,
+                errorType = AssemblyErrorType.IO_ERROR,
+                errorMessage = "Destination directory could not be resolved.",
+                timings = AssemblyStageTimings(validateMs = validateMs, totalMs = elapsedMs(totalStartNs))
+            )
+        if (!parentDir.exists() && !parentDir.mkdirs()) {
+            return AssemblyResult(
+                success = false,
+                errorType = AssemblyErrorType.WRITE_ERROR,
+                errorMessage = "Could not create staging directory (${parentDir.name}).",
+                timings = AssemblyStageTimings(validateMs = validateMs, totalMs = elapsedMs(totalStartNs))
+            )
+        }
+
+        if (isCancelled()) {
+            return AssemblyResult(
+                success = false,
+                errorType = AssemblyErrorType.CANCELLED,
+                errorMessage = "Assembly cancelled. All ${formatPartCountLabel(inspection.validParts, inspection.totalParts)} preserved.",
+                timings = AssemblyStageTimings(validateMs = validateMs, totalMs = elapsedMs(totalStartNs))
+            )
+        }
+
+        // Fast O(1) path for verified single-part downloads: rename directly without duplicating multi-GB bytes.
+        val needOutputHash = computeOutputSha256 || expectedOutputChecksum.isNotBlank()
+        if (allowSinglePartMove && sorted.size == 1 && !needOutputHash) {
+            val singlePartFile = partFileInDir(partsDir, sorted[0].chunkIndex)
+            val replaceStartNs = System.nanoTime()
+            onStage?.invoke(TransferStage.ASSEMBLING, "Finalizing single part")
+            if (singlePartFile.exists() && singlePartFile.length() == totalBytes) {
+                val moved = runCatching {
+                    if (destinationFile.exists() && destinationFile.absolutePath != singlePartFile.absolutePath) {
+                        destinationFile.delete()
+                    }
+                    singlePartFile.renameTo(destinationFile)
+                }.getOrDefault(false)
+                val replaceMs = elapsedMs(replaceStartNs)
+                if (moved && destinationFile.exists() && destinationFile.canRead() && destinationFile.length() == totalBytes) {
+                    onProgress?.invoke(totalBytes, totalBytes)
+                    return AssemblyResult(
+                        success = true,
+                        bytesWritten = totalBytes,
+                        timings = AssemblyStageTimings(
+                            validateMs = validateMs,
+                            replaceMs = replaceMs,
+                            totalMs = elapsedMs(totalStartNs)
+                        ),
+                        usedDirectSinglePartMove = true
+                    )
+                }
+            }
+            // Fall through safely to streaming copy if atomic rename was unavailable (e.g. cross-device).
+        }
+
+        // Upfront free-space check prevents stalling for minutes before failing with ENOSPC.
+        val availBytes = runCatching { usableSpaceProvider(parentDir) }.getOrDefault(0L)
+        if (availBytes > 0L && totalBytes > 0L) {
+            val neededBytes = totalBytes + (16L * 1024L * 1024L)
+            if (availBytes < neededBytes) {
+                val needMb = neededBytes / (1024L * 1024L)
+                val availMb = availBytes / (1024L * 1024L)
+                return AssemblyResult(
+                    success = false,
+                    errorType = AssemblyErrorType.STORAGE_FULL,
+                    errorMessage = "Not enough storage space to assemble (need ${needMb} MB, ${availMb} MB available). " +
+                        "${formatPartCountLabel(inspection.validParts, inspection.totalParts)} preserved — free space and tap Resume.",
+                    timings = AssemblyStageTimings(validateMs = validateMs, totalMs = elapsedMs(totalStartNs))
+                )
+            }
+        }
+
         val tmpOutput = File(parentDir, "${destinationFile.name}.assembling")
-        if (tmpOutput.exists()) tmpOutput.delete()
+        if (tmpOutput.exists()) runCatching { tmpOutput.delete() }
 
         var writtenTotal = 0L
         var lastReported = 0L
-        val reportStep = (totalBytes / 100L).coerceIn(128L * 1024L, 2L * 1024L * 1024L)
+        var mergeMs = 0L
+        var flushSyncMs = 0L
+        var checksumMs = 0L
+        var replaceMs = 0L
+        var computedSha = ""
+        val reportStep = (totalBytes / 100L).coerceIn(256L * 1024L, 4L * 1024L * 1024L)
+        val mergeStartNs = System.nanoTime()
+        onStage?.invoke(TransferStage.ASSEMBLING, "Assembling parts")
         onProgress?.invoke(0L, totalBytes)
+
         try {
+            val digest = if (needOutputHash) MessageDigest.getInstance("SHA-256") else null
+            val ioBuf = if (needOutputHash) ByteArray(1024 * 1024) else null
+            val fallbackBuf = ByteBuffer.allocate(1024 * 1024)
+
             FileOutputStream(tmpOutput).use { fos ->
                 val outChannel = fos.channel
                 for (chunk in sorted) {
                     if (isCancelled()) {
                         runCatching { tmpOutput.delete() }
-                        return false
+                        return AssemblyResult(
+                            success = false,
+                            errorType = AssemblyErrorType.CANCELLED,
+                            errorMessage = "Assembly cancelled. All ${formatPartCountLabel(inspection.validParts, inspection.totalParts)} preserved.",
+                            bytesWritten = writtenTotal,
+                            timings = AssemblyStageTimings(
+                                validateMs = validateMs,
+                                mergeMs = elapsedMs(mergeStartNs),
+                                totalMs = elapsedMs(totalStartNs)
+                            )
+                        )
                     }
                     val partFile = partFileInDir(partsDir, chunk.chunkIndex)
-                    FileInputStream(partFile).use { fis ->
-                        val inChannel = fis.channel
-                        val size = inChannel.size()
-                        if (size != expectedLength(chunk)) {
-                            throw IllegalStateException("Part ${chunk.chunkIndex} length changed during assembly ($size != ${expectedLength(chunk)})")
+                    val expectedLen = expectedLength(chunk)
+                    try {
+                        FileInputStream(partFile).use { fis ->
+                            val inChannel = fis.channel
+                            val size = inChannel.size()
+                            if (size != expectedLen) {
+                                return AssemblyResult(
+                                    success = false,
+                                    errorType = AssemblyErrorType.LENGTH_MISMATCH,
+                                    errorMessage = "Part #${chunk.chunkIndex + 1} length changed during assembly ($size != $expectedLen bytes).",
+                                    affectedPartIndexes = listOf(chunk.chunkIndex),
+                                    bytesWritten = writtenTotal,
+                                    timings = AssemblyStageTimings(
+                                        validateMs = validateMs,
+                                        mergeMs = elapsedMs(mergeStartNs),
+                                        totalMs = elapsedMs(totalStartNs)
+                                    )
+                                )
+                            }
+                            if (digest != null && ioBuf != null) {
+                                var partRead = 0L
+                                while (partRead < size) {
+                                    if (isCancelled()) {
+                                        runCatching { tmpOutput.delete() }
+                                        return AssemblyResult(
+                                            success = false,
+                                            errorType = AssemblyErrorType.CANCELLED,
+                                            errorMessage = "Assembly cancelled. All ${formatPartCountLabel(inspection.validParts, inspection.totalParts)} preserved.",
+                                            bytesWritten = writtenTotal
+                                        )
+                                    }
+                                    val maxRead = minOf(ioBuf.size.toLong(), size - partRead).toInt()
+                                    val r = fis.read(ioBuf, 0, maxRead)
+                                    if (r <= 0) {
+                                        throw IOException("Unexpected end of stream reading part #${chunk.chunkIndex + 1}")
+                                    }
+                                    fos.write(ioBuf, 0, r)
+                                    digest.update(ioBuf, 0, r)
+                                    partRead += r
+                                    writtenTotal += r
+                                    if (writtenTotal - lastReported >= reportStep || writtenTotal == totalBytes) {
+                                        lastReported = writtenTotal
+                                        onProgress?.invoke(writtenTotal, totalBytes)
+                                    }
+                                }
+                            } else {
+                                var pos = 0L
+                                while (pos < size) {
+                                    if (isCancelled()) {
+                                        runCatching { tmpOutput.delete() }
+                                        return AssemblyResult(
+                                            success = false,
+                                            errorType = AssemblyErrorType.CANCELLED,
+                                            errorMessage = "Assembly cancelled. All ${formatPartCountLabel(inspection.validParts, inspection.totalParts)} preserved.",
+                                            bytesWritten = writtenTotal
+                                        )
+                                    }
+                                    val transferred = transferChunkSafely(inChannel, pos, size - pos, outChannel, fallbackBuf)
+                                    if (transferred <= 0L) {
+                                        throw IOException("Zero bytes transferred assembling part #${chunk.chunkIndex + 1}")
+                                    }
+                                    pos += transferred
+                                    writtenTotal += transferred
+                                    if (writtenTotal - lastReported >= reportStep || writtenTotal == totalBytes) {
+                                        lastReported = writtenTotal
+                                        onProgress?.invoke(writtenTotal, totalBytes)
+                                    }
+                                }
+                            }
                         }
-                        var pos = 0L
-                        while (pos < size) {
-                            if (isCancelled()) {
-                                runCatching { tmpOutput.delete() }
-                                return false
-                            }
-                            val transferred = transferChunkSafely(inChannel, pos, size - pos, outChannel)
-                            if (transferred <= 0L) {
-                                throw IllegalStateException("Zero bytes transferred assembling part ${chunk.chunkIndex}")
-                            }
-                            pos += transferred
-                            writtenTotal += transferred
-                            if (writtenTotal - lastReported >= reportStep || writtenTotal == totalBytes) {
-                                lastReported = writtenTotal
-                                onProgress?.invoke(writtenTotal, totalBytes)
-                            }
-                        }
+                    } catch (se: SecurityException) {
+                        runCatching { tmpOutput.delete() }
+                        return AssemblyResult(
+                            success = false,
+                            errorType = AssemblyErrorType.READ_ERROR,
+                            errorMessage = "Permission denied reading part #${chunk.chunkIndex + 1}: ${se.message ?: "unreadable"}.",
+                            affectedPartIndexes = listOf(chunk.chunkIndex),
+                            bytesWritten = writtenTotal,
+                            timings = AssemblyStageTimings(
+                                validateMs = validateMs,
+                                mergeMs = elapsedMs(mergeStartNs),
+                                totalMs = elapsedMs(totalStartNs)
+                            )
+                        )
                     }
                 }
-                fos.flush()
-                runCatching { fos.fd.sync() }
+                mergeMs = elapsedMs(mergeStartNs)
+
+                val syncStartNs = System.nanoTime()
+                onStage?.invoke(TransferStage.ASSEMBLING, "Flushing to storage")
+                try {
+                    fos.flush()
+                    syncAction(fos)
+                } catch (syncErr: Exception) {
+                    runCatching { tmpOutput.delete() }
+                    val isSpaceErr = isStorageFullError(syncErr)
+                    return AssemblyResult(
+                        success = false,
+                        errorType = if (isSpaceErr) AssemblyErrorType.STORAGE_FULL else AssemblyErrorType.SYNC_FAILED,
+                        errorMessage = if (isSpaceErr) {
+                            "Storage full while flushing assembled file. ${formatPartCountLabel(inspection.validParts, inspection.totalParts)} preserved."
+                        } else {
+                            "Failed to flush assembled file to storage (${syncErr.message ?: syncErr.javaClass.simpleName}). " +
+                                "${formatPartCountLabel(inspection.validParts, inspection.totalParts)} preserved."
+                        },
+                        bytesWritten = writtenTotal,
+                        timings = AssemblyStageTimings(
+                            validateMs = validateMs,
+                            mergeMs = mergeMs,
+                            flushSyncMs = elapsedMs(syncStartNs),
+                            totalMs = elapsedMs(totalStartNs)
+                        )
+                    )
+                }
+                flushSyncMs = elapsedMs(syncStartNs)
             }
-            if (isCancelled() || writtenTotal != totalBytes || !tmpOutput.canRead() || tmpOutput.length() != totalBytes) {
-                tmpOutput.delete()
-                return false
+
+            if (isCancelled()) {
+                runCatching { tmpOutput.delete() }
+                return AssemblyResult(
+                    success = false,
+                    errorType = AssemblyErrorType.CANCELLED,
+                    errorMessage = "Assembly cancelled. All ${formatPartCountLabel(inspection.validParts, inspection.totalParts)} preserved.",
+                    bytesWritten = writtenTotal
+                )
             }
-            if (expectedOutputChecksum.isNotBlank()) {
-                val actualSha = computeFileSha256(tmpOutput)
-                if (!actualSha.equals(expectedOutputChecksum.trim(), ignoreCase = true)) {
-                    tmpOutput.delete()
-                    return false
+
+            if (writtenTotal != totalBytes || !tmpOutput.canRead() || tmpOutput.length() != totalBytes) {
+                runCatching { tmpOutput.delete() }
+                return AssemblyResult(
+                    success = false,
+                    errorType = AssemblyErrorType.LENGTH_MISMATCH,
+                    errorMessage = "Assembled file length mismatch (${tmpOutput.length()} / $totalBytes bytes).",
+                    bytesWritten = writtenTotal,
+                    timings = AssemblyStageTimings(
+                        validateMs = validateMs,
+                        mergeMs = mergeMs,
+                        flushSyncMs = flushSyncMs,
+                        totalMs = elapsedMs(totalStartNs)
+                    )
+                )
+            }
+
+            if (needOutputHash) {
+                val chkStartNs = System.nanoTime()
+                onStage?.invoke(TransferStage.VERIFYING, "Verifying output")
+                computedSha = if (digest != null) {
+                    digest.digest().joinToString("") { "%02x".format(it) }
+                } else {
+                    computeFileSha256(tmpOutput)
+                }
+                checksumMs = elapsedMs(chkStartNs)
+                if (expectedOutputChecksum.isNotBlank() &&
+                    !computedSha.equals(expectedOutputChecksum.trim(), ignoreCase = true)
+                ) {
+                    runCatching { tmpOutput.delete() }
+                    return AssemblyResult(
+                        success = false,
+                        errorType = AssemblyErrorType.CHECKSUM_MISMATCH,
+                        errorMessage = "Assembled output checksum mismatch. Source parts preserved — tap Resume to verify.",
+                        bytesWritten = writtenTotal,
+                        timings = AssemblyStageTimings(
+                            validateMs = validateMs,
+                            mergeMs = mergeMs,
+                            flushSyncMs = flushSyncMs,
+                            checksumMs = checksumMs,
+                            totalMs = elapsedMs(totalStartNs)
+                        )
+                    )
                 }
             }
-            if (!StreamContainerMuxer.replaceFileSafely(tmpOutput, destinationFile)) {
+
+            val replaceStartNs = System.nanoTime()
+            onStage?.invoke(TransferStage.SAVING, "Saving final file")
+            val replaced = runCatching { replaceAction(tmpOutput, destinationFile) }.getOrDefault(false)
+            replaceMs = elapsedMs(replaceStartNs)
+            if (!replaced) {
                 runCatching { tmpOutput.delete() }
-                return false
+                return AssemblyResult(
+                    success = false,
+                    errorType = AssemblyErrorType.REPLACE_FAILED,
+                    errorMessage = "Could not move assembled file into destination (${destinationFile.name}). Source parts preserved.",
+                    bytesWritten = writtenTotal,
+                    timings = AssemblyStageTimings(
+                        validateMs = validateMs,
+                        mergeMs = mergeMs,
+                        flushSyncMs = flushSyncMs,
+                        checksumMs = checksumMs,
+                        replaceMs = replaceMs,
+                        totalMs = elapsedMs(totalStartNs)
+                    )
+                )
             }
+
             val ok = destinationFile.exists() &&
                 destinationFile.isFile &&
                 destinationFile.canRead() &&
                 destinationFile.length() == totalBytes
-            if (ok) onProgress?.invoke(totalBytes, totalBytes)
-            return ok
-        } catch (_: Exception) {
+            if (!ok) {
+                return AssemblyResult(
+                    success = false,
+                    errorType = AssemblyErrorType.LENGTH_MISMATCH,
+                    errorMessage = "Final destination check failed after assembly (${destinationFile.length()} / $totalBytes bytes).",
+                    bytesWritten = writtenTotal,
+                    timings = AssemblyStageTimings(
+                        validateMs = validateMs,
+                        mergeMs = mergeMs,
+                        flushSyncMs = flushSyncMs,
+                        checksumMs = checksumMs,
+                        replaceMs = replaceMs,
+                        totalMs = elapsedMs(totalStartNs)
+                    )
+                )
+            }
+            onProgress?.invoke(totalBytes, totalBytes)
+            return AssemblyResult(
+                success = true,
+                outputSha256 = computedSha,
+                bytesWritten = totalBytes,
+                timings = AssemblyStageTimings(
+                    validateMs = validateMs,
+                    mergeMs = mergeMs,
+                    flushSyncMs = flushSyncMs,
+                    checksumMs = checksumMs,
+                    replaceMs = replaceMs,
+                    totalMs = elapsedMs(totalStartNs)
+                )
+            )
+        } catch (err: Exception) {
             runCatching { tmpOutput.delete() }
-            return false
+            val errorType = when {
+                isStorageFullError(err) -> AssemblyErrorType.STORAGE_FULL
+                err is SyncFailedException -> AssemblyErrorType.SYNC_FAILED
+                err is SecurityException -> AssemblyErrorType.READ_ERROR
+                err is IOException -> AssemblyErrorType.WRITE_ERROR
+                else -> AssemblyErrorType.IO_ERROR
+            }
+            val detail = when (errorType) {
+                AssemblyErrorType.STORAGE_FULL -> "Not enough storage space to assemble file. Free space and tap Resume."
+                AssemblyErrorType.SYNC_FAILED -> "Storage sync failed (${err.message ?: "sync error"})."
+                AssemblyErrorType.READ_ERROR -> "Failed to read part file (${err.message ?: "access denied"})."
+                AssemblyErrorType.WRITE_ERROR -> "Storage write failed during assembly (${err.message ?: "I/O error"})."
+                else -> "Assembly I/O error: ${err.message ?: err.javaClass.simpleName}."
+            }
+            return AssemblyResult(
+                success = false,
+                errorType = errorType,
+                errorMessage = detail,
+                bytesWritten = writtenTotal,
+                timings = AssemblyStageTimings(
+                    validateMs = validateMs,
+                    mergeMs = mergeMs.takeIf { it > 0L } ?: elapsedMs(mergeStartNs),
+                    flushSyncMs = flushSyncMs,
+                    checksumMs = checksumMs,
+                    replaceMs = replaceMs,
+                    totalMs = elapsedMs(totalStartNs)
+                )
+            )
         }
+    }
+
+    internal fun isStorageFullError(err: Throwable): Boolean {
+        val msg = err.message.orEmpty()
+        return msg.contains("ENOSPC", ignoreCase = true) ||
+            msg.contains("No space left", ignoreCase = true) ||
+            msg.contains("EDQUOT", ignoreCase = true) ||
+            msg.contains("disk quota", ignoreCase = true) ||
+            msg.contains("not enough storage", ignoreCase = true)
     }
 
     /**
@@ -740,9 +1173,30 @@ object DownloadPartStore {
         src: FileChannel,
         position: Long,
         count: Long,
-        dst: FileChannel
+        dst: FileChannel,
+        fallbackBuf: ByteBuffer? = null
     ): Long {
-        val capped = minOf(count, 8L * 1024L * 1024L) // 8 MB steps for Android FileChannel reliability
-        return src.transferTo(position, capped, dst)
+        val capped = minOf(count, 16L * 1024L * 1024L) // 16 MB steps for fast Android FileChannel transfers
+        val direct = try {
+            src.transferTo(position, capped, dst)
+        } catch (_: UnsupportedOperationException) {
+            0L
+        }
+        if (direct > 0L) return direct
+        // Fallback for filesystems/kernels where FileChannel.transferTo returns 0 or is unsupported.
+        val buf = fallbackBuf ?: ByteBuffer.allocate(512 * 1024)
+        buf.clear()
+        val limit = minOf(buf.capacity().toLong(), capped).toInt()
+        buf.limit(limit)
+        val read = src.read(buf, position)
+        if (read <= 0) return read.toLong()
+        buf.flip()
+        var written = 0L
+        while (buf.hasRemaining()) {
+            val w = dst.write(buf)
+            if (w <= 0) break
+            written += w
+        }
+        return written
     }
 }

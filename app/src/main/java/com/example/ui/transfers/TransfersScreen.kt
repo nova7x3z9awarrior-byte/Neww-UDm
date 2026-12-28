@@ -453,10 +453,16 @@ fun TransfersScreen(
                     }
                 } else {
                     items(filtered, key = { it.id }, contentType = { "transfer_item" }) { item ->
+                        val finishedElapsed = if (item.status == DownloadStatus.FINISHED) {
+                            viewModel.downloadEngine.getTimerSnapshot(item.id)?.completedTotalElapsedMs ?: 0L
+                        } else {
+                            0L
+                        }
                         LiveTransferItemRow(
                             item = item,
                             telemetryMapFlow = viewModel.downloadTelemetry,
                             settings = settings,
+                            finishedElapsedMs = finishedElapsed,
                             onTogglePauseResume = { viewModel.togglePauseResume(item) },
                             onOpenMenu = { menuTarget = item },
                             onCardClick = {
@@ -743,6 +749,7 @@ private fun LiveTransferItemRow(
     item: DownloadEntity,
     telemetryMapFlow: StateFlow<Map<String, DownloadLiveTelemetry>>,
     settings: UdmSettings,
+    finishedElapsedMs: Long = 0L,
     onTogglePauseResume: () -> Unit,
     onOpenMenu: () -> Unit,
     onCardClick: () -> Unit
@@ -761,6 +768,7 @@ private fun LiveTransferItemRow(
         item = item,
         settings = settings,
         telemetry = telemetry,
+        finishedElapsedMs = finishedElapsedMs,
         onTogglePauseResume = onTogglePauseResume,
         onOpenMenu = onOpenMenu,
         onCardClick = onCardClick

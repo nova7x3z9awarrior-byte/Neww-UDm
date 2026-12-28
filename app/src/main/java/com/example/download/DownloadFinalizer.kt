@@ -31,17 +31,25 @@ internal class DownloadFinalizer(
 
     private fun lockFor(id: String): Mutex = finalizeLocks.getOrPut(id) { Mutex() }
 
-    suspend fun finalizeCompletedFile(item: DownloadEntity, sourcePartFile: File) {
+    suspend fun finalizeCompletedFile(
+        item: DownloadEntity,
+        sourcePartFile: File,
+        precomputedSha256: String = ""
+    ) {
         lockFor(item.id).withLock {
             try {
-                finalizeCompletedFileLocked(item, sourcePartFile)
+                finalizeCompletedFileLocked(item, sourcePartFile, precomputedSha256)
             } finally {
                 finalizeLocks.remove(item.id)
             }
         }
     }
 
-    private suspend fun finalizeCompletedFileLocked(item: DownloadEntity, sourcePartFile: File) {
+    private suspend fun finalizeCompletedFileLocked(
+        item: DownloadEntity,
+        sourcePartFile: File,
+        precomputedSha256: String = ""
+    ) {
         val activeDir = activeDirProvider()
         val settings = settingsRepository.getCurrent()
         val latestDb = downloadDao.getById(item.id)
@@ -136,28 +144,41 @@ internal class DownloadFinalizer(
         progressTracker.updateFinalizationProgress(
             downloadId = item.id,
             stage = TransferStage.VERIFYING,
-            processedBytes = finalSize,
+            processedBytes = 0L,
             totalBytes = finalSize,
-            percent = 99,
-            detailText = "Verifying"
+            percent = 0,
+            detailText = "Verifying output"
         )
         if (!StreamContainerMuxer.isPlausibleMediaOutput(effectiveSource, effectiveItem.fileName)) {
             throw DownloadAssemblyException("Downloaded file appears invalid or is an HTML error page instead of media.")
         }
-        val sourceSha256 = DownloadHelpers.computeSha256(effectiveSource)
-        if (effectiveItem.expectedChecksum.isNotBlank()) {
-            if (!sourceSha256.equals(effectiveItem.expectedChecksum.trim(), ignoreCase = true)) {
-                throw DownloadAssemblyException("Checksum verification failed. Part files preserved — tap Resume to verify.")
+        val needExplicitHash = effectiveItem.expectedChecksum.isNotBlank()
+        val sourceSha256 = when {
+            remuxedTempFile == null && precomputedSha256.isNotBlank() -> precomputedSha256
+            needExplicitHash -> DownloadHelpers.computeSha256(effectiveSource) { readBytes, totalBytes ->
+                val pct = if (totalBytes > 0L) ((readBytes * 100L) / totalBytes).toInt().coerceIn(0, 99) else null
+                progressTracker.updateFinalizationProgress(
+                    downloadId = item.id,
+                    stage = TransferStage.VERIFYING,
+                    processedBytes = readBytes,
+                    totalBytes = totalBytes,
+                    percent = pct,
+                    detailText = "Verifying output"
+                )
             }
+            else -> ""
+        }
+        if (needExplicitHash && !sourceSha256.equals(effectiveItem.expectedChecksum.trim(), ignoreCase = true)) {
+            throw DownloadAssemblyException("Checksum verification failed. Part files preserved — tap Resume to verify.")
         }
 
         progressTracker.updateFinalizationProgress(
             downloadId = item.id,
             stage = TransferStage.SAVING,
-            processedBytes = finalSize,
+            processedBytes = 0L,
             totalBytes = finalSize,
-            percent = 99,
-            detailText = "Saving"
+            percent = 0,
+            detailText = "Saving final file"
         )
         val categorizedFolder = DownloadHelpers.resolveCategorizedFolder(
             effectiveItem.saveFolder,
@@ -176,7 +197,30 @@ internal class DownloadFinalizer(
                 fileName = effectiveItem.fileName,
                 mimeType = effectiveItem.mimeType,
                 saveFolder = categorizedFolder,
-                expectedSha256 = sourceSha256
+                expectedSha256 = sourceSha256,
+                verifyContentChecksum = needExplicitHash,
+                onProgress = { written, total ->
+                    val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = TransferStage.SAVING,
+                        processedBytes = written,
+                        totalBytes = total,
+                        percent = pct,
+                        detailText = "Saving final file"
+                    )
+                },
+                onVerifyProgress = { readBytes, total ->
+                    val pct = if (total > 0L) ((readBytes * 100L) / total).toInt().coerceIn(0, 99) else null
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = TransferStage.VERIFYING,
+                        processedBytes = readBytes,
+                        totalBytes = total,
+                        percent = pct,
+                        detailText = "Verifying saved file"
+                    )
+                }
             )
             if (exported != null) {
                 exportedContentUri = exported.first
@@ -193,10 +237,27 @@ internal class DownloadFinalizer(
                 sourceFile = effectiveSource,
                 destFile = finalAppFile,
                 expectedSize = finalSize,
-                expectedSha256 = sourceSha256
+                expectedSha256 = sourceSha256,
+                onProgress = { written, total ->
+                    val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = TransferStage.SAVING,
+                        processedBytes = written,
+                        totalBytes = total,
+                        percent = pct,
+                        detailText = "Saving final file"
+                    )
+                }
             )
             if (!verifiedOk) {
-                throw DownloadAssemblyException("Failed to verify saved file integrity. Source file preserved — tap Resume to retry.")
+                val availBytes = runCatching { destDir.usableSpace }.getOrDefault(0L)
+                val msg = if (availBytes in 1L until finalSize) {
+                    "Not enough storage space to save file (need ${finalSize / (1024L * 1024L)} MB, ${availBytes / (1024L * 1024L)} MB available). Source file preserved."
+                } else {
+                    "Failed to verify saved file integrity. Source file preserved — tap Resume to retry."
+                }
+                throw DownloadAssemblyException(msg)
             }
             // Note if renameTo relocated effectiveSource directly so we don't report missing later
             movedSourceDirectly = !effectiveSource.exists()
@@ -218,6 +279,7 @@ internal class DownloadFinalizer(
                 errorMessage = mediaStoreFallbackNote
             )
         )
+        progressTracker.timerStore?.markCompleted(effectiveItem.id)
         downloadDao.deleteChunks(effectiveItem.id)
         DownloadPartStore.deletePartsDir(activeDir, effectiveItem.id)
 
@@ -263,18 +325,22 @@ internal class DownloadFinalizer(
         sourceFile: File,
         destFile: File,
         expectedSize: Long,
-        expectedSha256: String
+        expectedSha256: String,
+        onProgress: ((writtenBytes: Long, totalBytes: Long) -> Unit)? = null
     ): Boolean {
         val parent = destFile.parentFile ?: return false
         if (!parent.exists() && !parent.mkdirs()) return false
 
-        // Prefer atomic rename on same filesystem when possible
+        // Prefer atomic rename on same filesystem when possible (O(1), 0 extra disk space!)
         if (sourceFile.renameTo(destFile)) {
             val ok = destFile.exists() &&
                 destFile.isFile &&
                 destFile.canRead() &&
                 destFile.length() == expectedSize
-            if (ok) return true
+            if (ok) {
+                onProgress?.invoke(expectedSize, expectedSize)
+                return true
+            }
             // Attempt rollback if rename produced unexpected state
             runCatching { destFile.renameTo(sourceFile) }
             return false
@@ -283,9 +349,23 @@ internal class DownloadFinalizer(
         val tmpDest = File(parent, ".${destFile.name}.udmtmp")
         if (tmpDest.exists()) runCatching { tmpDest.delete() }
         return try {
+            val buf = ByteArray(512 * 1024)
+            var writtenTotal = 0L
+            var lastReported = 0L
+            val reportStep = (expectedSize / 100L).coerceIn(512L * 1024L, 4L * 1024L * 1024L)
+            onProgress?.invoke(0L, expectedSize)
             FileInputStream(sourceFile).use { input ->
                 FileOutputStream(tmpDest, false).use { output ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        output.write(buf, 0, r)
+                        writtenTotal += r
+                        if (onProgress != null && (writtenTotal - lastReported >= reportStep || writtenTotal == expectedSize)) {
+                            lastReported = writtenTotal
+                            onProgress.invoke(writtenTotal, expectedSize)
+                        }
+                    }
                     output.flush()
                     runCatching { output.fd.sync() }
                 }

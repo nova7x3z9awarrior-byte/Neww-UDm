@@ -84,7 +84,8 @@ class DownloadEngine(
     private val _postQueueEvents = MutableSharedFlow<PostQueueEvent>(extraBufferCapacity = 4)
     val postQueueEvents: SharedFlow<PostQueueEvent> = _postQueueEvents.asSharedFlow()
 
-    val progressTracker = DownloadProgressTracker(scope)
+    val timerStore = DownloadTimerStore(context)
+    val progressTracker = DownloadProgressTracker(scope, timerStore = timerStore)
     val totalNetworkSpeedBps: StateFlow<Long> = progressTracker.totalNetworkSpeedBps
     val telemetryById: StateFlow<Map<String, DownloadLiveTelemetry>> = progressTracker.telemetryById
     val bulkQueueState: StateFlow<BulkQueueState> = progressTracker.bulkQueueState
@@ -160,6 +161,7 @@ class DownloadEngine(
     init {
         scope.launch {
             applyDispatcherLimits(settingsRepository.getCurrent())
+            timerStore.freezeOpenSegmentsOnStartup()
             recoverInterruptedDownloads()
             ensureScheduleWatcherIfNeeded()
         }
@@ -749,6 +751,7 @@ class DownloadEngine(
             }
             if (item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.QUEUED || item.status == DownloadStatus.MUXING) {
                 progressTracker.markPausing(id, item.downloadedBytes, item.totalBytes)
+                timerStore.pause(id)
                 val msg = if (item.status == DownloadStatus.MUXING) "Merge paused — tap Resume" else ""
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED, msg)
                 cancelAndJoinJob(id)
@@ -756,6 +759,7 @@ class DownloadEngine(
                     transferRunner.flushPersistedByteProgress(id)
                 }
             } else {
+                timerStore.pause(id)
                 cancelAndJoinJob(id)
             }
             progressTracker.clearItem(id)
@@ -802,6 +806,7 @@ class DownloadEngine(
                     liveStopFlags.getOrPut(id) { AtomicBoolean(false) }.set(true)
                 }
                 progressTracker.markPausing(id, item.downloadedBytes, item.totalBytes)
+                timerStore.pause(id)
                 val pauseMsg = if (item.status == DownloadStatus.MUXING) "Merge paused — tap Resume" else ""
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED, pauseMsg)
                 FfmpegMediaEngine.cancelSession(id)
@@ -960,6 +965,7 @@ class DownloadEngine(
                     }
                 }
                 mediaStore.cleanupWorkingFiles(id)
+                timerStore.clear(id)
                 downloadDao.deleteChunks(id)
                 val resolvedName = newName?.takeIf { it.isNotBlank() }?.let(::sanitizeFileName) ?: existing.fileName
                 val updatedHeaders = if (!newReferer.isNullOrBlank()) {
@@ -1266,6 +1272,7 @@ class DownloadEngine(
             } else {
                 mediaStore.cleanupWorkingFiles(id)
             }
+            timerStore.clear(id)
             downloadDao.deleteChunks(id)
             downloadDao.deleteById(id)
         }
@@ -1346,6 +1353,7 @@ class DownloadEngine(
                     return
                 }
 
+                timerStore.startOrResumeActive(id)
                 downloadDao.updateStatus(id, DownloadStatus.DOWNLOADING)
                 val isStreamItem = isDashItem(item) || item.isHls
                 val rawDecoded = decodeHeaders(item.headersJson)
@@ -1385,20 +1393,24 @@ class DownloadEngine(
                 }
             }
         } catch (pg: PauseForGuardException) {
+            timerStore.pause(id)
             progressTracker.clearItem(id)
             downloadDao.updateStatus(id, DownloadStatus.PAUSED, pg.reason)
             if (pg.reason.startsWith("Scheduled for", ignoreCase = true)) {
                 ensureScheduleWatcherIfNeeded()
             }
         } catch (_: CancellationException) {
+            timerStore.pause(id)
             progressTracker.clearItem(id)
         } catch (ae: DownloadAssemblyException) {
             // R6: Local assembly/verification failure is NOT a network/offline error and NEVER an HTTP 403.
+            timerStore.pause(id)
             progressTracker.clearItem(id)
             val errMsg = DownloadHelpers.formatUserFacingError(ae.message, fallback = "Assembly failed. Part files preserved.")
             downloadDao.updateStatus(id, DownloadStatus.ERROR, errMsg)
             DownloadForegroundService.notifyError(context, currentFileName, errMsg, latestSettings)
         } catch (e: Throwable) {
+            timerStore.pause(id)
             progressTracker.clearItem(id)
             if (e !is DownloadHttpException && !DownloadNetworkProber.isAnyNetworkConnected(context)) {
                 autoPausedForNetwork.add(id)
@@ -1784,7 +1796,8 @@ class DownloadEngine(
             partsDir = partsDir,
             chunks = candidateChunks,
             totalBytes = item.totalBytes,
-            checksums = loadedManifest?.checksums.orEmpty()
+            checksums = loadedManifest?.checksums.orEmpty(),
+            verifyChecksums = false
         ).isReady
     }
 
@@ -1841,45 +1854,77 @@ class DownloadEngine(
                 )
                 if (preInspection.isReady) {
                     val job = coroutineContext[Job]
+                    timerStore.startOrResumeAssembly(item.id)
+                    var currentStage = TransferStage.ASSEMBLING
+                    var currentDetail = "Assembling parts"
+                    var lastWrittenBytes = 0L
                     progressTracker.updateFinalizationProgress(
                         downloadId = item.id,
                         stage = TransferStage.ASSEMBLING,
                         processedBytes = 0L,
                         totalBytes = item.totalBytes,
                         percent = 0,
-                        detailText = "Assembling"
+                        detailText = currentDetail
                     )
                     downloadDao.updateStatus(item.id, DownloadStatus.MUXING, "Assembling parts")
-                    val assembledOk = DownloadPartStore.assemblePartsToFile(
+                    val assemblyResult = DownloadPartStore.assemblePartsDetailed(
                         partsDir = partsDirPre,
                         chunks = candidateChunks,
                         totalBytes = item.totalBytes,
                         destinationFile = partFilePre,
                         checksums = candidateChecksums,
+                        expectedOutputChecksum = item.expectedChecksum,
+                        skipPreValidationChecksums = true,
+                        allowSinglePartMove = true,
+                        onStage = { stage, detail ->
+                            currentStage = stage
+                            currentDetail = detail
+                            val pct = if (item.totalBytes > 0L) ((lastWrittenBytes * 100L) / item.totalBytes).toInt().coerceIn(0, 99) else null
+                            progressTracker.updateFinalizationProgress(
+                                downloadId = item.id,
+                                stage = stage,
+                                processedBytes = lastWrittenBytes,
+                                totalBytes = item.totalBytes,
+                                percent = pct,
+                                detailText = detail
+                            )
+                        },
                         onProgress = { written, total ->
+                            lastWrittenBytes = written
                             val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
                             progressTracker.updateFinalizationProgress(
                                 downloadId = item.id,
-                                stage = TransferStage.ASSEMBLING,
+                                stage = currentStage,
                                 processedBytes = written,
                                 totalBytes = total,
                                 percent = pct,
-                                detailText = "Assembling"
+                                detailText = currentDetail
                             )
                         },
                         isCancelled = { job?.isActive == false }
                     )
                     coroutineContext.ensureActive()
-                    if (!assembledOk) {
+                    android.util.Log.i(
+                        "DownloadEngine",
+                        "Fast-path assembly for ${item.id} ok=${assemblyResult.success} type=${assemblyResult.errorType} " +
+                            "directMove=${assemblyResult.usedDirectSinglePartMove} " +
+                            "validateMs=${assemblyResult.timings.validateMs} mergeMs=${assemblyResult.timings.mergeMs} " +
+                            "flushMs=${assemblyResult.timings.flushSyncMs} checksumMs=${assemblyResult.timings.checksumMs} " +
+                            "replaceMs=${assemblyResult.timings.replaceMs} totalMs=${assemblyResult.timings.totalMs}"
+                    )
+                    if (!assemblyResult.success) {
                         progressTracker.clearItem(item.id)
+                        val partLabel = DownloadPartStore.formatPartCountLabel(preInspection.validParts, preInspection.totalParts)
                         throw DownloadAssemblyException(
-                            "Local assembly failed. All ${preInspection.totalParts} valid part files preserved — tap Resume to retry assembly."
+                            message = "${assemblyResult.errorMessage} ($partLabel preserved — tap Resume to retry assembly.)",
+                            missingOrInvalidParts = assemblyResult.affectedPartIndexes
                         )
                     }
                     val latestName = downloadDao.getById(item.id)?.fileName ?: item.fileName
                     finalizeCompletedFile(
-                        item.copy(fileName = latestName, mimeType = guessMimeType(latestName)),
-                        partFilePre
+                        item = item.copy(fileName = latestName, mimeType = guessMimeType(latestName)),
+                        sourcePartFile = partFilePre,
+                        precomputedSha256 = assemblyResult.outputSha256
                     )
                     return
                 }
@@ -2221,8 +2266,13 @@ class DownloadEngine(
         httpClient = httpClient
     )
 
-    private suspend fun finalizeCompletedFile(item: DownloadEntity, sourcePartFile: File) =
-        finalizer.finalizeCompletedFile(item, sourcePartFile)
+    fun getTimerSnapshot(id: String): DownloadTimerStore.TimerSnapshot? = timerStore.snapshot(id)
+
+    private suspend fun finalizeCompletedFile(
+        item: DownloadEntity,
+        sourcePartFile: File,
+        precomputedSha256: String = ""
+    ) = finalizer.finalizeCompletedFile(item, sourcePartFile, precomputedSha256)
 
     fun isCurrentlyOnMeteredNetwork(): Boolean = DownloadNetworkProber.isCurrentlyOnMeteredNetwork(context)
 
