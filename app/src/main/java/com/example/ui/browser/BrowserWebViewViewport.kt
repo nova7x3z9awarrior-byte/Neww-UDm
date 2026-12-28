@@ -104,6 +104,9 @@ internal fun BoxScope.BrowserWebViewViewport(
                     onFullscreenHide = onFullscreenHide,
                     onLoadFinished = onLoadFinished,
                     onLongPressTarget = onLongPressTarget,
+                    onScrollYChanged = { newScrollY ->
+                        viewModel.updateTabScrollY(activeTab.id, newScrollY)
+                    },
                     onFindDomChanged = onFindDomChanged,
                     isPullToRefreshEnabled = { ptrEnabled },
                     onPullStateChanged = onPullStateChanged,

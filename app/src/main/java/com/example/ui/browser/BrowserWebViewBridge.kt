@@ -317,9 +317,12 @@ internal class UdmJsBridge(
         val effectiveReferer = frameUrl.takeIf {
             it.startsWith("http://", true) || it.startsWith("https://", true)
         } ?: page
+        val sameSiteRef = com.example.network.HttpCompatibility.isSameSite(url, effectiveReferer)
         val cookie = runCatching {
-            CookieManager.getInstance().getCookie(url)
-                ?: CookieManager.getInstance().getCookie(effectiveReferer)
+            val direct = CookieManager.getInstance().getCookie(url).orEmpty()
+            if (direct.isNotBlank()) direct
+            else if (sameSiteRef) CookieManager.getInstance().getCookie(effectiveReferer).orEmpty()
+            else ""
         }.getOrNull().orEmpty()
         val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(appContext)
         val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(

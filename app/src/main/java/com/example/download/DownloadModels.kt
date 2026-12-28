@@ -74,6 +74,27 @@ class PauseForGuardException(val reason: String) : CancellationException(reason)
 
 class RangeNotSupportedException : IllegalStateException("Server did not honor byte range")
 
+/**
+ * Thrown when local part validation, assembly, or finalization fails.
+ * Kept strictly separate from HTTP network errors so valid parts are preserved and
+ * callers never misreport a local assembly failure as an expired link / HTTP 403.
+ */
+class DownloadAssemblyException(
+    message: String,
+    val missingOrInvalidParts: List<Int> = emptyList(),
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
+/**
+ * Thrown when a remote HTTP request (probe or specific part download) fails with an HTTP status code.
+ */
+class DownloadHttpException(
+    val httpCode: Int,
+    val partIndex: Int? = null,
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
 internal data class ProbeResult(
     val contentLength: Long,
     val acceptRanges: Boolean,
@@ -82,7 +103,8 @@ internal data class ProbeResult(
     val responseHeaders: Map<String, String> = emptyMap(),
     val lastModified: String = "",
     val probeFailed: Boolean = false,
-    val httpCode: Int = 0
+    val httpCode: Int = 0,
+    val accessDiagnosis: com.example.network.HttpCompatibility.HttpAccessDiagnosis? = null
 )
 
 sealed class RefreshLinkResult {

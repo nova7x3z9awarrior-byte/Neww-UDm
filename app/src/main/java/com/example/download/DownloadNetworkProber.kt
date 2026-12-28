@@ -32,7 +32,10 @@ internal object DownloadNetworkProber {
         "transfer-encoding", "keep-alive", "te", "trailer"
     )
 
-    fun sanitizeHeaders(raw: Map<String, String>): Map<String, String> {
+    fun sanitizeHeaders(
+        raw: Map<String, String>,
+        includeDerivedOrigin: Boolean = true
+    ): Map<String, String> {
         if (raw.isEmpty()) return emptyMap()
         val cleaned = buildMap {
             raw.forEach { (k, v) ->
@@ -43,7 +46,7 @@ internal object DownloadNetworkProber {
             }
         }.toMutableMap()
         val hasOrigin = cleaned.keys.any { it.equals("Origin", ignoreCase = true) }
-        if (!hasOrigin) {
+        if (includeDerivedOrigin && !hasOrigin) {
             val ref = cleaned.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
             deriveOrigin(ref)?.let { cleaned["Origin"] = it }
         }
@@ -276,9 +279,17 @@ internal object DownloadNetworkProber {
         url: String,
         headers: Map<String, String>,
         httpClient: OkHttpClient,
-        parentJob: Job? = null
+        parentJob: Job? = null,
+        allowPlainGetFallbackOn403: Boolean = false
     ): ProbeResult {
-        val safeHeaders = sanitizeHeaders(headers)
+        val isSigned = com.example.network.HttpCompatibility.isSignedMediaUrl(url)
+        val mergedHeaders = com.example.network.HttpCompatibility.mergeLiveCookiesForUrl(url, headers)
+        val hasExplicitOrigin = mergedHeaders.keys.any { it.equals("Origin", ignoreCase = true) }
+        val safeHeaders = sanitizeHeaders(mergedHeaders, includeDerivedOrigin = !isSigned)
+        val hadCookie = safeHeaders.keys.any { it.equals("Cookie", ignoreCase = true) && !safeHeaders[it].isNullOrBlank() }
+        val hadReferer = safeHeaders.keys.any { it.equals("Referer", ignoreCase = true) && !safeHeaders[it].isNullOrBlank() }
+        val hadOrigin = safeHeaders.keys.any { it.equals("Origin", ignoreCase = true) && !safeHeaders[it].isNullOrBlank() }
+
         val headReq = Request.Builder().url(url).head().apply {
             safeHeaders.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
             header("Accept-Encoding", "identity")
@@ -333,17 +344,37 @@ internal object DownloadNetworkProber {
         val rangeCancelHandle = parentJob?.invokeOnCompletion { cause ->
             if (cause != null) runCatching { rangeCall.cancel() }
         }
-        return try {
+        val rangeResult = try {
             runCatching {
                 rangeCall.execute().use { resp ->
+                    val respMap = buildMap {
+                        for (i in 0 until resp.headers.size) {
+                            put(resp.headers.name(i), resp.headers.value(i))
+                        }
+                    }
                     if (!resp.isSuccessful && resp.code != 206 && resp.code != 416) {
+                        val diagnosis = if (resp.code == 401 || resp.code == 403 || resp.code == 410) {
+                            val snippet = com.example.network.HttpCompatibility.readBoundedErrorSnippet(resp.body)
+                            com.example.network.HttpCompatibility.classifyHttpForbidden(
+                                httpCode = resp.code,
+                                requestUrl = url,
+                                hadRange = true,
+                                hadCookie = hadCookie,
+                                hadReferer = hadReferer,
+                                hadOrigin = hadOrigin,
+                                responseHeaders = respMap,
+                                bodySnippet = snippet
+                            )
+                        } else null
                         return@use ProbeResult(
                             contentLength = -1L,
                             acceptRanges = false,
                             etag = "",
                             suggestedName = null,
+                            responseHeaders = respMap,
                             probeFailed = true,
-                            httpCode = resp.code
+                            httpCode = resp.code,
+                            accessDiagnosis = diagnosis
                         )
                     }
                     val cr = resp.header("Content-Range")
@@ -359,11 +390,6 @@ internal object DownloadNetworkProber {
                         (resp.code != 206 && resp.header("Accept-Ranges")?.contains("bytes", true) == true)
                     val disp = resp.header("Content-Disposition")
                     val name = parseContentDispositionFileName(disp)
-                    val respMap = buildMap {
-                        for (i in 0 until resp.headers.size) {
-                            put(resp.headers.name(i), resp.headers.value(i))
-                        }
-                    }
                     ProbeResult(
                         contentLength = total,
                         acceptRanges = acceptRanges,
@@ -378,6 +404,76 @@ internal object DownloadNetworkProber {
             }.getOrDefault(ProbeResult(-1L, false, "", null, probeFailed = true))
         } finally {
             rangeCancelHandle?.dispose()
+        }
+
+        val shouldTryPlainGet = rangeResult.probeFailed &&
+            parentJob?.isCancelled != true &&
+            !com.example.network.HttpCompatibility.hasExpiredTimestampInUrl(url) &&
+            (
+                (allowPlainGetFallbackOn403 && (rangeResult.httpCode == 403 || rangeResult.httpCode == 416)) ||
+                    rangeResult.accessDiagnosis?.category == com.example.network.HttpCompatibility.HttpAccessCategory.RANGE_NOT_ALLOWED
+            )
+        if (!shouldTryPlainGet) return rangeResult
+
+        val plainHeaders = if (!hasExplicitOrigin) {
+            safeHeaders.filterKeys { !it.equals("Origin", ignoreCase = true) }
+        } else {
+            safeHeaders
+        }
+        val plainReq = Request.Builder().url(url).get()
+            .apply {
+                plainHeaders.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+            }
+            .build()
+        val plainCall = httpClient.newCall(plainReq)
+        val plainCancelHandle = parentJob?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { plainCall.cancel() }
+        }
+        return try {
+            runCatching {
+                plainCall.execute().use { resp ->
+                    val respMap = buildMap {
+                        for (i in 0 until resp.headers.size) {
+                            put(resp.headers.name(i), resp.headers.value(i))
+                        }
+                    }
+                    if (!resp.isSuccessful) {
+                        val diagnosis = if (resp.code == 401 || resp.code == 403 || resp.code == 410) {
+                            val snippet = com.example.network.HttpCompatibility.readBoundedErrorSnippet(resp.body)
+                            com.example.network.HttpCompatibility.classifyHttpForbidden(
+                                httpCode = resp.code,
+                                requestUrl = url,
+                                hadRange = false,
+                                hadCookie = hadCookie,
+                                hadReferer = hadReferer,
+                                hadOrigin = plainHeaders.keys.any { it.equals("Origin", ignoreCase = true) },
+                                responseHeaders = respMap,
+                                bodySnippet = snippet
+                            )
+                        } else null
+                        return@use rangeResult.copy(
+                            httpCode = resp.code,
+                            responseHeaders = respMap,
+                            accessDiagnosis = diagnosis ?: rangeResult.accessDiagnosis
+                        )
+                    }
+                    val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    val disp = resp.header("Content-Disposition")
+                    val name = parseContentDispositionFileName(disp)
+                    ProbeResult(
+                        contentLength = total,
+                        acceptRanges = false,
+                        etag = resp.header("ETag") ?: "",
+                        suggestedName = name,
+                        responseHeaders = respMap,
+                        lastModified = resp.header("Last-Modified") ?: "",
+                        probeFailed = false,
+                        httpCode = resp.code
+                    )
+                }
+            }.getOrDefault(rangeResult)
+        } finally {
+            plainCancelHandle?.dispose()
         }
     }
 

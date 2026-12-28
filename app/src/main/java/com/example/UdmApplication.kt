@@ -61,6 +61,7 @@ class UdmApplication : Application() {
         okHttpClient = OkHttpClient.Builder()
             .dispatcher(baseDispatcher)
             .dns(cloudflareDohDns)
+            .cookieJar(com.example.network.HttpCompatibility.WebViewCookieJar())
             .addInterceptor { chain ->
                 val original = chain.request()
                 val reqBuilder = original.newBuilder()
@@ -69,6 +70,8 @@ class UdmApplication : Application() {
                 }
                 chain.proceed(reqBuilder.build())
             }
+            .addInterceptor(com.example.network.HttpCompatibility.RequestContextEnrichInterceptor())
+            .addNetworkInterceptor(com.example.network.HttpCompatibility.CrossDomainRedirectGuardInterceptor())
             .retryOnConnectionFailure(true)
             .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
             .connectTimeout(20, TimeUnit.SECONDS)

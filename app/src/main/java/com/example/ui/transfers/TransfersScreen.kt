@@ -108,6 +108,8 @@ fun TransfersScreen(
     var redownloadOptsTarget by remember { mutableStateOf<DownloadEntity?>(null) }
     var speedCapTarget by remember { mutableStateOf<DownloadEntity?>(null) }
     var containerTarget by remember { mutableStateOf<DownloadEntity?>(null) }
+    var deleteConfirmTarget by remember { mutableStateOf<DownloadEntity?>(null) }
+    var showClearFinishedConfirm by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
 
@@ -404,7 +406,7 @@ fun TransfersScreen(
                                 .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(p.surface2)
-                                .clickable { viewModel.clearFinishedDownloads() }
+                                .clickable { showClearFinishedConfirm = true }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                                 .testTag("clear_finished_btn")
                         ) {
@@ -553,9 +555,44 @@ fun TransfersScreen(
             },
             onDeleteAndRemove = { item ->
                 menuTarget = null
-                viewModel.downloadEngine.removeDownload(item.id, deleteLocalFile = true)
-                viewModel.showToast("File deleted & removed")
+                deleteConfirmTarget = item
             }
+        )
+    }
+
+    deleteConfirmTarget?.let { item ->
+        com.example.ui.components.ConfirmDestructiveDialog(
+            title = "Delete file permanently?",
+            subtitle = item.fileName,
+            message = "This will remove \"${item.fileName}\" from your phone storage (including Downloads and partial files) and delete it from the list. This cannot be undone.",
+            confirmLabel = "Delete",
+            cancelLabel = "Cancel",
+            onConfirm = {
+                deleteConfirmTarget = null
+                viewModel.downloadEngine.removeDownload(item.id, deleteLocalFile = true) { allDeleted ->
+                    if (allDeleted) {
+                        viewModel.showToast("File deleted completely from device")
+                    } else {
+                        viewModel.showToast("Removed from list; Android blocked deleting an external file copy")
+                    }
+                }
+            },
+            onDismiss = { deleteConfirmTarget = null }
+        )
+    }
+
+    if (showClearFinishedConfirm) {
+        com.example.ui.components.ConfirmDestructiveDialog(
+            title = "Clear finished downloads?",
+            message = "This removes completed entries from the Transfers list. Your saved files stay on the device.",
+            confirmLabel = "Clear",
+            cancelLabel = "Cancel",
+            onConfirm = {
+                showClearFinishedConfirm = false
+                viewModel.clearFinishedDownloads()
+                viewModel.showToast("Finished downloads cleared")
+            },
+            onDismiss = { showClearFinishedConfirm = false }
         )
     }
 

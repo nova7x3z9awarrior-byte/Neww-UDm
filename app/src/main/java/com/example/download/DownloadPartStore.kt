@@ -95,6 +95,174 @@ object DownloadPartStore {
         return minOf(maxAllowed, sizeTierMax, byMinSlice).coerceAtLeast(1)
     }
 
+    enum class PartIssueType {
+        NO_CHUNKS,
+        INVALID_TOTAL_SIZE,
+        DUPLICATE_INDEX,
+        INVALID_RANGE,
+        GAP_OR_OVERLAP,
+        TOTAL_MISMATCH,
+        MISSING_FILE,
+        UNREADABLE_FILE,
+        INCOMPLETE_FILE,
+        OVERSIZED_FILE,
+        CHECKSUM_MISMATCH
+    }
+
+    data class PartIssue(
+        val type: PartIssueType,
+        val chunkIndex: Int?,
+        val detail: String
+    )
+
+    data class AssemblyInspection(
+        val isReady: Boolean,
+        val totalParts: Int,
+        val validParts: Int,
+        val issues: List<PartIssue>
+    ) {
+        val affectedPartIndexes: List<Int>
+            get() = issues.mapNotNull { it.chunkIndex }.distinct()
+
+        fun summarize(): String {
+            if (isReady) return "All $totalParts part(s) verified."
+            val first = issues.firstOrNull()?.detail ?: "Invalid part state."
+            return if (issues.size > 1) "$first (+${issues.size - 1} more issue(s))" else first
+        }
+    }
+
+    /**
+     * Thoroughly inspects all chunks and part files on disk before assembly.
+     * Verifies unique non-negative indexes, gap-free non-overlapping byte ranges covering
+     * [0, totalBytes - 1], file existence/readability, exact expected length, and optional SHA-256.
+     */
+    fun inspectPartsForAssembly(
+        partsDir: File,
+        chunks: List<DownloadChunkEntity>,
+        totalBytes: Long,
+        checksums: Map<Int, String> = emptyMap()
+    ): AssemblyInspection {
+        if (chunks.isEmpty()) {
+            return AssemblyInspection(
+                isReady = false,
+                totalParts = 0,
+                validParts = 0,
+                issues = listOf(PartIssue(PartIssueType.NO_CHUNKS, null, "No part records found."))
+            )
+        }
+        if (totalBytes <= 0L) {
+            return AssemblyInspection(
+                isReady = false,
+                totalParts = chunks.size,
+                validParts = 0,
+                issues = listOf(PartIssue(PartIssueType.INVALID_TOTAL_SIZE, null, "Expected file size is unknown."))
+            )
+        }
+
+        val issues = mutableListOf<PartIssue>()
+        val seenIndexes = HashSet<Int>(chunks.size)
+        val seenNames = HashSet<String>(chunks.size)
+        val sorted = chunks.sortedBy { it.startByte }
+        var expectedStart = 0L
+        var validCount = 0
+
+        for (chunk in sorted) {
+            if (chunk.chunkIndex < 0) {
+                issues.add(PartIssue(PartIssueType.INVALID_RANGE, chunk.chunkIndex, "Negative part index ${chunk.chunkIndex}."))
+                continue
+            }
+            val physicalName = "part_%03d.bin".format(chunk.chunkIndex)
+            if (!seenIndexes.add(chunk.chunkIndex) || !seenNames.add(physicalName)) {
+                issues.add(PartIssue(PartIssueType.DUPLICATE_INDEX, chunk.chunkIndex, "Duplicate part index #${chunk.chunkIndex}."))
+                continue
+            }
+            if (chunk.startByte < 0L || chunk.endByte < chunk.startByte) {
+                issues.add(
+                    PartIssue(
+                        PartIssueType.INVALID_RANGE,
+                        chunk.chunkIndex,
+                        "Invalid byte range on part #${chunk.chunkIndex} (${chunk.startByte}..${chunk.endByte})."
+                    )
+                )
+                continue
+            }
+            if (chunk.startByte != expectedStart) {
+                issues.add(
+                    PartIssue(
+                        PartIssueType.GAP_OR_OVERLAP,
+                        chunk.chunkIndex,
+                        "Byte gap or overlap at part #${chunk.chunkIndex} (expected start $expectedStart, found ${chunk.startByte})."
+                    )
+                )
+            }
+            expectedStart = chunk.endByte + 1L
+
+            val expLen = expectedLength(chunk)
+            val f = partFileInDir(partsDir, chunk.chunkIndex)
+            if (!f.exists() || !f.isFile) {
+                issues.add(PartIssue(PartIssueType.MISSING_FILE, chunk.chunkIndex, "Part #${chunk.chunkIndex + 1} is missing on disk."))
+                continue
+            }
+            if (!f.canRead()) {
+                issues.add(PartIssue(PartIssueType.UNREADABLE_FILE, chunk.chunkIndex, "Part #${chunk.chunkIndex + 1} is not readable."))
+                continue
+            }
+            val actualLen = f.length()
+            if (actualLen < expLen) {
+                issues.add(
+                    PartIssue(
+                        PartIssueType.INCOMPLETE_FILE,
+                        chunk.chunkIndex,
+                        "Part #${chunk.chunkIndex + 1} is incomplete ($actualLen / $expLen bytes)."
+                    )
+                )
+                continue
+            }
+            if (actualLen > expLen) {
+                issues.add(
+                    PartIssue(
+                        PartIssueType.OVERSIZED_FILE,
+                        chunk.chunkIndex,
+                        "Part #${chunk.chunkIndex + 1} has unexpected length ($actualLen > $expLen bytes)."
+                    )
+                )
+                continue
+            }
+            val expectedSha = checksums[chunk.chunkIndex]?.trim().orEmpty()
+            if (expectedSha.isNotEmpty()) {
+                val actualSha = computeFileSha256(f)
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    issues.add(
+                        PartIssue(
+                            PartIssueType.CHECKSUM_MISMATCH,
+                            chunk.chunkIndex,
+                            "Part #${chunk.chunkIndex + 1} failed checksum verification."
+                        )
+                    )
+                    continue
+                }
+            }
+            validCount++
+        }
+
+        if (expectedStart != totalBytes) {
+            issues.add(
+                PartIssue(
+                    PartIssueType.TOTAL_MISMATCH,
+                    null,
+                    "Part ranges end at $expectedStart bytes instead of $totalBytes bytes."
+                )
+            )
+        }
+
+        return AssemblyInspection(
+            isReady = issues.isEmpty(),
+            totalParts = chunks.size,
+            validParts = validCount,
+            issues = issues
+        )
+    }
+
     /**
      * Checks that every segment file exists, matches its expected length and optional SHA-256
      * checksum, and covers [0, totalBytes - 1] with zero gaps, overlaps, or duplicate indexes.
@@ -104,24 +272,7 @@ object DownloadPartStore {
         chunks: List<DownloadChunkEntity>,
         totalBytes: Long,
         checksums: Map<Int, String> = emptyMap()
-    ): Boolean {
-        val sorted = chunks.sortedBy { it.startByte }
-        if (!isValidPartition(sorted, totalBytes)) return false
-        for (chunk in sorted) {
-            val f = partFileInDir(partsDir, chunk.chunkIndex)
-            if (!f.exists() || f.length() != expectedLength(chunk)) {
-                return false
-            }
-            val expectedSha = checksums[chunk.chunkIndex]?.trim().orEmpty()
-            if (expectedSha.isNotEmpty()) {
-                val actualSha = computeFileSha256(f)
-                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                    return false
-                }
-            }
-        }
-        return true
-    }
+    ): Boolean = inspectPartsForAssembly(partsDir, chunks, totalBytes, checksums).isReady
 
     /**
      * Verifies whether a saved list of chunks forms a gap-free, non-overlapping partition
@@ -305,7 +456,9 @@ object DownloadPartStore {
         val sorted = chunks.sortedBy { it.startByte }
         if (!validatePartsForAssembly(partsDir, sorted, totalBytes, checksums)) return false
 
-        val tmpOutput = File(destinationFile.parentFile, "${destinationFile.name}.assembling")
+        val parentDir = destinationFile.absoluteFile.parentFile ?: return false
+        if (!parentDir.exists() && !parentDir.mkdirs()) return false
+        val tmpOutput = File(parentDir, "${destinationFile.name}.assembling")
         if (tmpOutput.exists()) tmpOutput.delete()
 
         var writtenTotal = 0L
@@ -324,6 +477,9 @@ object DownloadPartStore {
                     FileInputStream(partFile).use { fis ->
                         val inChannel = fis.channel
                         val size = inChannel.size()
+                        if (size != expectedLength(chunk)) {
+                            throw IllegalStateException("Part ${chunk.chunkIndex} length changed during assembly ($size != ${expectedLength(chunk)})")
+                        }
                         var pos = 0L
                         while (pos < size) {
                             if (isCancelled()) {
@@ -344,8 +500,9 @@ object DownloadPartStore {
                     }
                 }
                 fos.flush()
+                runCatching { fos.fd.sync() }
             }
-            if (isCancelled() || writtenTotal != totalBytes || tmpOutput.length() != totalBytes) {
+            if (isCancelled() || writtenTotal != totalBytes || !tmpOutput.canRead() || tmpOutput.length() != totalBytes) {
                 tmpOutput.delete()
                 return false
             }
@@ -360,7 +517,10 @@ object DownloadPartStore {
                 runCatching { tmpOutput.delete() }
                 return false
             }
-            val ok = destinationFile.exists() && destinationFile.length() == totalBytes
+            val ok = destinationFile.exists() &&
+                destinationFile.isFile &&
+                destinationFile.canRead() &&
+                destinationFile.length() == totalBytes
             if (ok) onProgress?.invoke(totalBytes, totalBytes)
             return ok
         } catch (_: Exception) {

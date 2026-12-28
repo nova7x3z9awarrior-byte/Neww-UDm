@@ -322,7 +322,27 @@ fun BrowserScreen(
         addressValue = TextFieldValue(activeTab.url, TextRange.Zero)
     }
 
-    BackHandler(enabled = fullscreenCustomView != null || isAddressFocused || showTabsDrawer || showMenuDrawer || showFindBar || hasPage || activeTab.pageError != null || tabs.size > 1) {
+    val backDispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+    var passThroughBack by remember { mutableStateOf(false) }
+    LaunchedEffect(passThroughBack) {
+        if (passThroughBack) {
+            backDispatcher?.onBackPressed()
+            passThroughBack = false
+        }
+    }
+
+    BackHandler(
+        enabled = !passThroughBack && (
+            fullscreenCustomView != null ||
+                isAddressFocused ||
+                showTabsDrawer ||
+                showMenuDrawer ||
+                showFindBar ||
+                hasPage ||
+                activeTab.pageError != null ||
+                tabs.size > 1
+            )
+    ) {
         when {
             fullscreenCustomView != null -> {
                 fullscreenCallback?.onCustomViewHidden()
@@ -338,7 +358,11 @@ fun BrowserScreen(
                 findMatchSummary = "0/0"
                 viewModel.getWebView(activeTab.id)?.clearMatches()
             }
-            else -> viewModel.handleBrowserBack()
+            else -> {
+                if (!viewModel.handleBrowserBack()) {
+                    passThroughBack = true
+                }
+            }
         }
     }
 

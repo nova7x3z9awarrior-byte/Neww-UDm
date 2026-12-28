@@ -225,7 +225,16 @@ internal class DownloadTransferRunner(
                 progressTracker?.updateNetworkProgress(
                     downloadId = downloadId,
                     downloadedBytes = currentBytes,
-                    totalBytes = totalBytes
+                    totalBytes = totalBytes,
+                    detailText = if (totalBytes > 0L) {
+                        val done = completedSet.size
+                        val totalP = chunkState.size
+                        if (done < totalP && currentBytes >= totalBytes - 1024L * 1024L) {
+                            "Finishing part ${done + 1}/$totalP"
+                        } else {
+                            "Part ${minOf(done + 1, totalP)}/$totalP"
+                        }
+                    } else ""
                 )
                 downloadDao.updateProgress(
                     id = downloadId,
@@ -349,7 +358,9 @@ internal class DownloadTransferRunner(
                                     )
                                     val finalEnd = endByteRef.get()
                                     val finalCursor = cursorRef.get()
-                                    if (finalCursor > finalEnd) {
+                                    val expectedFinalLen = (finalEnd - taskChunk.startByte + 1L).coerceAtLeast(0L)
+                                    val actualFinalLen = if (partFile.exists() && partFile.isFile) partFile.length() else -1L
+                                    if (finalCursor > finalEnd && actualFinalLen == expectedFinalLen) {
                                         val completedSha = DownloadPartStore.computeFileSha256(partFile)
                                         completedSet.add(taskChunk.chunkIndex)
                                         if (completedSha.isNotEmpty()) {
@@ -377,6 +388,18 @@ internal class DownloadTransferRunner(
                                             }
                                         }
                                     }
+                                } catch (he: DownloadHttpException) {
+                                    val doneParts = completedSet.size
+                                    val totalPartsNow = chunkState.size
+                                    val savedKb = totalDownloaded.get().coerceAtLeast(0L) / 1024L
+                                    val partLabel = (he.partIndex ?: taskChunk.chunkIndex) + 1
+                                    throw DownloadHttpException(
+                                        httpCode = he.httpCode,
+                                        partIndex = he.partIndex ?: taskChunk.chunkIndex,
+                                        message = "Part $partLabel/$totalPartsNow failed (${he.message.orEmpty().trim()}) " +
+                                            "[$doneParts/$totalPartsNow parts complete, $savedKb KB preserved]",
+                                        cause = he
+                                    )
                                 } finally {
                                     activeWorkers.decrementAndGet()
                                 }
@@ -404,9 +427,16 @@ internal class DownloadTransferRunner(
         finalChunks.filter { !it.completed }.forEach { chunkChecksums.remove(it.chunkIndex) }
         downloadDao.upsertChunks(finalChunks)
         DownloadPartStore.saveManifest(partsDir, downloadId, totalBytes, finalChunks, chunkChecksums)
-        val incomplete = finalChunks.filter { !it.completed }
-        if (incomplete.isNotEmpty()) {
-            throw IllegalStateException("Download incomplete (${incomplete.size} part(s) remaining). Tap Resume.")
+
+        // R2/R3: Thoroughly verify every part BEFORE transitioning UI/DB to ASSEMBLING (MUXING).
+        val inspection = DownloadPartStore.inspectPartsForAssembly(partsDir, finalChunks, totalBytes, chunkChecksums)
+        if (!inspection.isReady) {
+            val savedKb = DownloadPartStore.totalBytesOnDisk(partsDir, finalChunks) / 1024L
+            throw DownloadAssemblyException(
+                message = "Cannot assemble yet: ${inspection.summarize()} " +
+                    "(${inspection.validParts}/${inspection.totalParts} parts ready, $savedKb KB preserved). Tap Resume to recover only missing data.",
+                missingOrInvalidParts = inspection.affectedPartIndexes
+            )
         }
 
         val job = coroutineContext[Job]
@@ -440,7 +470,13 @@ internal class DownloadTransferRunner(
         )
         coroutineContext.ensureActive()
         if (!assembledOk) {
-            throw IllegalStateException("Failed to verify assembled file. Part files preserved — tap Resume to retry assembly.")
+            progressTracker?.clearItem(downloadId)
+            val recheck = DownloadPartStore.inspectPartsForAssembly(partsDir, finalChunks, totalBytes, chunkChecksums)
+            val detail = if (!recheck.isReady) recheck.summarize() else "Local merge/write did not complete."
+            throw DownloadAssemblyException(
+                message = "Assembly failed: $detail All valid part files preserved — tap Resume to retry assembly.",
+                missingOrInvalidParts = recheck.affectedPartIndexes
+            )
         }
     }
 
@@ -501,8 +537,9 @@ internal class DownloadTransferRunner(
             attempt++
             var retryDelayMs: Long? = null
             try {
+                val liveHeaders = com.example.network.HttpCompatibility.mergeLiveCookiesForUrl(url, headers)
                 val reqBuilder = Request.Builder().url(url)
-                headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+                liveHeaders.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
                 reqBuilder.header("Accept-Encoding", "identity")
                 reqBuilder.header("Range", "bytes=$cursor-$currentEnd")
                 if (useIfRange) {
@@ -534,7 +571,26 @@ internal class DownloadTransferRunner(
                             throw IllegalStateException("Range not satisfiable (HTTP 416)")
                         }
                         if (resp.code == 401 || resp.code == 403 || resp.code == 410) {
-                            throw IllegalStateException("Link expired (HTTP ${resp.code}). Tap Refresh link to resume.")
+                            val respMap = buildMap {
+                                for (i in 0 until resp.headers.size) put(resp.headers.name(i), resp.headers.value(i))
+                            }
+                            val snippet = com.example.network.HttpCompatibility.readBoundedErrorSnippet(resp.body)
+                            val diag = com.example.network.HttpCompatibility.classifyHttpForbidden(
+                                httpCode = resp.code,
+                                requestUrl = url,
+                                hadRange = true,
+                                hadCookie = liveHeaders.keys.any { it.equals("Cookie", true) && !liveHeaders[it].isNullOrBlank() },
+                                hadReferer = liveHeaders.keys.any { it.equals("Referer", true) && !liveHeaders[it].isNullOrBlank() },
+                                hadOrigin = liveHeaders.keys.any { it.equals("Origin", true) && !liveHeaders[it].isNullOrBlank() },
+                                responseHeaders = respMap,
+                                bodySnippet = snippet,
+                                preservedBytes = (cursor - chunk.startByte).coerceAtLeast(0L)
+                            )
+                            throw DownloadHttpException(
+                                httpCode = resp.code,
+                                partIndex = chunk.chunkIndex,
+                                message = diag.userMessage
+                            )
                         }
                         if (resp.code == 404) {
                             throw IllegalStateException("File not found (HTTP 404).")
@@ -684,7 +740,21 @@ internal class DownloadTransferRunner(
             } catch (t: Throwable) {
                 coroutineContext.ensureActive()
                 val msg = t.message.orEmpty()
-                val fatal = msg.contains("Link expired") ||
+                val fatal = t is DownloadHttpException ||
+                    t is DownloadAssemblyException ||
+                    msg.contains("Link expired", ignoreCase = true) ||
+                    msg.contains("Signed link expired", ignoreCase = true) ||
+                    msg.contains("Access denied", ignoreCase = true) ||
+                    msg.contains("Access restricted", ignoreCase = true) ||
+                    msg.contains("Sign-in or session required", ignoreCase = true) ||
+                    msg.contains("Missing or expired browser cookies", ignoreCase = true) ||
+                    msg.contains("hotlink/Referer", ignoreCase = true) ||
+                    msg.contains("anti-bot check", ignoreCase = true) ||
+                    msg.contains("rejected URL signature", ignoreCase = true) ||
+                    msg.contains("rejected byte-range request", ignoreCase = true) ||
+                    msg.contains("HTTP 401", ignoreCase = true) ||
+                    msg.contains("HTTP 403", ignoreCase = true) ||
+                    msg.contains("HTTP 410", ignoreCase = true) ||
                     msg.contains("File not found") ||
                     msg.contains("File changed on server") ||
                     msg.contains("File size changed on server") ||
@@ -727,6 +797,7 @@ internal class DownloadTransferRunner(
         }
         var useIfRange = ifRangeValue.isNotEmpty()
         var retriedWithoutIfRange = false
+        var stripOriginRetry = false
         val buf = ByteArray(bufferBytes)
 
         while (true) {
@@ -742,10 +813,17 @@ internal class DownloadTransferRunner(
                     throw IllegalStateException("Server does not support resume. Existing ${existingBytes / 1024} KB preserved — tap Redownload to restart.")
                 }
 
+                val baseLiveHeaders = com.example.network.HttpCompatibility.mergeLiveCookiesForUrl(url, headers)
+                val liveHeaders = if (stripOriginRetry) {
+                    baseLiveHeaders.filterKeys { !it.equals("Origin", ignoreCase = true) }
+                } else {
+                    baseLiveHeaders
+                }
                 val reqBuilder = Request.Builder().url(url).get()
-                headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
-                reqBuilder.header("Accept-Encoding", "identity")
-                if (existingBytes > 0L && acceptRanges) {
+                liveHeaders.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+                val sendRange = existingBytes > 0L && acceptRanges
+                if (sendRange) {
+                    reqBuilder.header("Accept-Encoding", "identity")
                     reqBuilder.header("Range", "bytes=$existingBytes-")
                     if (useIfRange) {
                         reqBuilder.header("If-Range", ifRangeValue)
@@ -773,7 +851,34 @@ internal class DownloadTransferRunner(
                             throw IllegalStateException("Server rejected resume offset (HTTP 416 at $existingBytes bytes). Existing data preserved.")
                         }
                         if (resp.code == 401 || resp.code == 403 || resp.code == 410) {
-                            throw IllegalStateException("Link expired (HTTP ${resp.code}). Tap Refresh link to resume.")
+                            val hadOriginNow = liveHeaders.keys.any { it.equals("Origin", true) && !liveHeaders[it].isNullOrBlank() }
+                            if (resp.code == 403 && existingBytes == 0L && hadOriginNow && !stripOriginRetry &&
+                                !com.example.network.HttpCompatibility.hasExpiredTimestampInUrl(url)
+                            ) {
+                                stripOriginRetry = true
+                                retryWithoutIfRangeNow = true
+                                return@use
+                            }
+                            val respMap = buildMap {
+                                for (i in 0 until resp.headers.size) put(resp.headers.name(i), resp.headers.value(i))
+                            }
+                            val snippet = com.example.network.HttpCompatibility.readBoundedErrorSnippet(resp.body)
+                            val diag = com.example.network.HttpCompatibility.classifyHttpForbidden(
+                                httpCode = resp.code,
+                                requestUrl = url,
+                                hadRange = sendRange,
+                                hadCookie = liveHeaders.keys.any { it.equals("Cookie", true) && !liveHeaders[it].isNullOrBlank() },
+                                hadReferer = liveHeaders.keys.any { it.equals("Referer", true) && !liveHeaders[it].isNullOrBlank() },
+                                hadOrigin = hadOriginNow,
+                                responseHeaders = respMap,
+                                bodySnippet = snippet,
+                                preservedBytes = existingBytes
+                            )
+                            throw DownloadHttpException(
+                                httpCode = resp.code,
+                                partIndex = null,
+                                message = diag.userMessage
+                            )
                         }
                         if (resp.code == 404) {
                             throw IllegalStateException("File not found (HTTP 404).")
@@ -952,7 +1057,21 @@ internal class DownloadTransferRunner(
             } catch (t: Throwable) {
                 coroutineContext.ensureActive()
                 val msg = t.message.orEmpty()
-                val fatal = msg.contains("Link expired") ||
+                val fatal = t is DownloadHttpException ||
+                    t is DownloadAssemblyException ||
+                    msg.contains("Link expired", ignoreCase = true) ||
+                    msg.contains("Signed link expired", ignoreCase = true) ||
+                    msg.contains("Access denied", ignoreCase = true) ||
+                    msg.contains("Access restricted", ignoreCase = true) ||
+                    msg.contains("Sign-in or session required", ignoreCase = true) ||
+                    msg.contains("Missing or expired browser cookies", ignoreCase = true) ||
+                    msg.contains("hotlink/Referer", ignoreCase = true) ||
+                    msg.contains("anti-bot check", ignoreCase = true) ||
+                    msg.contains("rejected URL signature", ignoreCase = true) ||
+                    msg.contains("rejected byte-range request", ignoreCase = true) ||
+                    msg.contains("HTTP 401", ignoreCase = true) ||
+                    msg.contains("HTTP 403", ignoreCase = true) ||
+                    msg.contains("HTTP 410", ignoreCase = true) ||
                     msg.contains("File not found") ||
                     msg.contains("File changed on server") ||
                     msg.contains("File size changed on server") ||

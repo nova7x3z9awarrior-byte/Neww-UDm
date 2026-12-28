@@ -204,6 +204,112 @@ internal class DownloadMediaStore(
         return null
     }
 
+    data class FileDeleteOutcome(
+        val allRemoved: Boolean,
+        val removedFiles: Int,
+        val removedMediaStoreEntries: Int,
+        val remainingPaths: List<String> = emptyList()
+    )
+
+    /**
+     * Completely removes all known copies of a download: explicit localPath, MediaStore contentUri,
+     * MediaStore Downloads entry by (DISPLAY_NAME, RELATIVE_PATH), app/folder/hidden/fallback/public
+     * Downloads copies, and all working/part/remux/temp artifacts belonging to [item.id].
+     */
+    fun deleteAllCopiesForDownload(item: DownloadEntity): FileDeleteOutcome {
+        var removedFiles = 0
+        var removedMediaStore = 0
+        val remaining = mutableListOf<String>()
+
+        fun tryDeleteFile(file: File) {
+            if (!file.exists()) return
+            val deleted = runCatching {
+                if (file.isDirectory) file.deleteRecursively() else file.delete()
+            }.getOrDefault(false)
+            if (deleted || !file.exists()) {
+                removedFiles++
+            } else {
+                remaining.add(file.absolutePath)
+            }
+        }
+
+        // 1. Explicit local path saved in DB
+        if (item.localPath.isNotBlank()) {
+            tryDeleteFile(File(item.localPath))
+        }
+
+        // 2. Explicit MediaStore content URI saved in DB
+        if (item.contentUri.startsWith("content://")) {
+            val uri = runCatching { Uri.parse(item.contentUri) }.getOrNull()
+            if (uri != null) {
+                val deletedRows = runCatching {
+                    context.contentResolver.delete(uri, null, null)
+                }.getOrDefault(0)
+                if (deletedRows > 0) {
+                    removedMediaStore += deletedRows
+                } else {
+                    val stillExists = runCatching {
+                        context.contentResolver.query(
+                            uri,
+                            arrayOf(MediaStore.MediaColumns._ID),
+                            null,
+                            null,
+                            null
+                        )?.use { it.moveToFirst() } == true
+                    }.getOrDefault(false)
+                    if (stillExists) {
+                        remaining.add(item.contentUri)
+                    }
+                }
+            }
+        }
+
+        // 3. Matching MediaStore Downloads entries by (DISPLAY_NAME, RELATIVE_PATH)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && item.fileName.isNotBlank()) {
+            val subFolder = DownloadHelpers.toMediaStoreRelativeSubfolder(item.saveFolder)
+            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/$subFolder/"
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?"
+            val args = arrayOf(item.fileName, relPath)
+            val rows = runCatching {
+                context.contentResolver.delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI, selection, args)
+            }.getOrDefault(0)
+            removedMediaStore += rows
+        }
+
+        // 4. Known file-system directories (saveFolder, app-scoped Downloads dir, fallback dir, hidden dir, public Downloads)
+        if (item.fileName.isNotBlank()) {
+            val candidateDirs = linkedSetOf<File>()
+            if (item.saveFolder.isNotBlank()) {
+                val sf = File(item.saveFolder)
+                if (sf.isAbsolute) candidateDirs.add(sf)
+            }
+            runCatching { candidateDirs.add(resolveLocalDirForFolder(item.saveFolder, hiddenFile = false)) }
+            runCatching { candidateDirs.add(hiddenDownloadsDirProvider()) }
+            runCatching { candidateDirs.add(fallbackDownloadsDirProvider()) }
+            runCatching {
+                val pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val sub = DownloadHelpers.toMediaStoreRelativeSubfolder(item.saveFolder)
+                if (pub != null) {
+                    candidateDirs.add(File(pub, sub))
+                    candidateDirs.add(pub)
+                }
+            }
+            for (dir in candidateDirs) {
+                tryDeleteFile(File(dir, item.fileName))
+            }
+        }
+
+        // 5. All working chunks, partial files, remux/mux temp artifacts
+        cleanupWorkingFiles(item.id)
+
+        return FileDeleteOutcome(
+            allRemoved = remaining.isEmpty(),
+            removedFiles = removedFiles,
+            removedMediaStoreEntries = removedMediaStore,
+            remainingPaths = remaining
+        )
+    }
+
     fun cleanupWorkingFiles(id: String) {
         val activeDir = activeDirProvider()
         DownloadPartStore.deletePartsDir(activeDir, id)
@@ -214,8 +320,17 @@ internal class DownloadMediaStore(
         runCatching { File(activeDir, "${id}_dash_muxed.mp4").delete() }
         runCatching { File(activeDir, "${id}_dash_muxed.webm").delete() }
         runCatching { File(activeDir, "${id}_dash_muxed.m4a").delete() }
+        runCatching { File(activeDir, "${id}_remux.mp4").delete() }
+        runCatching { File(activeDir, "${id}.udmtmp").delete() }
         runCatching { File(activeDir, "hls_$id").deleteRecursively() }
         runCatching { File(activeDir, "dash_$id").deleteRecursively() }
+        runCatching {
+            activeDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("${id}_") || f.name.startsWith("${id}.muxtmp") || f.name.startsWith("${id}.udmtmp")) {
+                    if (f.isDirectory) f.deleteRecursively() else f.delete()
+                }
+            }
+        }
     }
 
     fun uniqueFile(dir: File, name: String): File {

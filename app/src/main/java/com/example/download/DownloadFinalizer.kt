@@ -125,8 +125,13 @@ internal class DownloadFinalizer(
         }
 
         val finalSize = effectiveSource.length()
-        if (!effectiveSource.exists() || finalSize <= 0L) {
-            throw IllegalStateException("Completed source file is missing or empty.")
+        if (!effectiveSource.exists() || !effectiveSource.isFile || !effectiveSource.canRead() || finalSize <= 0L) {
+            throw DownloadAssemblyException("Completed source file is missing, unreadable, or empty. Part files preserved — tap Resume to re-assemble.")
+        }
+        if (remuxedTempFile == null && !effectiveItem.isHls && effectiveItem.totalBytes > 0L && finalSize != effectiveItem.totalBytes) {
+            throw DownloadAssemblyException(
+                "Assembled file size mismatch ($finalSize / ${effectiveItem.totalBytes} bytes). Part files preserved — tap Resume to verify and re-assemble."
+            )
         }
         progressTracker.updateFinalizationProgress(
             downloadId = item.id,
@@ -137,12 +142,12 @@ internal class DownloadFinalizer(
             detailText = "Verifying"
         )
         if (!StreamContainerMuxer.isPlausibleMediaOutput(effectiveSource, effectiveItem.fileName)) {
-            throw IllegalStateException("Downloaded file appears invalid or is an HTML error page instead of media.")
+            throw DownloadAssemblyException("Downloaded file appears invalid or is an HTML error page instead of media.")
         }
         val sourceSha256 = DownloadHelpers.computeSha256(effectiveSource)
         if (effectiveItem.expectedChecksum.isNotBlank()) {
             if (!sourceSha256.equals(effectiveItem.expectedChecksum.trim(), ignoreCase = true)) {
-                throw IllegalStateException("Checksum verification failed. Part files preserved — tap Resume to verify.")
+                throw DownloadAssemblyException("Checksum verification failed. Part files preserved — tap Resume to verify.")
             }
         }
 
@@ -191,7 +196,7 @@ internal class DownloadFinalizer(
                 expectedSha256 = sourceSha256
             )
             if (!verifiedOk) {
-                throw IllegalStateException("Failed to verify saved file integrity. Source file preserved — tap Resume to retry.")
+                throw DownloadAssemblyException("Failed to verify saved file integrity. Source file preserved — tap Resume to retry.")
             }
             // Note if renameTo relocated effectiveSource directly so we don't report missing later
             movedSourceDirectly = !effectiveSource.exists()

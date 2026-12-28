@@ -56,15 +56,20 @@ internal object BrowserTabSerializer {
                     }
                 }
             }
-            if (restored.isEmpty()) null else RestoredTabs(restored, savedActiveId)
+            if (restored.isEmpty()) {
+                null
+            } else {
+                val safeActiveId = restored.firstOrNull { it.id == savedActiveId }?.id ?: restored.first().id
+                RestoredTabs(restored, safeActiveId)
+            }
         }.getOrNull()
     }
 
     fun encodeTabsJson(tabs: List<BrowserTab>, activeTabId: String): String? {
         return runCatching {
+            val regularTabs = tabs.filterNot { it.incognito }.take(MAX_RESTORED_TABS)
             val arr = JSONArray()
-            for (t in tabs.take(MAX_RESTORED_TABS)) {
-                if (t.incognito) continue
+            for (t in regularTabs) {
                 arr.put(
                     JSONObject().apply {
                         put("id", t.id)
@@ -76,8 +81,10 @@ internal object BrowserTabSerializer {
                     }
                 )
             }
+            val safeActiveId = regularTabs.firstOrNull { it.id == activeTabId }?.id
+                ?: regularTabs.firstOrNull()?.id.orEmpty()
             JSONObject().apply {
-                put("activeTabId", activeTabId)
+                put("activeTabId", safeActiveId)
                 put("tabs", arr)
             }.toString()
         }.getOrNull()

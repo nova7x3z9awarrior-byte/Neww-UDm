@@ -1074,14 +1074,25 @@ class DownloadEngine(
                         else -> existing.mimeType.takeIf { it.isNotBlank() && !it.contains("dash+xml") && !it.contains("mpegurl") }
                             ?: guessMimeType(inferFileName(cleanNewUrl, isStream))
                     }
-                    // Merge previous headers beneath fresh headers so auth/cookies/tokens update without losing required Referer/UA.
+                    // Merge previous headers beneath fresh headers, stripping sensitive credentials/cookies across unrelated domains.
                     val mergedHeaders = LinkedHashMap<String, String>()
-                    decodeHeaders(existing.headersJson).forEach { (k, v) ->
+                    com.example.network.HttpCompatibility.stripCrossDomainSensitiveHeaders(
+                        oldUrl = existing.url,
+                        newUrl = cleanNewUrl,
+                        oldHeaders = decodeHeaders(existing.headersJson)
+                    ).forEach { (k, v) ->
                         if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
                     }
-                    DownloadNetworkProber.sanitizeHeaders(newHeaders).forEach { (k, v) ->
-                        if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
+                    DownloadNetworkProber.sanitizeHeaders(
+                        newHeaders,
+                        includeDerivedOrigin = !com.example.network.HttpCompatibility.isSignedMediaUrl(cleanNewUrl) && (newIsDash || newIsHls)
+                    ).forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) {
+                            mergedHeaders.keys.removeAll { it.equals(k, ignoreCase = true) }
+                            mergedHeaders[k] = v
+                        }
                     }
+                    val finalHeaders = com.example.network.HttpCompatibility.mergeLiveCookiesForUrl(cleanNewUrl, mergedHeaders)
                     val resolvedPageUrl = newPageUrl?.trim().orEmpty().ifBlank { existing.pageUrl }
                     val streamTypeChanged = existing.isHls != isStream ||
                         (oldIsDash != newIsDash && (newIsDash || newIsHls))
@@ -1094,13 +1105,14 @@ class DownloadEngine(
                         val httpClient = buildClient(existing.proxyHost, existing.proxyPort)
                         val probe = DownloadNetworkProber.probeServer(
                             url = cleanNewUrl,
-                            headers = mergedHeaders,
+                            headers = finalHeaders,
                             httpClient = httpClient,
                             parentJob = coroutineContext[Job]
                         )
                         if (probe.probeFailed) {
                             val errMsg = when (probe.httpCode) {
-                                401, 403, 410 -> "Refreshed link rejected (HTTP ${probe.httpCode}). Existing data preserved."
+                                401, 403, 410 -> probe.accessDiagnosis?.userMessage
+                                    ?: "Refreshed link rejected (HTTP ${probe.httpCode}). Existing data preserved."
                                 404 -> "Refreshed link not found (HTTP 404). Existing data preserved."
                                 in 1..999 -> "Could not verify refreshed link (HTTP ${probe.httpCode}). Existing data preserved."
                                 else -> "Could not connect to verify refreshed link. Existing data preserved."
@@ -1154,7 +1166,7 @@ class DownloadEngine(
                             existing.copy(
                                 url = cleanNewUrl,
                                 pageUrl = resolvedPageUrl,
-                                headersJson = encodeHeaders(mergedHeaders),
+                                headersJson = encodeHeaders(finalHeaders),
                                 isHls = isStream,
                                 mimeType = mime,
                                 downloadedBytes = 0L,
@@ -1171,7 +1183,7 @@ class DownloadEngine(
                         downloadDao.refreshUrl(
                             id = id,
                             newUrl = cleanNewUrl,
-                            headersJson = encodeHeaders(mergedHeaders),
+                            headersJson = encodeHeaders(finalHeaders),
                             isHls = isStream,
                             mimeType = mime,
                             newPageUrl = resolvedPageUrl,
@@ -1227,31 +1239,38 @@ class DownloadEngine(
         newFileName: String? = null
     ): Boolean = fileManager.copyDownloadToFolder(id, targetFolderInput, newFileName)
 
-    fun removeDownload(id: String, deleteLocalFile: Boolean) {
+    fun removeDownload(
+        id: String,
+        deleteLocalFile: Boolean,
+        onComplete: ((allFilesDeleted: Boolean) -> Unit)? = null
+    ) {
         scope.launch {
-            removeDownloadAndWait(id, deleteLocalFile)
+            val allDeleted = removeDownloadAndWait(id, deleteLocalFile)
             scheduleNextFromQueue()
+            if (onComplete != null) {
+                withContext(Dispatchers.Main) {
+                    onComplete(allDeleted)
+                }
+            }
         }
     }
 
-    private suspend fun removeDownloadAndWait(id: String, deleteLocalFile: Boolean) {
+    private suspend fun removeDownloadAndWait(id: String, deleteLocalFile: Boolean): Boolean {
         autoPausedForNetwork.remove(id)
         cancelAndJoinJob(id)
+        var allDeleted = true
         lockFor(id).withLock {
             val item = downloadDao.getById(id)
             if (deleteLocalFile && item != null) {
-                if (item.localPath.isNotBlank()) {
-                    runCatching { File(item.localPath).delete() }
-                }
-                if (item.contentUri.startsWith("content://")) {
-                    runCatching { context.contentResolver.delete(Uri.parse(item.contentUri), null, null) }
-                }
+                allDeleted = mediaStore.deleteAllCopiesForDownload(item).allRemoved
+            } else {
+                mediaStore.cleanupWorkingFiles(id)
             }
-            mediaStore.cleanupWorkingFiles(id)
             downloadDao.deleteChunks(id)
             downloadDao.deleteById(id)
         }
         downloadLocks.remove(id)
+        return allDeleted
     }
 
     private suspend fun scheduleNextFromQueue() = queueMutex.withLock {
@@ -1311,7 +1330,15 @@ class DownloadEngine(
                 latestSettings = settingsRepository.getCurrent()
 
                 val guardFailure = DownloadNetworkProber.checkEnvironmentGuards(context, latestSettings, item.wifiOnly)
-                if (guardFailure != null) {
+                val isNetworkOnlyGuard = guardFailure == "No internet connection" ||
+                    guardFailure == "Waiting for Wi-Fi" ||
+                    guardFailure == "Waiting for unmetered network"
+                val readyLocally = isNetworkOnlyGuard &&
+                    !isDashItem(item) &&
+                    !item.isHls &&
+                    !FfmpegMediaEngine.isFfmpegProtocolUrl(item.url) &&
+                    hasCompleteLocalDataForAssembly(item)
+                if (guardFailure != null && !readyLocally) {
                     downloadDao.updateStatus(id, DownloadStatus.PAUSED, guardFailure)
                     if (guardFailure.startsWith("Scheduled for", ignoreCase = true)) {
                         ensureScheduleWatcherIfNeeded()
@@ -1320,7 +1347,13 @@ class DownloadEngine(
                 }
 
                 downloadDao.updateStatus(id, DownloadStatus.DOWNLOADING)
-                val headers = DownloadNetworkProber.sanitizeHeaders(decodeHeaders(item.headersJson))
+                val isStreamItem = isDashItem(item) || item.isHls
+                val rawDecoded = decodeHeaders(item.headersJson)
+                val sanitizedBase = DownloadNetworkProber.sanitizeHeaders(
+                    rawDecoded,
+                    includeDerivedOrigin = isStreamItem && !com.example.network.HttpCompatibility.isSignedMediaUrl(item.url)
+                )
+                val headers = com.example.network.HttpCompatibility.mergeLiveCookiesForUrl(item.url, sanitizedBase)
                 val httpClient = buildClient(item.proxyHost, item.proxyPort)
 
                 try {
@@ -1359,9 +1392,15 @@ class DownloadEngine(
             }
         } catch (_: CancellationException) {
             progressTracker.clearItem(id)
+        } catch (ae: DownloadAssemblyException) {
+            // R6: Local assembly/verification failure is NOT a network/offline error and NEVER an HTTP 403.
+            progressTracker.clearItem(id)
+            val errMsg = DownloadHelpers.formatUserFacingError(ae.message, fallback = "Assembly failed. Part files preserved.")
+            downloadDao.updateStatus(id, DownloadStatus.ERROR, errMsg)
+            DownloadForegroundService.notifyError(context, currentFileName, errMsg, latestSettings)
         } catch (e: Throwable) {
             progressTracker.clearItem(id)
-            if (!DownloadNetworkProber.isAnyNetworkConnected(context)) {
+            if (e !is DownloadHttpException && !DownloadNetworkProber.isAnyNetworkConnected(context)) {
                 autoPausedForNetwork.add(id)
                 downloadDao.updateStatus(id, DownloadStatus.PAUSED, "No internet — paused (will auto-resume)")
             } else {
@@ -1725,13 +1764,137 @@ class DownloadEngine(
         }
     }
 
+    private suspend fun hasCompleteLocalDataForAssembly(item: DownloadEntity): Boolean {
+        if (item.totalBytes <= 0L) return false
+        val partFile = File(activeDir, "${item.id}.part")
+        if (partFile.exists() && partFile.isFile && partFile.canRead() && partFile.length() == item.totalBytes) {
+            return true
+        }
+        val partsDir = DownloadPartStore.partsDirFor(activeDir, item.id)
+        if (!partsDir.exists()) return false
+        val loadedManifest = DownloadPartStore.loadManifestWithChecksums(partsDir, item.id, item.totalBytes)
+        val dbChunks = downloadDao.getChunks(item.id)
+        val candidateChunks = when {
+            DownloadPartStore.isValidPartition(dbChunks, item.totalBytes) -> dbChunks
+            loadedManifest != null -> loadedManifest.chunks
+            else -> emptyList()
+        }
+        if (candidateChunks.isEmpty()) return false
+        return DownloadPartStore.inspectPartsForAssembly(
+            partsDir = partsDir,
+            chunks = candidateChunks,
+            totalBytes = item.totalBytes,
+            checksums = loadedManifest?.checksums.orEmpty()
+        ).isReady
+    }
+
     private suspend fun executeHttpDownload(
         item: DownloadEntity,
         headers: Map<String, String>,
         settings: UdmSettings,
         httpClient: OkHttpClient
     ) {
-        val probe = DownloadNetworkProber.probeServer(item.url, headers, httpClient, coroutineContext[Job])
+        val partsDirPre = DownloadPartStore.partsDirFor(activeDir, item.id)
+        val partFilePre = File(activeDir, "${item.id}.part")
+
+        // R4 Fast-Path 1: Already-assembled local file matches expected size — finalize locally with ZERO HTTP requests.
+        if (item.totalBytes > 0L && partFilePre.exists() && partFilePre.isFile && partFilePre.canRead() &&
+            partFilePre.length() == item.totalBytes
+        ) {
+            if (item.expectedChecksum.isNotBlank()) {
+                val sha = DownloadHelpers.computeSha256(partFilePre)
+                if (!sha.equals(item.expectedChecksum.trim(), ignoreCase = true)) {
+                    throw DownloadAssemblyException(
+                        "Assembled file checksum mismatch. File preserved — tap Redownload or verify source."
+                    )
+                }
+            }
+            if (!StreamContainerMuxer.isPlausibleMediaOutput(partFilePre, item.fileName)) {
+                throw DownloadAssemblyException(
+                    "Assembled file appears invalid or is an HTML error page instead of media."
+                )
+            }
+            val latestName = downloadDao.getById(item.id)?.fileName ?: item.fileName
+            finalizeCompletedFile(
+                item.copy(fileName = latestName, mimeType = guessMimeType(latestName)),
+                partFilePre
+            )
+            return
+        }
+
+        // R4 Fast-Path 2: ALL part files are already complete & verified on disk — assemble & finalize locally with ZERO HTTP requests.
+        if (item.totalBytes > 0L && partsDirPre.exists()) {
+            val loadedManifest = DownloadPartStore.loadManifestWithChecksums(partsDirPre, item.id, item.totalBytes)
+            val preChunksDb = downloadDao.getChunks(item.id)
+            val candidateChunks = when {
+                DownloadPartStore.isValidPartition(preChunksDb, item.totalBytes) -> preChunksDb
+                loadedManifest != null -> loadedManifest.chunks
+                else -> emptyList()
+            }
+            val candidateChecksums = loadedManifest?.checksums.orEmpty()
+            if (candidateChunks.isNotEmpty()) {
+                val preInspection = DownloadPartStore.inspectPartsForAssembly(
+                    partsDir = partsDirPre,
+                    chunks = candidateChunks,
+                    totalBytes = item.totalBytes,
+                    checksums = candidateChecksums
+                )
+                if (preInspection.isReady) {
+                    val job = coroutineContext[Job]
+                    progressTracker.updateFinalizationProgress(
+                        downloadId = item.id,
+                        stage = TransferStage.ASSEMBLING,
+                        processedBytes = 0L,
+                        totalBytes = item.totalBytes,
+                        percent = 0,
+                        detailText = "Assembling"
+                    )
+                    downloadDao.updateStatus(item.id, DownloadStatus.MUXING, "Assembling parts")
+                    val assembledOk = DownloadPartStore.assemblePartsToFile(
+                        partsDir = partsDirPre,
+                        chunks = candidateChunks,
+                        totalBytes = item.totalBytes,
+                        destinationFile = partFilePre,
+                        checksums = candidateChecksums,
+                        onProgress = { written, total ->
+                            val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
+                            progressTracker.updateFinalizationProgress(
+                                downloadId = item.id,
+                                stage = TransferStage.ASSEMBLING,
+                                processedBytes = written,
+                                totalBytes = total,
+                                percent = pct,
+                                detailText = "Assembling"
+                            )
+                        },
+                        isCancelled = { job?.isActive == false }
+                    )
+                    coroutineContext.ensureActive()
+                    if (!assembledOk) {
+                        progressTracker.clearItem(item.id)
+                        throw DownloadAssemblyException(
+                            "Local assembly failed. All ${preInspection.totalParts} valid part files preserved — tap Resume to retry assembly."
+                        )
+                    }
+                    val latestName = downloadDao.getById(item.id)?.fileName ?: item.fileName
+                    finalizeCompletedFile(
+                        item.copy(fileName = latestName, mimeType = guessMimeType(latestName)),
+                        partFilePre
+                    )
+                    return
+                }
+            }
+        }
+
+        val hasAnySavedPre = (partFilePre.exists() && partFilePre.length() > 0L) ||
+            (partsDirPre.exists() && (partsDirPre.listFiles()?.any { it.isFile && it.name.endsWith(".bin") && it.length() > 0L } == true))
+        val probe = DownloadNetworkProber.probeServer(
+            url = item.url,
+            headers = headers,
+            httpClient = httpClient,
+            parentJob = coroutineContext[Job],
+            allowPlainGetFallbackOn403 = !hasAnySavedPre
+        )
         val totalBytes = if (probe.contentLength > 0L) probe.contentLength else item.totalBytes
         val supportsRange = probe.acceptRanges && totalBytes > 256L * 1024L && item.useAdvanceMethod
         val probedContentType = probe.responseHeaders.entries
@@ -1784,9 +1947,23 @@ class DownloadEngine(
         val hasSavedDiskBytes = savedPartBytes > 0L || hasSavedSinglePart
 
         if (probe.probeFailed && (probe.httpCode == 401 || probe.httpCode == 403 || probe.httpCode == 410)) {
-            val savedKb = maxOf(savedPartBytes, if (hasSavedSinglePart) partFile.length() else 0L) / 1024L
-            val preservedNote = if (savedKb > 0L) " Existing $savedKb KB preserved — tap Refresh link to resume." else " Tap Refresh link to update the URL."
-            throw IllegalStateException("Link expired (HTTP ${probe.httpCode}).$preservedNote")
+            val savedBytesMax = maxOf(savedPartBytes, if (hasSavedSinglePart) partFile.length() else 0L)
+            val partNote = if (existingChunks.isNotEmpty() && totalBytes > 0L) {
+                val insp = DownloadPartStore.inspectPartsForAssembly(partsDir, existingChunks, totalBytes)
+                " (${insp.validParts}/${insp.totalParts} parts complete)"
+            } else ""
+            val msg = probe.accessDiagnosis?.let { diag ->
+                val base = if (savedBytesMax > 0L && !diag.userMessage.contains("preserved", ignoreCase = true)) {
+                    "${diag.userMessage} Existing ${savedBytesMax / 1024L} KB preserved."
+                } else {
+                    diag.userMessage
+                }
+                "$base$partNote"
+            } ?: run {
+                val preservedNote = if (savedBytesMax > 0L) " Existing ${savedBytesMax / 1024L} KB preserved$partNote — tap Refresh link to resume." else " Tap Refresh link to update the URL."
+                "Access denied by server (HTTP ${probe.httpCode}).$preservedNote"
+            }
+            throw DownloadHttpException(httpCode = probe.httpCode, message = msg)
         }
         if (probe.probeFailed && probe.httpCode == 404) {
             val savedKb = maxOf(savedPartBytes, if (hasSavedSinglePart) partFile.length() else 0L) / 1024L

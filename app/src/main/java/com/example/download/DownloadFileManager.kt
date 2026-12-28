@@ -69,6 +69,15 @@ internal class DownloadFileManager(
 
     fun isPermanentHttpErrorMessage(msg: String): Boolean =
         msg.contains("Link expired", ignoreCase = true) ||
+            msg.contains("Signed link expired", ignoreCase = true) ||
+            msg.contains("Access denied", ignoreCase = true) ||
+            msg.contains("Access restricted", ignoreCase = true) ||
+            msg.contains("Sign-in or session required", ignoreCase = true) ||
+            msg.contains("Missing or expired browser cookies", ignoreCase = true) ||
+            msg.contains("hotlink/Referer", ignoreCase = true) ||
+            msg.contains("anti-bot check", ignoreCase = true) ||
+            msg.contains("rejected URL signature", ignoreCase = true) ||
+            msg.contains("rejected byte-range request", ignoreCase = true) ||
             msg.contains("HTTP 401", ignoreCase = true) ||
             msg.contains("HTTP 403", ignoreCase = true) ||
             msg.contains("HTTP 404", ignoreCase = true) ||

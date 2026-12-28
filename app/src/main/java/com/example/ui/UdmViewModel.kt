@@ -804,6 +804,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         return created
     }
 
+    private fun generateUniqueTabId(existingIds: Set<String> = _browserTabs.value.mapTo(hashSetOf()) { it.id }): String {
+        var candidate = "tab_${UUID.randomUUID().toString().take(8)}"
+        while (existingIds.contains(candidate) || webViews.containsKey(candidate)) {
+            candidate = "tab_${UUID.randomUUID().toString().take(8)}"
+        }
+        return candidate
+    }
+
     internal fun buildPopupTabRecord(
         url: String,
         incognito: Boolean = _incognitoMode.value,
@@ -811,7 +819,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     ): BrowserTab {
         val s = settings.value
         val effectiveIncognito = incognito || s.privateBrowsingDefault
-        val id = "tab_${UUID.randomUUID().toString().take(6)}"
+        val id = generateUniqueTabId()
         val resolved = if (url.isNotBlank()) buildAddressOrSearchUrl(url, s) else ""
         return BrowserTab(
             id = id,
@@ -825,6 +833,10 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun attachPromotedPopupTab(tab: BrowserTab, webView: WebView) {
+        if (_browserTabs.value.any { it.id == tab.id }) {
+            destroyWebViewSafely(webView, clearData = tab.incognito)
+            return
+        }
         evictOverflowWebViews(keepTabId = tab.id)
         if (tab.url.isNotBlank()) {
             redirectProtectionEngine.issueOneTimeApproval(tab.id, tab.url)
@@ -835,8 +847,16 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         webViewLoadedInitialUrl[tab.id] = true
         synchronized(webViewAccessOrder) { webViewAccessOrder[tab.id] = System.currentTimeMillis() }
         backExhaustedTabIds.clear()
-        _browserTabs.update { it + tab }
+        _browserTabs.update { list ->
+            if (list.any { it.id == tab.id }) list else list + tab
+        }
         pauseAllWebViewsExcept(tab.id)
+        if (_activeMainTab.value == MainNavTab.BROWSER) {
+            runCatching {
+                webView.onResume()
+                webView.resumeTimers()
+            }
+        }
         _activeBrowserTabId.value = tab.id
         persistBrowserTabs()
     }
@@ -871,9 +891,12 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             webViews.remove(evictedId)?.let { old ->
                 val tab = activeTabsById[evictedId]
                 if (tab != null && !tab.incognito) {
-                    val scrollPos = runCatching { old.scrollY.coerceAtLeast(0) }.getOrDefault(0)
-                    updateTab(evictedId) { it.copy(scrollY = scrollPos) }
-                    if (scrollPos > 0) pendingScrollRestoreY[evictedId] = scrollPos
+                    val liveScrollY = runCatching { old.scrollY.coerceAtLeast(0) }.getOrDefault(0)
+                    val preservedScrollY = if (liveScrollY > 0) liveScrollY else tab.scrollY.coerceAtLeast(0)
+                    if (preservedScrollY != tab.scrollY) {
+                        updateTab(evictedId) { it.copy(scrollY = preservedScrollY) }
+                    }
+                    if (preservedScrollY > 0) pendingScrollRestoreY[evictedId] = preservedScrollY
                     snapshotAndPersistWebViewBundle(evictedId, old)
                 }
                 destroyWebViewSafely(old, clearData = tab?.incognito == true)
@@ -1101,7 +1124,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val s = settings.value
         val effectiveIncognito = incognito || s.privateBrowsingDefault
-        val id = "tab_${UUID.randomUUID().toString().take(6)}"
+        val id = generateUniqueTabId()
         val resolved = if (url.isNotBlank()) buildAddressOrSearchUrl(url, s) else ""
         if (resolved.isNotBlank()) {
             redirectProtectionEngine.issueOneTimeApproval(id, resolved)
@@ -1129,55 +1152,85 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchBrowserTab(tabId: String) {
-        if (_browserTabs.value.any { it.id == tabId }) {
-            backExhaustedTabIds.clear()
-            pauseAllWebViewsExcept(tabId)
-            _activeBrowserTabId.value = tabId
-            persistBrowserTabs()
+        if (!_browserTabs.value.any { it.id == tabId }) return
+        val wasActive = _activeBrowserTabId.value == tabId
+        synchronized(webViewAccessOrder) {
+            if (webViews.containsKey(tabId)) {
+                webViewAccessOrder[tabId] = System.currentTimeMillis()
+            }
         }
+        if (wasActive) return
+        backExhaustedTabIds.clear()
+        pauseAllWebViewsExcept(tabId)
+        _activeBrowserTabId.value = tabId
+        if (_activeMainTab.value == MainNavTab.BROWSER) {
+            webViews[tabId]?.let { wv ->
+                runCatching {
+                    wv.onResume()
+                    wv.resumeTimers()
+                }
+            }
+        }
+        persistBrowserTabs()
     }
 
     fun closeBrowserTab(tabId: String) {
-        val closingTab = _browserTabs.value.firstOrNull { it.id == tabId }
-        synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
+        val currentTabs = _browserTabs.value
+        val closingTab = currentTabs.firstOrNull { it.id == tabId } ?: return
+        val previousActiveId = _activeBrowserTabId.value
+        val closingActive = previousActiveId == tabId
+
         webViews.remove(tabId)?.let { wv ->
-            destroyWebViewSafely(wv, clearData = closingTab?.incognito == true)
+            destroyWebViewSafely(wv, clearData = closingTab.incognito)
         }
         cleanupClosedTabResources(tabId)
 
-        val currentTabs = _browserTabs.value
         val (remainingIds, nextActiveId) = TabNavigationLogic.resolveTabAfterClose(
             tabIds = currentTabs.map { it.id },
-            activeTabId = _activeBrowserTabId.value,
+            activeTabId = previousActiveId,
             closingTabId = tabId
         )
-        if (remainingIds.isEmpty() || nextActiveId == null) {
+        val replacedFinalTab = remainingIds.isEmpty() || nextActiveId == null
+        if (replacedFinalTab) {
             val effectiveIncognito = _incognitoMode.value || settings.value.privateBrowsingDefault
             val fresh = BrowserTab(
-                id = "tab_${UUID.randomUUID().toString().take(6)}",
+                id = generateUniqueTabId(emptySet()),
                 title = if (effectiveIncognito) "Incognito Tab" else "New Tab",
                 subtitle = if (effectiveIncognito) "Private Browsing" else "Start Page",
                 incognito = effectiveIncognito,
                 desktopSite = settings.value.desktopSiteByDefault
             )
+            backExhaustedTabIds.clear()
             _browserTabs.value = listOf(fresh)
             _activeBrowserTabId.value = fresh.id
         } else {
             val byId = currentTabs.associateBy { it.id }
             _browserTabs.value = remainingIds.mapNotNull { byId[it] }
-            pauseAllWebViewsExcept(nextActiveId)
-            _activeBrowserTabId.value = nextActiveId
+            if (closingActive || nextActiveId != previousActiveId) {
+                pauseAllWebViewsExcept(nextActiveId)
+                _activeBrowserTabId.value = nextActiveId
+                if (_activeMainTab.value == MainNavTab.BROWSER) {
+                    webViews[nextActiveId]?.let { wv ->
+                        runCatching {
+                            wv.onResume()
+                            wv.resumeTimers()
+                        }
+                    }
+                }
+            }
         }
-        if (closingTab?.incognito == true && _browserTabs.value.none { it.incognito }) {
+        if (closingTab.incognito && _browserTabs.value.none { it.incognito }) {
             clearIncognitoSessionStorage(hasRegularLoadedTabs = _browserTabs.value.any { !it.incognito && it.url.isNotBlank() })
         }
-        persistBrowserTabs()
+        persistBrowserTabs(immediate = replacedFinalTab)
     }
 
     private fun cleanupClosedTabResources(tabId: String) {
+        synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
         webViewLoadedInitialUrl.remove(tabId)
         restoredWebViewStates.remove(tabId)
         pendingScrollRestoreY.remove(tabId)
+        _rendererGeneration.update { it - tabId }
         backExhaustedTabIds.remove(tabId)
         tabSearchGraceUntilMs.remove(tabId)
         tabUserHistoryNavUntilMs.remove(tabId)
@@ -1268,8 +1321,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeOtherTabs() {
         val current = getActiveTab()
-        val hadIncognitoClosed = _browserTabs.value.any { it.id != current.id && it.incognito }
-        _browserTabs.value.filter { it.id != current.id }.forEach { t ->
+        val toClose = _browserTabs.value.filter { it.id != current.id }
+        val hadIncognitoClosed = toClose.any { it.incognito }
+        toClose.forEach { t ->
             webViews.remove(t.id)?.let { wv ->
                 destroyWebViewSafely(wv, clearData = t.incognito)
             }
@@ -1280,7 +1334,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         }
         backExhaustedTabIds.clear()
         _browserTabs.value = listOf(current)
-        persistBrowserTabs()
+        _activeBrowserTabId.value = current.id
+        pauseAllWebViewsExcept(current.id)
+        persistBrowserTabs(immediate = true)
     }
 
     fun closeAllTabs() {
@@ -1298,7 +1354,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         val s = settings.value
         val freshIncognito = _incognitoMode.value || s.privateBrowsingDefault
         val fresh = BrowserTab(
-            id = "tab_${UUID.randomUUID().toString().take(6)}",
+            id = generateUniqueTabId(emptySet()),
             title = if (freshIncognito) "Incognito Tab" else "New Tab",
             subtitle = if (freshIncognito) "Private Browsing" else "Start Page",
             incognito = freshIncognito,
@@ -1472,7 +1528,9 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         pendingScrollRestoreY.remove(tabId)
         synchronized(webViewAccessOrder) { webViewAccessOrder.remove(tabId) }
         tabSearchGraceUntilMs.remove(tabId)
+        tabUserHistoryNavUntilMs.remove(tabId)
         antiAdblockDismissedUrls.remove(tabId)
+        _rendererGeneration.update { it - tabId }
         _tempAllowGrants.update { it - tabId }
         mediaExtractor.clearForTab(tabId)
         redirectProtectionEngine.clearTabState(tabId)
@@ -1494,6 +1552,15 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 slowLoading = false,
                 antiAdblockMessage = null
             )
+        }
+    }
+
+    fun updateTabScrollY(tabId: String, newScrollY: Int) {
+        val clamped = newScrollY.coerceAtLeast(0)
+        val cur = _browserTabs.value.firstOrNull { it.id == tabId } ?: return
+        if (clamped == cur.scrollY) return
+        if (clamped == 0 || kotlin.math.abs(clamped - cur.scrollY) > 64) {
+            updateTab(tabId) { it.copy(scrollY = clamped) }
         }
     }
 
@@ -2088,23 +2155,14 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
             it.startsWith("http://", true) || it.startsWith("https://", true)
         }.orEmpty()
         if (req.isPopup) {
-            val s = settings.value
-            val effectiveIncognito = _incognitoMode.value || s.privateBrowsingDefault
-            val id = "tab_${UUID.randomUUID().toString().take(6)}"
-            val resolved = buildAddressOrSearchUrl(req.targetUrl, s)
-            redirectProtectionEngine.issueOneTimeApproval(id, resolved)
-            val tab = BrowserTab(
-                id = id,
-                title = req.targetDomain.ifBlank { resolved },
-                subtitle = resolved,
-                url = resolved,
-                incognito = effectiveIncognito,
-                desktopSite = resolvedDesktopModeForUrl(resolved, s),
+            val parentIncognito = _browserTabs.value.firstOrNull { it.id == req.tabId }?.incognito
+                ?: _incognitoMode.value
+            addBrowserTab(
+                url = req.targetUrl,
+                incognito = parentIncognito,
+                switchToTab = true,
                 initialReferer = cleanRef
             )
-            backExhaustedTabIds.clear()
-            _browserTabs.update { it + tab }
-            _activeBrowserTabId.value = id
         } else {
             updateTab(req.tabId) { it.copy(url = req.targetUrl, subtitle = req.targetUrl, isLoading = true) }
             if (cleanRef.isNotEmpty()) {
@@ -2318,10 +2376,15 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         BrowserTabSerializer.buildAddressOrSearchUrl(input, currentSettings)
 
     override fun onCleared() {
-        webViews.values.forEach { wv ->
-            destroyWebViewSafely(wv)
+        val incognitoIds = _browserTabs.value.filter { it.incognito }.mapTo(hashSetOf()) { it.id }
+        webViews.forEach { (id, wv) ->
+            destroyWebViewSafely(wv, clearData = id in incognitoIds)
         }
         webViews.clear()
+        synchronized(webViewAccessOrder) { webViewAccessOrder.clear() }
+        webViewLoadedInitialUrl.clear()
+        restoredWebViewStates.clear()
+        pendingScrollRestoreY.clear()
         super.onCleared()
     }
 }

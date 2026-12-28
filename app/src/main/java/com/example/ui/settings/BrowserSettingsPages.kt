@@ -86,6 +86,7 @@ fun BrowserSettingsPage(
     var expandStartPage by remember { mutableStateOf(false) }
     var expandPrivacy by remember { mutableStateOf(false) }
     var expandHistory by remember { mutableStateOf(false) }
+    var showClearHistoryConfirm by remember { mutableStateOf(false) }
 
     BackHandler { onBack() }
 
@@ -296,11 +297,25 @@ fun BrowserSettingsPage(
                                             }
                                         }
                                         Button(
-                                            onClick = { viewModel.clearHistory(); expandHistory = false },
+                                            onClick = { showClearHistoryConfirm = true },
                                             colors = ButtonDefaults.buttonColors(containerColor = p.dangerBg, contentColor = p.danger),
                                             shape = RoundedCornerShape(12.dp),
                                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                         ) { Text("Clear history", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                                        if (showClearHistoryConfirm) {
+                                            com.example.ui.components.ConfirmDestructiveDialog(
+                                                title = "Clear browsing history?",
+                                                message = "This will permanently delete all ${history.size} visited page entries.",
+                                                confirmLabel = "Delete",
+                                                cancelLabel = "Cancel",
+                                                onConfirm = {
+                                                    showClearHistoryConfirm = false
+                                                    viewModel.clearHistory()
+                                                    expandHistory = false
+                                                },
+                                                onDismiss = { showClearHistoryConfirm = false }
+                                            )
+                                        }
                                     }
                                 }
                             }

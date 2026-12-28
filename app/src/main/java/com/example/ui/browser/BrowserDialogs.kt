@@ -67,6 +67,7 @@ internal fun BrowserHistoryDialog(
 ) {
     val p = LocalUdmPalette.current
     val haptic = LocalHapticFeedback.current
+    var showClearConfirm by remember { mutableStateOf(false) }
     UdmDialogShell(
         title = "History",
         subtitle = "${history.size} visited pages",
@@ -117,10 +118,7 @@ internal fun BrowserHistoryDialog(
                 }
             }
             Button(
-                onClick = {
-                    viewModel.clearHistory()
-                    onDismiss()
-                },
+                onClick = { showClearConfirm = true },
                 colors = ButtonDefaults.buttonColors(containerColor = p.dangerBg, contentColor = p.danger),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -128,6 +126,21 @@ internal fun BrowserHistoryDialog(
                 Text("Clear history", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
+    }
+
+    if (showClearConfirm) {
+        com.example.ui.components.ConfirmDestructiveDialog(
+            title = "Clear browsing history?",
+            message = "This will permanently delete all ${history.size} visited page entries.",
+            confirmLabel = "Delete",
+            cancelLabel = "Cancel",
+            onConfirm = {
+                showClearConfirm = false
+                viewModel.clearHistory()
+                onDismiss()
+            },
+            onDismiss = { showClearConfirm = false }
+        )
     }
 }
 
