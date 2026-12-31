@@ -1261,6 +1261,33 @@ class DownloadEngine(
         }
     }
 
+    fun removeDownloads(
+        ids: Collection<String>,
+        deleteLocalFile: Boolean,
+        onComplete: ((removedCount: Int, blockedCount: Int) -> Unit)? = null
+    ) {
+        val uniqueIds = ids.distinct()
+        if (uniqueIds.isEmpty()) {
+            onComplete?.invoke(0, 0)
+            return
+        }
+        scope.launch {
+            var blockedCount = 0
+            for (id in uniqueIds) {
+                val allDeleted = removeDownloadAndWait(id, deleteLocalFile)
+                if (deleteLocalFile && !allDeleted) {
+                    blockedCount++
+                }
+            }
+            scheduleNextFromQueue()
+            if (onComplete != null) {
+                withContext(Dispatchers.Main) {
+                    onComplete(uniqueIds.size, blockedCount)
+                }
+            }
+        }
+    }
+
     private suspend fun removeDownloadAndWait(id: String, deleteLocalFile: Boolean): Boolean {
         autoPausedForNetwork.remove(id)
         cancelAndJoinJob(id)

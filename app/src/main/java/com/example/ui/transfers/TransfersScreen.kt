@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,6 +23,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
@@ -31,9 +33,16 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -50,7 +59,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -98,6 +109,7 @@ fun TransfersScreen(
 ) {
     val p = LocalUdmPalette.current
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
     val scrollTopTick by viewModel.transfersScrollTopTick.collectAsStateWithLifecycle()
 
@@ -110,6 +122,9 @@ fun TransfersScreen(
     var containerTarget by remember { mutableStateOf<DownloadEntity?>(null) }
     var deleteConfirmTarget by remember { mutableStateOf<DownloadEntity?>(null) }
     var showClearFinishedConfirm by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
+    var showBulkDeleteDialog by remember { mutableStateOf(false) }
+    val isSelectionMode = selectedIds.isNotEmpty()
 
     val listState = rememberLazyListState()
 
@@ -158,124 +173,231 @@ fun TransfersScreen(
         if (sortNewest) base else base.reversed()
     }
 
+    LaunchedEffect(transfers) {
+        if (selectedIds.isNotEmpty()) {
+            val liveIds = transfers.map { it.id }.toSet()
+            val pruned = selectedIds.intersect(liveIds)
+            if (pruned.size != selectedIds.size) {
+                selectedIds = pruned
+            }
+        }
+    }
+
+    val allVisibleSelected = remember(filtered, selectedIds) {
+        filtered.isNotEmpty() && filtered.all { it.id in selectedIds }
+    }
+
     LaunchedEffect(scrollTopTick, sortNewest) {
         if (filtered.isNotEmpty()) {
             listState.scrollToItem(0)
         }
     }
 
-    BackHandler(enabled = menuTarget != null) {
-        menuTarget = null
+    BackHandler(enabled = menuTarget != null || isSelectionMode) {
+        if (menuTarget != null) {
+            menuTarget = null
+        } else {
+            selectedIds = emptySet()
+        }
     }
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            if (isSelectionMode) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 14.dp)
+                        .testTag("transfers_selection_header"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(p.accent),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Bolt,
-                            contentDescription = "UDM",
-                            tint = p.accentFg,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Column {
-                        Text(
-                            text = buildAnnotatedString {
-                                append("UDM")
-                                withStyle(SpanStyle(color = p.accent)) { append("°") }
-                            },
-                            color = p.textPrimary,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 2.4.sp
-                        )
-                        Text(
-                            text = "Download Manager",
-                            color = p.textSecondary,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (summary.hiddenCount > 0 || showHidden) {
                         BentoCard(
                             shape = RoundedCornerShape(12.dp),
-                            borderColor = if (showHidden) p.accent else p.borderSubtle,
+                            onClick = { selectedIds = emptySet() },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(40.dp)
+                                .testTag("selection_close_btn")
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Cancel selection",
+                                    tint = p.textPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${selectedIds.size} selected",
+                            color = p.textPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.testTag("selection_count_text")
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BentoCard(
+                            shape = RoundedCornerShape(12.dp),
+                            backgroundColor = if (allVisibleSelected) p.accentSoft else null,
+                            borderColor = if (allVisibleSelected) p.accent else p.borderSubtle,
                             onClick = {
-                                if (showHidden) {
-                                    viewModel.setShowHiddenTransfers(false)
-                                } else if (viewModel.isVaultLocked()) {
-                                    showVaultUnlockDialog = true
+                                val visibleIds = filtered.map { it.id }.toSet()
+                                selectedIds = if (allVisibleSelected) {
+                                    selectedIds - visibleIds
                                 } else {
-                                    viewModel.setShowHiddenTransfers(true)
+                                    selectedIds + visibleIds
                                 }
                             },
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .size(40.dp)
-                                .testTag("hidden_vault_toggle_btn")
+                                .testTag("selection_select_all_btn")
                         ) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = if (showHidden) Icons.Rounded.Folder else Icons.Rounded.Lock,
-                                    contentDescription = if (showHidden) "Exit hidden vault" else "Open hidden vault",
-                                    tint = if (showHidden) p.accent else p.textSecondary,
-                                    modifier = Modifier.size(18.dp)
+                                    imageVector = Icons.Rounded.SelectAll,
+                                    contentDescription = if (allVisibleSelected) "Deselect all" else "Select all",
+                                    tint = if (allVisibleSelected) p.accent else p.textPrimary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                        BentoCard(
+                            shape = RoundedCornerShape(12.dp),
+                            backgroundColor = p.dangerBg,
+                            borderColor = p.dangerBorder,
+                            onClick = { showBulkDeleteDialog = true },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(40.dp)
+                                .testTag("selection_delete_btn")
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = "Delete selected downloads",
+                                    tint = p.danger,
+                                    modifier = Modifier.size(19.dp)
                                 )
                             }
                         }
                     }
-                    BentoCard(
-                        shape = RoundedCornerShape(12.dp),
-                        onClick = { viewModel.toggleTransferSort() },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(40.dp)
-                            .testTag("sort_transfers_btn")
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(p.accent),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.SwapVert,
-                                contentDescription = "Sort transfers",
-                                tint = p.textSecondary,
-                                modifier = Modifier.size(18.dp)
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = "UDM",
+                                tint = p.accentFg,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = buildAnnotatedString {
+                                    append("UDM")
+                                    withStyle(SpanStyle(color = p.accent)) { append("°") }
+                                },
+                                color = p.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 2.4.sp
+                            )
+                            Text(
+                                text = "Download Manager",
+                                color = p.textSecondary,
+                                fontSize = 11.sp
                             )
                         }
                     }
-                    BentoCard(
-                        shape = RoundedCornerShape(12.dp),
-                        borderColor = if (searchOpen) p.accent else p.borderSubtle,
-                        onClick = { viewModel.toggleTransferSearch() },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(40.dp)
-                            .testTag("search_transfers_btn")
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Search,
-                                contentDescription = "Search transfers",
-                                tint = if (searchOpen) p.accent else p.textSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (summary.hiddenCount > 0 || showHidden) {
+                            BentoCard(
+                                shape = RoundedCornerShape(12.dp),
+                                borderColor = if (showHidden) p.accent else p.borderSubtle,
+                                onClick = {
+                                    if (showHidden) {
+                                        viewModel.setShowHiddenTransfers(false)
+                                    } else if (viewModel.isVaultLocked()) {
+                                        showVaultUnlockDialog = true
+                                    } else {
+                                        viewModel.setShowHiddenTransfers(true)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(40.dp)
+                                    .testTag("hidden_vault_toggle_btn")
+                            ) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (showHidden) Icons.Rounded.Folder else Icons.Rounded.Lock,
+                                        contentDescription = if (showHidden) "Exit hidden vault" else "Open hidden vault",
+                                        tint = if (showHidden) p.accent else p.textSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                        BentoCard(
+                            shape = RoundedCornerShape(12.dp),
+                            onClick = { viewModel.toggleTransferSort() },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(40.dp)
+                                .testTag("sort_transfers_btn")
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapVert,
+                                    contentDescription = "Sort transfers",
+                                    tint = p.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        BentoCard(
+                            shape = RoundedCornerShape(12.dp),
+                            borderColor = if (searchOpen) p.accent else p.borderSubtle,
+                            onClick = { viewModel.toggleTransferSearch() },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(40.dp)
+                                .testTag("search_transfers_btn")
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = "Search transfers",
+                                    tint = if (searchOpen) p.accent else p.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -458,19 +580,28 @@ fun TransfersScreen(
                         } else {
                             0L
                         }
+                        val isSelected = item.id in selectedIds
                         LiveTransferItemRow(
                             item = item,
                             telemetryMapFlow = viewModel.downloadTelemetry,
                             settings = settings,
                             finishedElapsedMs = finishedElapsed,
+                            isSelectionMode = isSelectionMode,
+                            isSelected = isSelected,
                             onTogglePauseResume = { viewModel.togglePauseResume(item) },
                             onOpenMenu = { menuTarget = item },
                             onCardClick = {
-                                if (item.status == DownloadStatus.FINISHED) {
+                                if (isSelectionMode) {
+                                    selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                                } else if (item.status == DownloadStatus.FINISHED) {
                                     openCompletedItem(context, viewModel, item)
                                 } else {
                                     menuTarget = item
                                 }
+                            },
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
                             }
                         )
                     }
@@ -599,6 +730,34 @@ fun TransfersScreen(
                 viewModel.showToast("Finished downloads cleared")
             },
             onDismiss = { showClearFinishedConfirm = false }
+        )
+    }
+
+    if (showBulkDeleteDialog && selectedIds.isNotEmpty()) {
+        val count = selectedIds.size
+        BulkDeleteDownloadsDialog(
+            selectedCount = count,
+            onConfirm = { deletePermanently ->
+                val idsToDelete = selectedIds.toList()
+                showBulkDeleteDialog = false
+                selectedIds = emptySet()
+                viewModel.downloadEngine.removeDownloads(
+                    ids = idsToDelete,
+                    deleteLocalFile = deletePermanently
+                ) { removedCount, blockedCount ->
+                    val noun = if (removedCount == 1) "download" else "downloads"
+                    if (!deletePermanently) {
+                        viewModel.showToast("Removed $removedCount $noun from list")
+                    } else if (blockedCount == 0) {
+                        viewModel.showToast("Permanently deleted $removedCount $noun")
+                    } else {
+                        viewModel.showToast(
+                            "Removed $removedCount from list; Android blocked deleting $blockedCount external file(s)"
+                        )
+                    }
+                }
+            },
+            onDismiss = { showBulkDeleteDialog = false }
         )
     }
 
@@ -745,14 +904,118 @@ private fun TransfersControlBar(
 }
 
 @Composable
+private fun BulkDeleteDownloadsDialog(
+    selectedCount: Int,
+    onConfirm: (deletePermanently: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalUdmPalette.current
+    var deletePermanently by remember(selectedCount) { mutableStateOf(false) }
+    val title = if (selectedCount == 1) "Delete download?" else "Delete $selectedCount downloads?"
+    val message = if (deletePermanently) {
+        if (selectedCount == 1) {
+            "This download and its saved file (including Downloads and partial files) will be permanently deleted from your device. This cannot be undone."
+        } else {
+            "These $selectedCount downloads and their saved files (including Downloads and partial files) will be permanently deleted from your device. This cannot be undone."
+        }
+    } else {
+        if (selectedCount == 1) {
+            "This download will be removed from the list only. Your saved file will remain on your device."
+        } else {
+            "These $selectedCount downloads will be removed from the list only. Your saved files will remain on your device."
+        }
+    }
+
+    UdmDialogShell(
+        title = title,
+        subtitle = if (selectedCount == 1) "1 item selected" else "$selectedCount items selected",
+        icon = Icons.Outlined.DeleteOutline,
+        onDismiss = onDismiss
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = p.textSecondary
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (deletePermanently) p.dangerBg else p.surface2)
+                    .clickable { deletePermanently = !deletePermanently }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("bulk_delete_permanent_row"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Checkbox(
+                    checked = deletePermanently,
+                    onCheckedChange = { deletePermanently = it },
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = p.danger,
+                        uncheckedColor = p.textSecondary,
+                        checkmarkColor = Color.White
+                    ),
+                    modifier = Modifier.testTag("bulk_delete_permanent_checkbox")
+                )
+                Text(
+                    text = "Permanently delete (remove from files)",
+                    color = if (deletePermanently) p.danger else p.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("confirm_cancel_btn")
+                ) {
+                    Text("Cancel", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = { onConfirm(deletePermanently) },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (deletePermanently) p.dangerBg else p.accentSoft,
+                        contentColor = if (deletePermanently) p.danger else p.accent
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("confirm_delete_btn")
+                ) {
+                    Text("Delete", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun LiveTransferItemRow(
     item: DownloadEntity,
     telemetryMapFlow: StateFlow<Map<String, DownloadLiveTelemetry>>,
     settings: UdmSettings,
     finishedElapsedMs: Long = 0L,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onTogglePauseResume: () -> Unit,
     onOpenMenu: () -> Unit,
-    onCardClick: () -> Unit
+    onCardClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
 ) {
     val isLive = item.status == DownloadStatus.DOWNLOADING || item.status == DownloadStatus.MUXING
     val telemetry = if (isLive) {
@@ -769,8 +1032,11 @@ private fun LiveTransferItemRow(
         settings = settings,
         telemetry = telemetry,
         finishedElapsedMs = finishedElapsedMs,
+        isSelectionMode = isSelectionMode,
+        isSelected = isSelected,
         onTogglePauseResume = onTogglePauseResume,
         onOpenMenu = onOpenMenu,
-        onCardClick = onCardClick
+        onCardClick = onCardClick,
+        onLongClick = onLongClick
     )
 }

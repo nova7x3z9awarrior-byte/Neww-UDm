@@ -8,9 +8,11 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -77,6 +79,7 @@ enum class MainNavTab(val label: String, val icon: ImageVector, val testTag: Str
     SETTINGS("Settings", Icons.Rounded.Settings, "nav_settings")
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BentoCard(
     modifier: Modifier = Modifier,
@@ -84,14 +87,20 @@ fun BentoCard(
     backgroundColor: Color? = null,
     borderColor: Color? = null,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
     val p = LocalUdmPalette.current
     val bg = backgroundColor ?: p.surface
     val border = borderColor ?: p.borderSubtle
-    val clickMod = if (onClick != null) {
-        Modifier.clickable(onClick = onClick)
-    } else Modifier
+    val clickMod = when {
+        onLongClick != null -> Modifier.combinedClickable(
+            onClick = { onClick?.invoke() },
+            onLongClick = onLongClick
+        )
+        onClick != null -> Modifier.clickable(onClick = onClick)
+        else -> Modifier
+    }
 
     Box(
         modifier = modifier

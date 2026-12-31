@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
@@ -67,9 +68,12 @@ internal fun TransferItemCard(
     settings: UdmSettings,
     telemetry: DownloadLiveTelemetry? = null,
     finishedElapsedMs: Long = 0L,
+    isSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
     onTogglePauseResume: () -> Unit,
     onOpenMenu: () -> Unit,
-    onCardClick: () -> Unit
+    onCardClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
 ) {
     val p = LocalUdmPalette.current
     val isMuxing = item.status == DownloadStatus.MUXING
@@ -207,8 +211,14 @@ internal fun TransferItemCard(
 
     BentoCard(
         shape = RoundedCornerShape(16.dp),
-        borderColor = if (isError) p.dangerBorder else p.borderSubtle,
+        backgroundColor = if (isSelected) p.accentSoft else null,
+        borderColor = when {
+            isSelected -> p.accent
+            isError -> p.dangerBorder
+            else -> p.borderSubtle
+        },
         onClick = onCardClick,
+        onLongClick = onLongClick,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("transfer_card_${item.id}")
@@ -218,7 +228,30 @@ internal fun TransferItemCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (settings.showFileIcons) {
+                if (isSelectionMode) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isSelected) p.accent else p.surface2)
+                            .border(
+                                width = 1.5.dp,
+                                color = if (isSelected) p.accent else p.borderStrong,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .testTag("transfer_select_badge_${item.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Selected",
+                                tint = p.accentFg,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                } else if (settings.showFileIcons) {
                     Box(
                         modifier = Modifier
                             .size(34.dp)
@@ -294,41 +327,43 @@ internal fun TransferItemCard(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (!isFinished) {
+                if (!isSelectionMode) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (!isFinished) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(p.surface2)
+                                    .clickable { onTogglePauseResume() }
+                                    .testTag("toggle_transfer_${item.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isDownloading) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (isDownloading) "Pause" else "Resume",
+                                    tint = if (isDownloading) p.accent else p.textPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .size(30.dp)
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(p.surface2)
-                                .clickable { onTogglePauseResume() }
-                                .testTag("toggle_transfer_${item.id}"),
+                                .clickable { onOpenMenu() }
+                                .testTag("menu_transfer_${item.id}"),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (isDownloading) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                contentDescription = if (isDownloading) "Pause" else "Resume",
-                                tint = if (isDownloading) p.accent else p.textPrimary,
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "More options",
+                                tint = p.textSecondary,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onOpenMenu() }
-                            .testTag("menu_transfer_${item.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = "More options",
-                            tint = p.textSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
                     }
                 }
             }
