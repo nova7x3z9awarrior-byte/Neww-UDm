@@ -174,29 +174,39 @@ internal object DownloadNetworkProber {
                 var totalDuration = 0.0
                 var bandwidth = 1_600_000L
 
-                val variantBandwidthMatch = HLS_BW_REGEX.find(body)
-                if (variantBandwidthMatch != null) {
-                    bandwidth = variantBandwidthMatch.groupValues[1].toLongOrNull() ?: bandwidth
-                }
-
-                for (match in HLS_EXTINF_REGEX.findAll(body)) {
-                    totalDuration += match.groupValues[1].toDoubleOrNull() ?: 0.0
-                }
-
-                if (totalDuration == 0.0 && body.contains("#EXT-X-STREAM-INF")) {
-                    val mediaPath = body.lineSequence().firstOrNull { it.isNotBlank() && !it.startsWith("#") }
-                    if (mediaPath != null) {
-                        val resolvedMediaUrl = runCatching { URI(url).resolve(mediaPath).toString() }.getOrNull() ?: mediaPath
-                        val subReq = Request.Builder().url(resolvedMediaUrl).get().apply {
-                            headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
-                        }.build()
-                        client.newCall(subReq).execute().use { subResp ->
-                            if (subResp.isSuccessful) {
-                                val subBody = readBoundedUtf8(subResp.body, maxBytes = 2 * 1024 * 1024).orEmpty()
-                                for (match in HLS_EXTINF_REGEX.findAll(subBody)) {
-                                    totalDuration += match.groupValues[1].toDoubleOrNull() ?: 0.0
+                when (val parsed = com.maglev.engine.httpdl.MaglevHlsParser.parse(body, url)) {
+                    is com.maglev.engine.httpdl.MaglevHlsParser.ParseResult.Ok -> when (val doc = parsed.doc) {
+                        is com.maglev.engine.httpdl.MaglevHlsParser.Doc.MediaDoc -> {
+                            totalDuration = doc.plan.durationSec
+                        }
+                        is com.maglev.engine.httpdl.MaglevHlsParser.Doc.MasterDoc -> {
+                            val best = doc.master.variants.maxWithOrNull(
+                                compareBy({ it.height ?: 0 }, { it.bandwidth })
+                            )
+                            if (best != null) {
+                                if (best.bandwidth > 0L) bandwidth = best.bandwidth
+                                val subReq = Request.Builder().url(best.uri).get().apply {
+                                    headers.forEach { (k, v) -> if (v.isNotBlank()) header(k, v) }
+                                }.build()
+                                client.newCall(subReq).execute().use { subResp ->
+                                    if (subResp.isSuccessful) {
+                                        val subBody = readBoundedUtf8(subResp.body, maxBytes = 2 * 1024 * 1024).orEmpty()
+                                        val subParsed = com.maglev.engine.httpdl.MaglevHlsParser.parse(subBody, best.uri)
+                                        if (subParsed is com.maglev.engine.httpdl.MaglevHlsParser.ParseResult.Ok &&
+                                            subParsed.doc is com.maglev.engine.httpdl.MaglevHlsParser.Doc.MediaDoc
+                                        ) {
+                                            totalDuration = subParsed.doc.plan.durationSec
+                                        }
+                                    }
                                 }
                             }
+                        }
+                    }
+                    is com.maglev.engine.httpdl.MaglevHlsParser.ParseResult.Err -> {
+                        // Fall back to duration estimation if live playlist without #EXT-X-ENDLIST
+                        HLS_BW_REGEX.find(body)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { bandwidth = it }
+                        for (match in HLS_EXTINF_REGEX.findAll(body)) {
+                            totalDuration += match.groupValues[1].toDoubleOrNull() ?: 0.0
                         }
                     }
                 }
@@ -479,11 +489,7 @@ internal object DownloadNetworkProber {
 
     fun parseContentDispositionFileName(disposition: String?): String? {
         if (disposition.isNullOrBlank()) return null
-        val rfc5987 = DISP_RFC5987_REGEX.find(disposition)?.groupValues?.getOrNull(1)
-        if (!rfc5987.isNullOrBlank()) {
-            return com.example.browser.MediaMetadataResolver.percentDecodePathSegment(rfc5987.trim())
-        }
-        return DISP_QUOTED_REGEX.find(disposition)?.groupValues?.getOrNull(1)?.trim()
+        return com.maglev.engine.httpdl.MaglevContentDisposition.parseFilename(disposition)
     }
 
     fun isAnyNetworkConnected(context: Context): Boolean = runCatching {

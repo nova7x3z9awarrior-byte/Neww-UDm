@@ -318,6 +318,12 @@ internal class UdmJsBridge(
             it.startsWith("http://", true) || it.startsWith("https://", true)
         } ?: page
         val sameSiteRef = com.example.network.HttpCompatibility.isSameSite(url, effectiveReferer)
+        com.maglev.engine.browser.MediaHosts.note(
+            page = page,
+            url = url,
+            others = !sameSiteRef,
+            session = if (t.incognito) tabId else null
+        )
         val cookie = runCatching {
             val direct = CookieManager.getInstance().getCookie(url).orEmpty()
             if (direct.isNotBlank()) direct

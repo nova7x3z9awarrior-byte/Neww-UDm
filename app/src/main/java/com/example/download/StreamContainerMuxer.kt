@@ -95,7 +95,32 @@ object StreamContainerMuxer {
         if (tmpOut.exists()) tmpOut.delete()
         onProgress?.invoke(stage, 0L, totalInputBytes, if (maxDurationUs > 0L) 0 else null)
 
-        val firstAttempt = performMux(
+        val maglevOutcome = if (validInputs.size == 2 && !audioOnly && preferred == MuxContainer.MP4 && !isCancelled()) {
+            val vMime = probeFormats.firstOrNull { it.startsWith("video/") }
+            val aMime = probeFormats.firstOrNull { it.startsWith("audio/") }
+            if (com.maglev.engine.storage.StreamMuxer.canJoin(vMime, aMime)) {
+                runCatching {
+                    com.maglev.engine.storage.StreamMuxer.mux(validInputs[0], validInputs[1], tmpOut)
+                    if (tmpOut.exists() && tmpOut.length() > 0L) {
+                        onProgress?.invoke(stage, totalInputBytes, totalInputBytes, 99)
+                        RemuxOutcome(true, MuxContainer.MP4)
+                    } else null
+                }.getOrElse { e ->
+                    if (e is CancellationException) throw e
+                    runCatching { tmpOut.delete() }
+                    // Try swapped order if audio file was passed before video file
+                    runCatching {
+                        com.maglev.engine.storage.StreamMuxer.mux(validInputs[1], validInputs[0], tmpOut)
+                        if (tmpOut.exists() && tmpOut.length() > 0L) {
+                            onProgress?.invoke(stage, totalInputBytes, totalInputBytes, 99)
+                            RemuxOutcome(true, MuxContainer.MP4)
+                        } else null
+                    }.getOrNull()
+                }
+            } else null
+        } else null
+
+        val firstAttempt = maglevOutcome ?: performMux(
             inputFiles = validInputs,
             outputFile = tmpOut,
             container = preferred,

@@ -744,13 +744,7 @@ object DashManifestParser {
 
     fun parseIsoDurationSec(raw: String?): Double {
         if (raw.isNullOrBlank()) return 0.0
-        val m = Regex("^P(?:(\\d+)D)?(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:([0-9.]+)S)?)?$", RegexOption.IGNORE_CASE)
-            .find(raw.trim()) ?: return 0.0
-        val days = m.groupValues[1].toDoubleOrNull() ?: 0.0
-        val hours = m.groupValues[2].toDoubleOrNull() ?: 0.0
-        val mins = m.groupValues[3].toDoubleOrNull() ?: 0.0
-        val secs = m.groupValues[4].toDoubleOrNull() ?: 0.0
-        return days * 86400.0 + hours * 3600.0 + mins * 60.0 + secs
+        return com.maglev.engine.httpdl.MaglevDashParser.parseIsoDuration(raw) ?: 0.0
     }
 
     private fun parseIsoDateTimeMs(raw: String?): Long {

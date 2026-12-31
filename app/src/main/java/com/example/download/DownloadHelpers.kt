@@ -2,6 +2,9 @@ package com.example.download
 
 import android.webkit.MimeTypeMap
 import com.example.browser.MediaExtractorEngine
+import com.maglev.engine.httpdl.MaglevContentDisposition
+import com.maglev.engine.httpdl.MaglevRules
+import com.maglev.engine.storage.FreeName
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
@@ -21,32 +24,14 @@ object DownloadHelpers {
     private val QUERY_FILE_KEYS = hashSetOf("filename", "file", "name", "title", "dl", "response-content-disposition")
 
     fun sanitizeFileName(name: String): String {
-        val cleaned = name
-            .replace(SANITIZE_FILE_REGEX, "_")
-            .trim()
-            .trimStart('.')
-            .trimEnd('.', ' ')
-        if (cleaned.isBlank() || cleaned == "." || cleaned == "..") {
+        val rawTrimmed = name.trim()
+        val maglevSanitized = MaglevContentDisposition.sanitizeFilename(name)
+        if (maglevSanitized == MaglevContentDisposition.FALLBACK_NAME &&
+            !rawTrimmed.equals(MaglevContentDisposition.FALLBACK_NAME, ignoreCase = true)
+        ) {
             return "download_${System.currentTimeMillis()}.bin"
         }
-        return trimFileNameToMaxBytes(cleaned, 240)
-    }
-
-    private fun trimFileNameToMaxBytes(name: String, maxBytes: Int): String {
-        if (name.toByteArray(Charsets.UTF_8).size <= maxBytes) return name
-        val dot = name.lastIndexOf('.')
-        val ext = if (dot > 0 && dot >= name.length - 12) name.substring(dot) else ""
-        val base = if (ext.isNotEmpty()) name.substring(0, dot) else name
-        val budget = (maxBytes - ext.toByteArray(Charsets.UTF_8).size).coerceAtLeast(16)
-        val sb = StringBuilder()
-        var used = 0
-        for (ch in base) {
-            val bytes = ch.toString().toByteArray(Charsets.UTF_8).size
-            if (used + bytes > budget) break
-            sb.append(ch)
-            used += bytes
-        }
-        return sb.toString().trimEnd('.', ' ') + ext
+        return maglevSanitized
     }
 
     fun suggestRenamedFileName(fileName: String, existingNamesLower: Set<String>): String {
@@ -56,11 +41,8 @@ object DownloadHelpers {
         val baseRaw = if (dot > 0) safe.substring(0, dot) else safe
         val ext = if (dot > 0) safe.substring(dot) else ""
         val base = baseRaw.replace(RENAME_SUFFIX_REGEX, "").ifBlank { baseRaw }
-        var i = 1
-        while (true) {
-            val candidate = "$base ($i)$ext"
-            if (candidate.lowercase() !in existingNamesLower) return candidate
-            i++
+        return FreeName.pick("$base$ext") { candidate ->
+            candidate.lowercase() in existingNamesLower
         }
     }
 
@@ -261,6 +243,7 @@ object DownloadHelpers {
 
     fun guessExtensionForMime(mimeType: String?): String? {
         val clean = mimeType?.substringBefore(';')?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        MaglevContentDisposition.extensionForContentType(clean)?.let { return it }
         return when (clean) {
             "video/mp4" -> "mp4"
             "video/webm" -> "webm"
@@ -376,13 +359,8 @@ object DownloadHelpers {
     // - "bytes 1024-2047/4096" -> ContentRangeHeader(start=1024, end=2047, total=4096)
     // - "bytes */4096" -> ContentRangeHeader(start=null, end=null, total=4096)
     fun parseContentRangeDetails(header: String?): ContentRangeHeader {
-        if (header.isNullOrBlank()) return ContentRangeHeader(null, null, null)
-        val match = CONTENT_RANGE_REGEX.find(header.trim())
-            ?: return ContentRangeHeader(null, null, null)
-        val start = match.groupValues[1].takeIf { it.isNotBlank() }?.toLongOrNull()
-        val end = match.groupValues[2].takeIf { it.isNotBlank() }?.toLongOrNull()
-        val total = match.groupValues[3].takeIf { it.isNotBlank() && it != "*" }?.toLongOrNull()
-        return ContentRangeHeader(start = start, end = end, total = total)
+        val parsed = MaglevRules.parseContentRange(header) ?: return ContentRangeHeader(null, null, null)
+        return ContentRangeHeader(start = parsed.start, end = parsed.end, total = parsed.total)
     }
 
     // Backward-compatible wrapper returning (start, total).
@@ -397,7 +375,7 @@ object DownloadHelpers {
     }
 
     /**
-     * Parses RFC 7231 Retry-After headers (either delta-seconds or HTTP-date).
+     * Parses RFC 7231 Retry-After headers (either delta-seconds via MaglevRules or HTTP-date).
      */
     fun parseRetryAfterMillis(
         header: String?,
@@ -405,9 +383,7 @@ object DownloadHelpers {
         maxMs: Long = 30_000L
     ): Long? {
         val raw = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        raw.toLongOrNull()?.let { seconds ->
-            return (seconds * 1000L).coerceIn(0L, maxMs)
-        }
+        MaglevRules.parseRetryAfterSecondsMs(raw)?.let { return it.coerceIn(0L, maxMs) }
         return runCatching {
             val sdf = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", java.util.Locale.US)
             val targetMs = sdf.parse(raw)?.time ?: return@runCatching null

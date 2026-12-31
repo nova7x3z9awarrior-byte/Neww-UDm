@@ -642,18 +642,8 @@ internal object MediaMetadataResolver {
 
     fun parseContentDispositionFileName(header: String?): String? {
         if (header.isNullOrBlank()) return null
-        val rfc5987 = CONTENT_DISP_RFC5987_REGEX
-            .find(header)?.groupValues?.getOrNull(1)
-        if (!rfc5987.isNullOrBlank()) {
-            val decoded = percentDecodePathSegment(rfc5987.trim().trim('"', '\''))
-                .replace(INVALID_FILENAME_CHARS_REGEX, "_")
-                .trim()
-            if (decoded.isNotBlank()) return decoded
-        }
-        val plain = CONTENT_DISP_PLAIN_REGEX.find(header)
-        val raw = plain?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
-            ?: plain?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
-        return raw?.trim('"', '\'')?.replace(INVALID_FILENAME_CHARS_REGEX, "_")?.trim()?.takeIf { it.isNotBlank() }
+        val parsed = com.maglev.engine.httpdl.MaglevContentDisposition.parseFilename(header) ?: return null
+        return parsed.replace(INVALID_FILENAME_CHARS_REGEX, "_").trim().takeIf { it.isNotBlank() }
     }
 
     fun isLikelyAdOrTrackingOrThumbnail(url: String, mimeType: String = ""): Boolean {

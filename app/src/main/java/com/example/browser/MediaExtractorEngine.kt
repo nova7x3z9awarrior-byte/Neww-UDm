@@ -223,6 +223,8 @@ class MediaExtractorEngine(
         recordRecentNetworkCandidate(tabId, url, safeHeaders, normalizedFrame)
 
         val meta = tabMetadataMap[tabId] ?: PageMediaMetadata(pageTitle = tabPageTitleMap[tabId].orEmpty())
+        val maglevAccept = safeHeaders.entries.firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value
+        val maglevHasRange = headers.keys.any { it.equals("Range", ignoreCase = true) }
         val detected = classifyUrl(
             url = url,
             pageUrl = pageUrl,
@@ -232,7 +234,42 @@ class MediaExtractorEngine(
             metadata = meta,
             detectionSource = DetectionSource.NETWORK_INTERCEPT,
             tabId = tabId
-        )?.copy(frameUrl = normalizedFrame)
+        )?.copy(frameUrl = normalizedFrame) ?: run {
+            val classified = com.maglev.engine.browser.FoundClassifier.classifyNetwork(
+                url = url,
+                accept = maglevAccept,
+                hasRange = maglevHasRange,
+                hlsSeen = false
+            ) ?: com.maglev.engine.browser.FoundClassifier.classifyByMime(url, resourceMimeHint.ifBlank { null })
+            if (classified != null && (classified.kind == "video" || classified.kind == "audio")) {
+                com.maglev.engine.browser.MediaHosts.note(pageUrl, url)
+                val isVideo = classified.kind == "video"
+                val extClean = classified.ext.orEmpty()
+                val fmt = extClean.uppercase(Locale.ROOT).ifBlank { if (isVideo) "MP4" else "MP3" }
+                val smartName = resolveSmartMediaFileName(
+                    mediaUrl = url,
+                    pageUrl = pageUrl,
+                    titleHint = meta.pageTitle,
+                    format = fmt
+                )
+                DetectedMediaItem(
+                    id = url.hashCode().toString(),
+                    name = smartName,
+                    url = url,
+                    pageUrl = pageUrl,
+                    category = if (isVideo) MediaCategory.VIDEO else MediaCategory.AUDIO,
+                    format = fmt,
+                    headers = safeHeaders,
+                    isHls = extClean.equals("m3u8", ignoreCase = true),
+                    isDash = extClean.equals("mpd", ignoreCase = true),
+                    frameUrl = normalizedFrame,
+                    mimeType = resourceMimeHint,
+                    referer = safeHeaders["Referer"].orEmpty(),
+                    userAgent = safeHeaders["User-Agent"].orEmpty(),
+                    detectionSource = DetectionSource.NETWORK_INTERCEPT
+                )
+            } else null
+        }
 
         if (detected == null) {
             val shouldProbe = isSourceEnabled(searchSources, "Direct Media Headers") &&
