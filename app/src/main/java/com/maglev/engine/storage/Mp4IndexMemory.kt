@@ -17,7 +17,7 @@ import java.nio.channels.FileChannel
  * Fragmented MP4, WebM and MPEG-TS are read a piece at a time. Their index lists nothing or is absent, so they always fit. Only a
  * file made to do harm has a large index that lists nothing, and that one is held against the free memory too.
  */
-internal object Mp4IndexMemory {
+object Mp4IndexMemory {
     /** Bytes of memory: [opening] at most while Media3 reads the index, of which [open] stay until the file is closed. */
     class Need(val opening: Long, val open: Long)
 

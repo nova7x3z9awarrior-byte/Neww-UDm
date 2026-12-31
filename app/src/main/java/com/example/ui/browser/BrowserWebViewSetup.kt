@@ -335,12 +335,81 @@ internal fun configureUdmWebViewInstance(
             ),
             "UDMBridge"
         )
+        addJavascriptInterface(
+            MaglevPageScanBridge(
+                tabId = tabId,
+                initialTab = tab,
+                context = appCtx,
+                viewModel = viewModel,
+                webView = this
+            ),
+            com.maglev.engine.browser.PageScan.BRIDGE_NAME
+        )
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        ) {
+            runCatching {
+                WebViewCompat.addWebMessageListener(
+                    this,
+                    com.maglev.engine.browser.FrameScan.WORLD_OBJECT,
+                    setOf("*")
+                ) { _, message, sourceOrigin, isMainFrame, replyProxy ->
+                    if (isMainFrame) return@addWebMessageListener
+                    val data = message.data ?: return@addWebMessageListener
+                    val cb = tag as? WebViewUiCallbacks ?: return@addWebMessageListener
+                    val nonce = cb.currentScanNonce
+                    if (nonce.isBlank()) return@addWebMessageListener
+                    if (data.contains("\"ready\":true")) {
+                        runCatching { replyProxy.postMessage(nonce) }
+                        return@addWebMessageListener
+                    }
+                    if (data.contains("\"gone\":true")) return@addWebMessageListener
+                    val report = com.maglev.engine.browser.FrameScan.parse(data, nonce) ?: return@addWebMessageListener
+                    if (report.entries.isEmpty()) return@addWebMessageListener
+                    val t = viewModel.browserTabs.value.firstOrNull { it.id == tabId } ?: tab
+                    val s = viewModel.settings.value
+                    val page = cb.currentMainUrl.takeIf { it.isNotBlank() } ?: t.url
+                    val frameRef = sourceOrigin.toString().takeIf {
+                        it.startsWith("http://", true) || it.startsWith("https://", true)
+                    } ?: page
+                    val ua = if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(appCtx)
+                    val frameCookie = runCatching { CookieManager.getInstance().getCookie(frameRef) }.getOrNull().orEmpty()
+                    for (entry in report.entries) {
+                        val found = com.maglev.engine.browser.PageScan.toItem(entry, page, t.title, referer = frameRef) ?: continue
+                        val itemCookie = runCatching {
+                            val direct = CookieManager.getInstance().getCookie(found.url).orEmpty()
+                            if (direct.isNotBlank()) direct
+                            else if (com.example.network.HttpCompatibility.isSameSite(found.url, frameRef)) frameCookie
+                            else ""
+                        }.getOrNull().orEmpty()
+                        val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+                            buildMap {
+                                put("Referer", frameRef)
+                                if (itemCookie.isNotBlank()) put("Cookie", itemCookie)
+                                put("User-Agent", ua)
+                            },
+                            fallbackReferer = frameRef
+                        )
+                        viewModel.mediaExtractor.onMaglevFoundItem(
+                            tabId = tabId,
+                            found = found.copy(userAgent = ua),
+                            headers = headers,
+                            subtitlesEnabled = s.subtitlesEnabled,
+                            preferredSubtitleLang = s.subtitlesLanguage,
+                            isTopFrame = false
+                        )
+                    }
+                }
+            }
+        }
 
         val hasDocStartScript = if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             runCatching {
                 WebViewCompat.addDocumentStartJavaScript(this, AdBlockEngine.EARLY_SHIELD_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(this, BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(this, MediaExtractorEngine.MEDIA_SNIFFER_JS, setOf("*"))
+                WebViewCompat.addDocumentStartJavaScript(this, com.maglev.engine.browser.FrameScan.SCRIPT, setOf("*"))
                 WebViewCompat.addDocumentStartJavaScript(this, EARLY_PRIVACY_AND_FIXES_JS, setOf("*"))
                 true
             }.getOrDefault(false)

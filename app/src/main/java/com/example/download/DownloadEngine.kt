@@ -23,6 +23,10 @@ import com.example.data.preferences.PostQueueAction
 import com.example.data.preferences.SettingsRepository
 import com.example.data.preferences.UdmSettings
 import com.example.network.CloudflareDohDns
+import com.maglev.engine.browser.DownloadCookies
+import com.maglev.engine.browser.StreamLinkRefresh
+import com.maglev.engine.storage.Admission
+import com.maglev.engine.storage.StagingCleanup
 import java.io.File
 import java.io.FileInputStream
 import java.net.InetSocketAddress
@@ -71,6 +75,7 @@ class DownloadEngine(
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val cancellingIds = ConcurrentHashMap.newKeySet<String>()
     private val refreshingIds = ConcurrentHashMap.newKeySet<String>()
+    private val autoRefreshedIds = ConcurrentHashMap.newKeySet<String>()
     private val downloadLocks = ConcurrentHashMap<String, Mutex>()
     private val autoPausedForNetwork = ConcurrentHashMap.newKeySet<String>()
     private val liveStopFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -139,6 +144,7 @@ class DownloadEngine(
         progressTracker = progressTracker,
         activeDirProvider = { activeDir },
         onDownloadFinished = { finishedId ->
+            autoRefreshedIds.remove(finishedId)
             downloadLocks.remove(finishedId)
             cycleCompletedCount.incrementAndGet()
         }
@@ -396,11 +402,27 @@ class DownloadEngine(
         val protectedIds = HashSet<String>(knownIds).apply { addAll(activeJobs.keys) }
         FfmpegMediaEngine.cleanupOrphanedTempFiles(activeDir, protectedIds)
         val partsRoot = File(activeDir, "parts")
+        val orphanGraceMs = 60_000L
+        val nowMs = System.currentTimeMillis()
         partsRoot.listFiles()?.forEach { dir ->
             if (dir.isDirectory) {
-                dir.listFiles()?.forEach { f ->
-                    if (f.isFile && (f.name.endsWith(".assembling") || f.name.endsWith(".prefix") || f.name.endsWith(".muxtmp"))) {
-                        runCatching { f.delete() }
+                if (dir.name !in activeJobs.keys) {
+                    val relPaths = dir.listFiles()?.filter {
+                        it.isFile && (it.name.endsWith(".assembling") || it.name.endsWith(".prefix") || it.name.endsWith(".muxtmp"))
+                    }?.map { it.name }.orEmpty()
+                    if (relPaths.isNotEmpty()) {
+                        StagingCleanup.free(activeDir, dir, relPaths) { _, _ -> true }
+                    }
+                }
+                val isStaleOrphan = (nowMs - dir.lastModified()) > orphanGraceMs
+                if (isStaleOrphan &&
+                    dir.name !in knownIds &&
+                    dir.name !in activeJobs.keys &&
+                    runCatching { downloadDao.getById(dir.name) }.getOrNull() == null
+                ) {
+                    val orphanRels = dir.walkBottomUp().filter { it.isFile }.map { it.relativeTo(dir).path }.toList()
+                    if (orphanRels.isNotEmpty()) {
+                        StagingCleanup.free(activeDir, dir, orphanRels) { _, _ -> true }
                     }
                 }
             }
@@ -935,6 +957,7 @@ class DownloadEngine(
                     )
             ) return@launch
             autoPausedForNetwork.remove(id)
+            autoRefreshedIds.remove(id)
             downloadDao.updateStatus(id, DownloadStatus.QUEUED, "")
             scheduleNextFromQueue()
         }
@@ -1401,6 +1424,37 @@ class DownloadEngine(
                     }
                 } catch (firstErr: Throwable) {
                     if (firstErr is CancellationException || firstErr is PauseForGuardException) throw firstErr
+                    val isAuthOrExpiredHttp = firstErr is DownloadHttpException &&
+                        (firstErr.httpCode == 401 || firstErr.httpCode == 403 || firstErr.httpCode == 410)
+                    if (isAuthOrExpiredHttp &&
+                        !FfmpegMediaEngine.isFfmpegProtocolUrl(item.url) &&
+                        item.pageUrl.let { it.startsWith("http://", true) || it.startsWith("https://", true) } &&
+                        autoRefreshedIds.add(item.id)
+                    ) {
+                        val refreshed = tryMaglevStreamLinkRefresh(item, headers)
+                        if (refreshed != null) {
+                            val (freshUrl, freshHeaders) = refreshed
+                            val refreshedItem = item.copy(
+                                url = freshUrl,
+                                headersJson = encodeHeaders(freshHeaders)
+                            )
+                            downloadDao.refreshUrl(
+                                id = item.id,
+                                newUrl = freshUrl,
+                                headersJson = encodeHeaders(freshHeaders),
+                                isHls = item.isHls,
+                                mimeType = item.mimeType,
+                                newPageUrl = item.pageUrl,
+                                status = DownloadStatus.DOWNLOADING
+                            )
+                            when {
+                                isDashItem(refreshedItem) -> executeDashDownload(refreshedItem, freshHeaders, latestSettings, httpClient)
+                                refreshedItem.isHls -> executeHlsDownload(refreshedItem, freshHeaders, latestSettings, httpClient)
+                                else -> executeHttpDownload(refreshedItem, freshHeaders, latestSettings, httpClient)
+                            }
+                            return
+                        }
+                    }
                     if (!FfmpegMediaEngine.isFfmpegProtocolUrl(item.url) &&
                         item.proxyHost.isBlank() &&
                         DownloadNetworkProber.isAnyNetworkConnected(context) &&
@@ -2087,11 +2141,43 @@ class DownloadEngine(
             0L
         }
         val usableBytes = activeDir.usableSpace
-        val requiredBytes = if (remainingBytes > 0L) remainingBytes + (16L * 1024L * 1024L) else 0L
-        if (totalBytes > 0L && usableBytes > 0L && requiredBytes > usableBytes) {
-            val needMb = requiredBytes / (1024L * 1024L)
-            val availMb = usableBytes / (1024L * 1024L)
-            throw IllegalStateException("Not enough storage space (need ${needMb} MB, ${availMb} MB available). Existing data preserved.")
+        if (totalBytes > 0L) {
+            val mountsText = runCatching { File("/proc/self/mounts").readText() }.getOrDefault("")
+            val isFatTarget = Admission.cardIsFat(activeDir.absolutePath, mountsText)
+            if (Admission.tooBigForCard(totalBytes, isFatTarget)) {
+                throw IllegalStateException("File exceeds the 4 GB FAT32 storage limit on this card. Existing data preserved.")
+            }
+            if (usableBytes > 0L && remainingBytes > 0L) {
+                val allOthers = runCatching { downloadDao.getAllOnce() }.getOrDefault(emptyList())
+                val pendingOtherBytes = allOthers.filter { it.id != item.id }.sumOf { other ->
+                    val state = when (other.status) {
+                        DownloadStatus.QUEUED -> "queued"
+                        DownloadStatus.DOWNLOADING, DownloadStatus.MUXING -> "downloading"
+                        DownloadStatus.PAUSED -> "paused"
+                        DownloadStatus.ERROR -> "error"
+                        DownloadStatus.FINISHED -> "finished"
+                    }
+                    Admission.downloadNeed(
+                        state = state,
+                        size = other.totalBytes.takeIf { it > 0L },
+                        downloaded = other.downloadedBytes,
+                        errorCode = null,
+                        httpStatus = null,
+                        pausedBy = if (other.status == DownloadStatus.PAUSED) Admission.PAUSED_BY_USER else null
+                    )
+                }
+                val admission = Admission.admit(
+                    freeBytes = usableBytes,
+                    pendingNeed = pendingOtherBytes,
+                    stagingFactor = 1,
+                    selectionBytes = remainingBytes
+                )
+                if (admission.result == Admission.Result.DoesntFit) {
+                    val needMb = (admission.need + Admission.RESERVE_BYTES) / (1024L * 1024L)
+                    val availMb = usableBytes / (1024L * 1024L)
+                    throw IllegalStateException("Not enough storage space (need ${needMb} MB, ${availMb} MB available). Existing data preserved.")
+                }
+            }
         }
 
         val updatedItem = item.copy(
@@ -2300,6 +2386,42 @@ class DownloadEngine(
         sourcePartFile: File,
         precomputedSha256: String = ""
     ) = finalizer.finalizeCompletedFile(item, sourcePartFile, precomputedSha256)
+
+    private fun tryMaglevStreamLinkRefresh(
+        item: DownloadEntity,
+        currentHeaders: Map<String, String>
+    ): Pair<String, Map<String, String>>? {
+        val referer = currentHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+            ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            ?: item.pageUrl
+        val ua = currentHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value.orEmpty()
+        val cookie = currentHeaders.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
+            ?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                DownloadCookies.readEntries(listOf(referer), item.pageUrl)?.joinToString("; ") { it.cookie }
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+        val result = runCatching {
+            StreamLinkRefresh.resolve(
+                frameUrl = referer,
+                foundUrl = item.url,
+                userAgent = ua,
+                cookie = cookie,
+                referer = item.pageUrl,
+                timeoutMs = StreamLinkRefresh.MIN_READ_MS.toLong()
+            )
+        }.getOrNull() ?: return null
+        if (result["ok"] != true) return null
+        val freshUrl = (result["url"] as? String)?.trim()?.takeIf { DownloadHelpers.isSupportedDownloadUrl(it) }
+            ?: return null
+        val freshUa = (result["userAgent"] as? String)?.trim().orEmpty()
+        val updatedHeaders = LinkedHashMap<String, String>(currentHeaders)
+        if (freshUa.isNotBlank()) {
+            updatedHeaders.keys.removeAll { it.equals("User-Agent", ignoreCase = true) }
+            updatedHeaders["User-Agent"] = freshUa
+        }
+        val mergedWithCookies = com.example.network.HttpCompatibility.mergeLiveCookiesForUrl(freshUrl, updatedHeaders)
+        return freshUrl to mergedWithCookies
+    }
 
     fun isCurrentlyOnMeteredNetwork(): Boolean = DownloadNetworkProber.isCurrentlyOnMeteredNetwork(context)
 

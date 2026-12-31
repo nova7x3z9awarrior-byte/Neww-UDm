@@ -248,4 +248,78 @@ class MaglevPortTest {
         assertTrue(MediaHosts.seenOn("https://example.com/watch").isNotEmpty())
         MediaHosts.clear()
     }
+
+    @Test
+    fun streamLinkRefreshStallRulesAdmissionAndStagingCleanupWork() {
+        // StreamLinkRefresh
+        val selected = "https://cdn.test/stream/master.m3u8?sig=xyz"
+        assertTrue(com.maglev.engine.browser.StreamLinkRefresh.originOnly("https://player.test/"))
+        assertFalse(com.maglev.engine.browser.StreamLinkRefresh.originOnly("https://player.test/embed/1"))
+        val html = """<script>var src = "https:\/\/cdn.test\/stream\/master.m3u8?sig=xyz";</script>"""
+        assertEquals(selected, com.maglev.engine.browser.StreamLinkRefresh.findFresh(selected, html))
+        assertNull(com.maglev.engine.browser.StreamLinkRefresh.findFresh("https://cdn.test/other.m3u8", html))
+
+        // MaglevRules stall & speed rules
+        assertFalse(MaglevRules.waitingForServer(MaglevRules.STALL_FLAG_AFTER_MS - 1L))
+        assertTrue(MaglevRules.waitingForServer(MaglevRules.STALL_FLAG_AFTER_MS))
+        assertEquals(0L, MaglevRules.shownSpeed(5000.0, MaglevRules.SPEED_QUIET_MS))
+        assertEquals(5000L, MaglevRules.shownSpeed(5000.0, 500L))
+        assertEquals(MaglevRules.STALL_MIN_BPS, MaglevRules.stallFloor(0L))
+        assertEquals(400L, MaglevRules.stallFloor(800L))
+        assertEquals(
+            MaglevRules.StallCheck.STALLED,
+            MaglevRules.checkStall(MaglevRules.STALL_SILENCE_ABORT_MS, 10_000L, 1_000_000L, 1024L)
+        )
+        assertEquals(
+            MaglevRules.StallCheck.HEALTHY,
+            MaglevRules.checkStall(100L, MaglevRules.STALL_WINDOW_MS, MaglevRules.STALL_WINDOW_MS * 2L, 1024L)
+        )
+        assertEquals(
+            MaglevRules.StallCheck.FINE,
+            MaglevRules.checkStall(100L, MaglevRules.STALL_WINDOW_MS - 1L, 0L, 1024L)
+        )
+
+        // Admission space & FAT32 rules
+        val gb = 1024L * 1024L * 1024L
+        assertEquals(
+            com.maglev.engine.storage.Admission.Result.Fits,
+            com.maglev.engine.storage.Admission.admit(freeBytes = 5 * gb, pendingNeed = 0L, stagingFactor = 1, selectionBytes = 1 * gb).result
+        )
+        assertEquals(
+            com.maglev.engine.storage.Admission.Result.Tight,
+            com.maglev.engine.storage.Admission.admit(freeBytes = 2 * gb, pendingNeed = 0L, stagingFactor = 1, selectionBytes = 1500L * 1024L * 1024L).result
+        )
+        assertEquals(
+            com.maglev.engine.storage.Admission.Result.DoesntFit,
+            com.maglev.engine.storage.Admission.admit(freeBytes = 1 * gb, pendingNeed = 0L, stagingFactor = 1, selectionBytes = 1 * gb).result
+        )
+        val mounts = "/dev/block/mmcblk1p1 /mnt/media_rw/ABCD-1234 vfat rw 0 0\n"
+        assertTrue(com.maglev.engine.storage.Admission.cardIsFat("/storage/ABCD-1234/Download", mounts))
+        assertTrue(com.maglev.engine.storage.Admission.tooBigForCard(com.maglev.engine.storage.Admission.FAT32_MAX_FILE + 1L, fatCard = true))
+        assertFalse(com.maglev.engine.storage.Admission.tooBigForCard(com.maglev.engine.storage.Admission.FAT32_MAX_FILE, fatCard = true))
+
+        // StagingCleanup bounds check & deletion
+        val root = java.nio.file.Files.createTempDirectory("maglev_staging_test").toFile()
+        val outside = java.nio.file.Files.createTempFile("maglev_outside", ".tmp").toFile()
+        try {
+            val subDir = java.io.File(root, "dl_123").apply { mkdirs() }
+            val insideFile = java.io.File(subDir, "part.tmp").apply { writeBytes(ByteArray(128)) }
+            assertTrue(com.maglev.engine.storage.StagingCleanup.isInside(root, insideFile))
+            assertFalse(com.maglev.engine.storage.StagingCleanup.isInside(root, outside))
+            val freed = com.maglev.engine.storage.StagingCleanup.free(root, subDir, listOf("part.tmp", "../" + outside.name)) { _, _ -> true }
+            assertEquals(128L, freed)
+            assertFalse(insideFile.exists())
+            assertFalse(subDir.exists())
+            assertTrue(outside.exists())
+        } finally {
+            outside.delete()
+            root.deleteRecursively()
+        }
+
+        // PageScan & FrameScan scripts reference Maglev bridge names
+        val mainJs = com.maglev.engine.browser.PageScan.scanScript("testnonce")
+        assertTrue(mainJs.contains(com.maglev.engine.browser.PageScan.BRIDGE_NAME))
+        assertTrue(mainJs.contains("testnonce"))
+        assertTrue(com.maglev.engine.browser.FrameScan.SCRIPT.contains(com.maglev.engine.browser.FrameScan.WORLD_OBJECT))
+    }
 }

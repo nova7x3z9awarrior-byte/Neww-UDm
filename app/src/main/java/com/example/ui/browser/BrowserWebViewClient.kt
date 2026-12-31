@@ -161,6 +161,7 @@ internal fun createUdmWebViewClient(
         cb?.lastLegacyInjectedUrl = ""
         cb?.lastCosmeticInjectedKey = ""
         cb?.lastAntiAdblockCheckKey = ""
+        cb?.currentScanNonce = java.util.UUID.randomUUID().toString().replace("-", "")
         viewModel.mediaExtractor.onPageNavigated(tabId, safeUrl)
         if (System.currentTimeMillis() - tapTargetState.ts > 1600L) {
             tapTargetState.clear()
@@ -362,6 +363,9 @@ internal fun createUdmWebViewClient(
             view?.evaluateJavascript(BrowserMediaHelpers.VIDEO_PLAYBACK_SHIELD_JS, null)
             view?.evaluateJavascript(MediaExtractorEngine.MEDIA_SNIFFER_JS, null)
         }
+        val scanNonce = cb?.currentScanNonce?.takeIf { it.isNotBlank() }
+            ?: java.util.UUID.randomUUID().toString().replace("-", "").also { cb?.currentScanNonce = it }
+        view?.evaluateJavascript(com.maglev.engine.browser.PageScan.scanScript(scanNonce), null)
         if (!skipRuntimeShield && effective.adBlocking && !effective.isTemporarilyAllowed &&
             cb?.lastAntiAdblockCheckKey != safeUrl
         ) {

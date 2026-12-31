@@ -2,10 +2,14 @@ package com.example.download
 
 import android.content.Context
 import android.os.Build
+import android.os.StatFs
 import com.example.data.local.DownloadDao
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.SettingsRepository
+import com.maglev.engine.storage.DownloadFileCheck
+import com.maglev.engine.storage.JoinSpace
+import com.maglev.engine.storage.StagingCleanup
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -28,6 +32,12 @@ internal class DownloadFinalizer(
     private val onDownloadFinished: (id: String) -> Unit
 ) {
     private val finalizeLocks = ConcurrentHashMap<String, Mutex>()
+    private val joinSpace = JoinSpace(
+        volumeOf = { folder ->
+            runCatching { StatFs(folder.path).let { JoinSpace.Volume(it.availableBytes, it.totalBytes) } }.getOrNull()
+        },
+        pause = { runCatching { Thread.sleep(250L) } }
+    )
 
     private fun lockFor(id: String): Mutex = finalizeLocks.getOrPut(id) { Mutex() }
 
@@ -56,11 +66,17 @@ internal class DownloadFinalizer(
 
         // R18: Idempotency guard — never duplicate files or double-count stats if already FINISHED
         if (latestDb != null && latestDb.status == DownloadStatus.FINISHED) {
-            val existingLocalOk = latestDb.localPath.isNotBlank() && File(latestDb.localPath).let { f ->
-                f.exists() && f.isFile && f.canRead() && f.length() > 0L &&
-                    (latestDb.totalBytes <= 0L || f.length() == latestDb.totalBytes)
-            }
+            val localFile = latestDb.localPath.takeIf { it.isNotBlank() }?.let(::File)
+            val seen = DownloadFileCheck.look(
+                context = context,
+                folder = localFile?.parent ?: latestDb.saveFolder,
+                name = localFile?.name ?: latestDb.fileName,
+                copyUri = latestDb.contentUri.takeIf { it.startsWith("content://") }
+            )
+            val existingLocalOk = localFile != null && seen == DownloadFileCheck.Seen.PRESENT &&
+                (latestDb.totalBytes <= 0L || localFile.length() == latestDb.totalBytes)
             val existingUriOk = latestDb.contentUri.startsWith("content://") &&
+                seen == DownloadFileCheck.Seen.PRESENT &&
                 mediaStore.verifyExportedUri(latestDb.contentUri, latestDb.totalBytes)
             if (existingLocalOk || existingUriOk) {
                 progressTracker.clearItem(item.id)
@@ -233,23 +249,38 @@ internal class DownloadFinalizer(
         if (exportedContentUri.isBlank()) {
             val destDir = mediaStore.resolveLocalDirForFolder(categorizedFolder, effectiveItem.hiddenFile)
             val finalAppFile = mediaStore.uniqueFile(destDir, effectiveItem.fileName)
-            val verifiedOk = moveOrCopyVerified(
-                sourceFile = effectiveSource,
-                destFile = finalAppFile,
-                expectedSize = finalSize,
-                expectedSha256 = sourceSha256,
-                onProgress = { written, total ->
-                    val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
-                    progressTracker.updateFinalizationProgress(
-                        downloadId = item.id,
-                        stage = TransferStage.SAVING,
-                        processedBytes = written,
-                        totalBytes = total,
-                        percent = pct,
-                        detailText = "Saving final file"
-                    )
-                }
-            )
+            val sameVolume = runCatching {
+                StatFs(effectiveSource.parentFile?.path ?: activeDir.path).totalBytes ==
+                    StatFs(destDir.path).totalBytes
+            }.getOrDefault(false)
+            val spacePermit = if (sameVolume) null else joinSpace.forOne(finalAppFile, finalSize, effectiveSource.parentFile)
+            if (!sameVolume && spacePermit == null) {
+                val availBytes = runCatching { destDir.usableSpace }.getOrDefault(0L)
+                throw DownloadAssemblyException(
+                    "Not enough storage space to save file (need ${finalSize / (1024L * 1024L)} MB, ${availBytes / (1024L * 1024L)} MB available). Source file preserved."
+                )
+            }
+            val verifiedOk = try {
+                moveOrCopyVerified(
+                    sourceFile = effectiveSource,
+                    destFile = finalAppFile,
+                    expectedSize = finalSize,
+                    expectedSha256 = sourceSha256,
+                    onProgress = { written, total ->
+                        val pct = if (total > 0L) ((written * 100L) / total).toInt().coerceIn(0, 99) else null
+                        progressTracker.updateFinalizationProgress(
+                            downloadId = item.id,
+                            stage = TransferStage.SAVING,
+                            processedBytes = written,
+                            totalBytes = total,
+                            percent = pct,
+                            detailText = "Saving final file"
+                        )
+                    }
+                )
+            } finally {
+                spacePermit?.close()
+            }
             if (!verifiedOk) {
                 val availBytes = runCatching { destDir.usableSpace }.getOrDefault(0L)
                 val msg = if (availBytes in 1L until finalSize) {
@@ -283,7 +314,32 @@ internal class DownloadFinalizer(
         downloadDao.deleteChunks(effectiveItem.id)
         DownloadPartStore.deletePartsDir(activeDir, effectiveItem.id)
 
-        // Delete temp/source files only after final destination verification and DB commit
+        // Delete staged/temp/source files only after final destination verification and DB commit via Maglev StagingCleanup
+        val toFreeRels = buildList {
+            remuxedTempFile?.let { tmp ->
+                if (tmp.exists() && tmp.absolutePath != finalLocalPath && StagingCleanup.isInside(activeDir, tmp)) {
+                    add(tmp.relativeTo(activeDir).path)
+                }
+            }
+            if (!movedSourceDirectly &&
+                sourcePartFile.exists() &&
+                sourcePartFile.absolutePath != finalLocalPath &&
+                StagingCleanup.isInside(activeDir, sourcePartFile)
+            ) {
+                add(sourcePartFile.relativeTo(activeDir).path)
+            }
+            if (!movedSourceDirectly &&
+                effectiveSource.exists() &&
+                effectiveSource.absolutePath != finalLocalPath &&
+                effectiveSource.absolutePath != sourcePartFile.absolutePath &&
+                StagingCleanup.isInside(activeDir, effectiveSource)
+            ) {
+                add(effectiveSource.relativeTo(activeDir).path)
+            }
+        }
+        if (toFreeRels.isNotEmpty()) {
+            StagingCleanup.free(activeDir, activeDir, toFreeRels) { _, _ -> true }
+        }
         remuxedTempFile?.let { tmp ->
             if (tmp.exists() && tmp.absolutePath != finalLocalPath) {
                 runCatching { tmp.delete() }

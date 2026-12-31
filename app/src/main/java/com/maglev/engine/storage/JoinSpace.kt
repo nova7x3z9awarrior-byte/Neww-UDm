@@ -7,7 +7,7 @@ import java.io.File
  * start would both find room for one and fill the phone together. Each one holds what it will still write, and the next one
  * sees the free space without it.
  */
-internal class JoinSpace(private val volumeOf: (folder: File) -> Volume?, private val pause: () -> Unit) {
+class JoinSpace(private val volumeOf: (folder: File) -> Volume?, private val pause: () -> Unit) {
     /** Two folders with the same [total] are on the same volume: shared and app storage report the same one. */
     data class Volume(val free: Long, val total: Long)
 

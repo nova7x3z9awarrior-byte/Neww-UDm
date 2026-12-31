@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import com.example.network.HttpCompatibility
 import com.example.network.HttpCompatibility.HttpAccessCategory
+import com.maglev.engine.httpdl.MaglevRules
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -199,6 +200,10 @@ internal class DownloadTransferRunner(
             )
         )
         val activeWorkers = AtomicInteger(0)
+        val activeCalls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
+        val lastByteAtMs = AtomicLong(System.currentTimeMillis())
+        val stallWindowStartMs = AtomicLong(System.currentTimeMillis())
+        val stallWindowBytes = AtomicLong(0L)
 
         suspend fun snapshotChunksForDb(): List<DownloadChunkEntity> = splitMutex.withLock {
             chunkState.values.map { c ->
@@ -216,12 +221,39 @@ internal class DownloadTransferRunner(
             var lastTick = System.currentTimeMillis()
             var lastGuardCheck = System.currentTimeMillis()
             var lastChunkFlush = System.currentTimeMillis()
+            var smoothBps = 0.0
             while (true) {
                 delay(750L)
                 val now = System.currentTimeMillis()
                 val elapsed = (now - lastTick).coerceAtLeast(1L)
                 val delta = windowBytes.getAndSet(0L)
-                val speed = (delta * 1000L) / elapsed
+                val instantBps = (delta * 1000L) / elapsed
+                smoothBps = if (smoothBps <= 0.0) instantBps.toDouble() else (smoothBps * 0.65 + instantBps * 0.35)
+                if (delta > 0L) {
+                    lastByteAtMs.set(now)
+                    stallWindowBytes.addAndGet(delta)
+                }
+                val sinceLastByteMs = (now - lastByteAtMs.get()).coerceAtLeast(0L)
+                val windowElapsedMs = (now - stallWindowStartMs.get()).coerceAtLeast(0L)
+                val speed = MaglevRules.shownSpeed(smoothBps, sinceLastByteMs)
+                val isWaitingForServer = MaglevRules.waitingForServer(sinceLastByteMs)
+                if (activeWorkers.get() > 0 &&
+                    MaglevRules.checkStall(
+                        sinceLastByteMs = sinceLastByteMs,
+                        windowElapsedMs = windowElapsedMs,
+                        windowBytes = stallWindowBytes.get(),
+                        floorBps = MaglevRules.stallFloor(speedLimit.get())
+                    ) == MaglevRules.StallCheck.STALLED
+                ) {
+                    Log.w("DownloadEngine", "MaglevRules detected stalled multipart transfer for $downloadId; cancelling active calls to retry")
+                    stallWindowStartMs.set(now)
+                    stallWindowBytes.set(0L)
+                    lastByteAtMs.set(now)
+                    activeCalls.forEach { runCatching { it.cancel() } }
+                } else if (windowElapsedMs >= MaglevRules.STALL_WINDOW_MS) {
+                    stallWindowStartMs.set(now)
+                    stallWindowBytes.set(0L)
+                }
                 lastTick = now
                 val currentBytes = totalDownloaded.get().coerceAtMost(totalBytes)
                 progressTracker?.updateNetworkProgress(
@@ -231,12 +263,13 @@ internal class DownloadTransferRunner(
                     detailText = if (totalBytes > 0L) {
                         val done = completedSet.size
                         val totalP = chunkState.size
-                        if (done < totalP && currentBytes >= totalBytes - 1024L * 1024L) {
-                            "Finishing part ${done + 1}/$totalP"
-                        } else {
-                            "Part ${minOf(done + 1, totalP)}/$totalP"
+                        when {
+                            isWaitingForServer -> "Waiting for server..."
+                            done < totalP && currentBytes >= totalBytes - 1024L * 1024L ->
+                                "Finishing part ${done + 1}/$totalP"
+                            else -> "Part ${minOf(done + 1, totalP)}/$totalP"
                         }
-                    } else ""
+                    } else if (isWaitingForServer) "Waiting for server..." else ""
                 )
                 downloadDao.updateProgress(
                     id = downloadId,
@@ -311,7 +344,8 @@ internal class DownloadTransferRunner(
                             if (maxAllowedWorkers.get() > 1) {
                                 maxAllowedWorkers.set(1)
                             }
-                        }
+                        },
+                        activeCalls = activeCalls
                     )
                     val finalEnd = endByteRef.get()
                     val finalCursor = cursorRef.get()
@@ -622,7 +656,8 @@ internal class DownloadTransferRunner(
         autoRetry: Boolean,
         httpClient: OkHttpClient,
         concurrencyCapProvider: () -> Int = { 1 },
-        onConcurrencyPressure: () -> Unit = {}
+        onConcurrencyPressure: () -> Unit = {},
+        activeCalls: MutableSet<okhttp3.Call>? = null
     ) {
         val maxAttempts = if (autoRetry) 6 else 2
         var attempt = 0
@@ -685,6 +720,7 @@ internal class DownloadTransferRunner(
 
                 var retryWithoutIfRangeNow = false
                 val call = httpClient.newCall(reqBuilder.build())
+                activeCalls?.add(call)
                 val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
                     if (cause != null) runCatching { call.cancel() }
                 }
@@ -805,11 +841,10 @@ internal class DownloadTransferRunner(
                             if (attempt >= 2) {
                                 onConcurrencyPressure()
                             }
-                            retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(
-                                attempt = attempt,
+                            retryDelayMs = MaglevRules.backoffDelayMs(
+                                attempt = (attempt - 1).coerceAtLeast(0),
                                 retryAfterMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After")),
-                                baseMs = 800L,
-                                maxMs = 8_000L
+                                jitter = Math.random()
                             )
                             throw IllegalStateException("Server busy (HTTP ${resp.code})")
                         }
@@ -948,6 +983,7 @@ internal class DownloadTransferRunner(
                         }
                     }
                 } finally {
+                    activeCalls?.remove(call)
                     cancelHandle?.dispose()
                 }
 
@@ -972,7 +1008,7 @@ internal class DownloadTransferRunner(
                     break
                 } else {
                     if (attempt >= maxAttempts) throw IllegalStateException("Stream ended early on part ${chunk.chunkIndex}")
-                    delay(MediaMergeCoordinator.computeRetryBackoffMs(attempt = attempt, baseMs = 450L, maxMs = 4_000L))
+                    delay(MaglevRules.backoffDelayMs(attempt = (attempt - 1).coerceAtLeast(0), retryAfterMs = null, jitter = Math.random()))
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1010,7 +1046,7 @@ internal class DownloadTransferRunner(
                     msg.contains("No space left", ignoreCase = true) ||
                     msg.contains("Not enough storage", ignoreCase = true)
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
-                delay(retryDelayMs ?: MediaMergeCoordinator.computeRetryBackoffMs(attempt = attempt, baseMs = 600L, maxMs = 4_000L))
+                delay(retryDelayMs ?: MaglevRules.backoffDelayMs(attempt = (attempt - 1).coerceAtLeast(0), retryAfterMs = null, jitter = Math.random()))
             }
         }
     }
@@ -1125,11 +1161,10 @@ internal class DownloadTransferRunner(
                             throw IllegalStateException("File not found (HTTP 404).")
                         }
                         if (resp.code == 429 || resp.code == 503) {
-                            retryDelayMs = MediaMergeCoordinator.computeRetryBackoffMs(
-                                attempt = attempt,
+                            retryDelayMs = MaglevRules.backoffDelayMs(
+                                attempt = (attempt - 1).coerceAtLeast(0),
                                 retryAfterMs = DownloadHelpers.parseRetryAfterMillis(resp.header("Retry-After")),
-                                baseMs = 800L,
-                                maxMs = 8_000L
+                                jitter = Math.random()
                             )
                             throw IllegalStateException("Server busy (HTTP ${resp.code})")
                         }
@@ -1204,76 +1239,123 @@ internal class DownloadTransferRunner(
                         )
 
                         val recordNetworkBytes = progressTracker?.acquireByteRecorder(downloadId)
+                        val singleLastByteAtMs = AtomicLong(System.currentTimeMillis())
+                        val singleWindowStartMs = AtomicLong(System.currentTimeMillis())
+                        val singleWindowBytes = AtomicLong(0L)
+                        val singleBytesRef = AtomicLong(downloaded)
+                        val singleLimitRef = AtomicLong(speedLimit)
+                        val stallWatchJob = launch {
+                            while (true) {
+                                delay(2_000L)
+                                val nowCheck = System.currentTimeMillis()
+                                val sinceLast = (nowCheck - singleLastByteAtMs.get()).coerceAtLeast(0L)
+                                val winElapsed = (nowCheck - singleWindowStartMs.get()).coerceAtLeast(0L)
+                                if (MaglevRules.waitingForServer(sinceLast)) {
+                                    progressTracker?.updateNetworkProgress(
+                                        downloadId = downloadId,
+                                        downloadedBytes = singleBytesRef.get(),
+                                        totalBytes = total,
+                                        detailText = "Waiting for server..."
+                                    )
+                                }
+                                when (MaglevRules.checkStall(
+                                    sinceLastByteMs = sinceLast,
+                                    windowElapsedMs = winElapsed,
+                                    windowBytes = singleWindowBytes.get(),
+                                    floorBps = MaglevRules.stallFloor(singleLimitRef.get())
+                                )) {
+                                    MaglevRules.StallCheck.STALLED -> {
+                                        Log.w("DownloadEngine", "MaglevRules detected stalled single-stream transfer for $downloadId; cancelling call to retry")
+                                        runCatching { call.cancel() }
+                                        break
+                                    }
+                                    MaglevRules.StallCheck.HEALTHY -> {
+                                        singleWindowStartMs.set(nowCheck)
+                                        singleWindowBytes.set(0L)
+                                    }
+                                    MaglevRules.StallCheck.FINE -> Unit
+                                }
+                            }
+                        }
 
-                        BufferedOutputStream(
-                            FileOutputStream(partFile, isResumingAppend),
-                            256 * 1024
-                        ).use { out ->
-                            try {
-                                input.use { stream ->
-                                    while (true) {
-                                        coroutineContext.ensureActive()
-                                        val read = stream.read(buf)
-                                        if (read == -1) break
-                                        if (!checkedOffsetZeroHtml) {
-                                            checkedOffsetZeroHtml = true
-                                            if (DownloadHelpers.isLikelyHtmlResponse(buf, read)) {
-                                                throw IllegalStateException("Server returned an HTML page instead of the requested file.")
+                        try {
+                            BufferedOutputStream(
+                                FileOutputStream(partFile, isResumingAppend),
+                                256 * 1024
+                            ).use { out ->
+                                try {
+                                    input.use { stream ->
+                                        while (true) {
+                                            coroutineContext.ensureActive()
+                                            val read = stream.read(buf)
+                                            if (read == -1) break
+                                            if (!checkedOffsetZeroHtml) {
+                                                checkedOffsetZeroHtml = true
+                                                if (DownloadHelpers.isLikelyHtmlResponse(buf, read)) {
+                                                    throw IllegalStateException("Server returned an HTML page instead of the requested file.")
+                                                }
                                             }
-                                        }
-                                        out.write(buf, 0, read)
-                                        downloaded += read
-                                        window += read
-                                        recordNetworkBytes?.invoke(read.toLong())
+                                            out.write(buf, 0, read)
+                                            downloaded += read
+                                            window += read
+                                            singleBytesRef.set(downloaded)
+                                            singleLastByteAtMs.set(System.currentTimeMillis())
+                                            singleWindowBytes.addAndGet(read.toLong())
+                                            recordNetworkBytes?.invoke(read.toLong())
 
-                                        if (speedLimit > 0L) {
-                                            throttleBytes += read
-                                            val elapsed = System.currentTimeMillis() - throttleWindowStart
-                                            val expectedMs = (throttleBytes * 1000L) / speedLimit
-                                            if (expectedMs > elapsed) {
-                                                delay((expectedMs - elapsed).coerceAtMost(500L))
+                                            if (speedLimit > 0L) {
+                                                throttleBytes += read
+                                                val elapsed = System.currentTimeMillis() - throttleWindowStart
+                                                val expectedMs = (throttleBytes * 1000L) / speedLimit
+                                                if (expectedMs > elapsed) {
+                                                    delay((expectedMs - elapsed).coerceAtMost(500L))
+                                                }
+                                                if (elapsed > 1000L) {
+                                                    throttleWindowStart = System.currentTimeMillis()
+                                                    throttleBytes = 0L
+                                                }
                                             }
-                                            if (elapsed > 1000L) {
-                                                throttleWindowStart = System.currentTimeMillis()
-                                                throttleBytes = 0L
-                                            }
-                                        }
 
-                                        val now = System.currentTimeMillis()
-                                        if (now - lastTick >= 750L) {
-                                            val speed = (window * 1000L) / (now - lastTick).coerceAtLeast(1L)
-                                            window = 0L
-                                            lastTick = now
-                                            progressTracker?.updateNetworkProgress(
-                                                downloadId = downloadId,
-                                                downloadedBytes = downloaded,
-                                                totalBytes = total
-                                            )
-                                            downloadDao.updateProgress(
-                                                id = downloadId,
-                                                downloadedBytes = downloaded,
-                                                totalBytes = total,
-                                                speed = speed,
-                                                status = DownloadStatus.DOWNLOADING
-                                            )
-                                        }
-                                        if (now - lastGuardCheck > 2500L) {
-                                            lastGuardCheck = now
-                                            val liveSettings = settingsRepository.getCurrent()
-                                            val itemCap = downloadDao.getPerItemSpeedLimit(downloadId) ?: 0L
-                                            speedLimit = DownloadHelpers.effectiveSpeedLimitBytes(
-                                                liveSettings.speedLimitBytesPerSec,
-                                                itemCap
-                                            )
-                                            DownloadNetworkProber.checkEnvironmentGuards(context, liveSettings, wifiOnly)?.let { reason ->
-                                                throw PauseForGuardException(reason)
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastTick >= 750L) {
+                                                val rawSpeed = (window * 1000L) / (now - lastTick).coerceAtLeast(1L)
+                                                val speed = MaglevRules.shownSpeed(rawSpeed.toDouble(), (now - singleLastByteAtMs.get()).coerceAtLeast(0L))
+                                                window = 0L
+                                                lastTick = now
+                                                progressTracker?.updateNetworkProgress(
+                                                    downloadId = downloadId,
+                                                    downloadedBytes = downloaded,
+                                                    totalBytes = total
+                                                )
+                                                downloadDao.updateProgress(
+                                                    id = downloadId,
+                                                    downloadedBytes = downloaded,
+                                                    totalBytes = total,
+                                                    speed = speed,
+                                                    status = DownloadStatus.DOWNLOADING
+                                                )
+                                            }
+                                            if (now - lastGuardCheck > 2500L) {
+                                                lastGuardCheck = now
+                                                val liveSettings = settingsRepository.getCurrent()
+                                                val itemCap = downloadDao.getPerItemSpeedLimit(downloadId) ?: 0L
+                                                speedLimit = DownloadHelpers.effectiveSpeedLimitBytes(
+                                                    liveSettings.speedLimitBytesPerSec,
+                                                    itemCap
+                                                )
+                                                singleLimitRef.set(speedLimit)
+                                                DownloadNetworkProber.checkEnvironmentGuards(context, liveSettings, wifiOnly)?.let { reason ->
+                                                    throw PauseForGuardException(reason)
+                                                }
                                             }
                                         }
                                     }
+                                } finally {
+                                    runCatching { out.flush() }
                                 }
-                            } finally {
-                                runCatching { out.flush() }
                             }
+                        } finally {
+                            stallWatchJob.cancel()
                         }
                         downloadDao.updateProgress(
                             downloadId,
@@ -1329,7 +1411,7 @@ internal class DownloadTransferRunner(
                     msg.contains("No space left", ignoreCase = true) ||
                     msg.contains("Not enough storage", ignoreCase = true)
                 if (fatal || (retryDelayMs == null && !DownloadNetworkProber.isAnyNetworkConnected(context)) || attempt >= maxAttempts) throw t
-                delay(retryDelayMs ?: MediaMergeCoordinator.computeRetryBackoffMs(attempt = attempt, baseMs = 600L, maxMs = 4_000L))
+                delay(retryDelayMs ?: MaglevRules.backoffDelayMs(attempt = (attempt - 1).coerceAtLeast(0), retryAfterMs = null, jitter = Math.random()))
             }
         }
     }

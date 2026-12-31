@@ -126,7 +126,8 @@ internal class WebViewUiCallbacks(
     @Volatile var currentMainUrl: String = "",
     @Volatile var lastLegacyInjectedUrl: String = "",
     @Volatile var lastCosmeticInjectedKey: String = "",
-    @Volatile var lastAntiAdblockCheckKey: String = ""
+    @Volatile var lastAntiAdblockCheckKey: String = "",
+    @Volatile var currentScanNonce: String = ""
 )
 
 internal class TapTargetState {
@@ -667,6 +668,59 @@ internal class UdmJsBridge(
         val clean = tagName.trim().lowercase()
         if (!SAFE_TAG_NAME_REGEX.matches(clean)) return
         webView.post { viewModel.showToast("Hidden <$clean> element") }
+    }
+}
+
+/**
+ * Single-method JS bridge for Maglev's PageScan (`window.MaglevScan.report(json)`).
+ * Validates nonce, document URL, and every entry through Maglev's own `PageScan.parse` / `PageScan.toItem`.
+ */
+internal class MaglevPageScanBridge(
+    private val tabId: String,
+    private val initialTab: BrowserTab,
+    context: Context,
+    private val viewModel: UdmViewModel,
+    private val webView: WebView
+) {
+    private val appContext: Context = context.applicationContext ?: context
+
+    @JavascriptInterface
+    fun report(json: String?) {
+        val cb = webView.tag as? WebViewUiCallbacks ?: return
+        val nonce = cb.currentScanNonce
+        val t = viewModel.browserTabs.value.firstOrNull { it.id == tabId } ?: initialTab
+        val page = cb.currentMainUrl.takeIf { it.isNotBlank() } ?: t.url
+        val report = com.maglev.engine.browser.PageScan.parse(json, nonce, page) ?: return
+        if (report.entries.isEmpty()) return
+        val s = viewModel.settings.value
+        val ua = report.userAgent?.takeIf { it.isNotBlank() }
+            ?: if (t.desktopSite) BrowserMediaHelpers.DESKTOP_UA else BrowserMediaHelpers.getMobileUserAgent(appContext)
+        val pageCookie = runCatching { CookieManager.getInstance().getCookie(page) }.getOrNull().orEmpty()
+        for (entry in report.entries) {
+            val found = com.maglev.engine.browser.PageScan.toItem(entry, page, t.title, referer = page) ?: continue
+            val itemCookie = runCatching {
+                val direct = CookieManager.getInstance().getCookie(found.url).orEmpty()
+                if (direct.isNotBlank()) direct
+                else if (com.example.network.HttpCompatibility.isSameSite(found.url, page)) pageCookie
+                else ""
+            }.getOrNull().orEmpty()
+            val headers = BrowserMediaHelpers.sanitizeAndEnrichMediaHeaders(
+                buildMap {
+                    if (page.isNotBlank()) put("Referer", page)
+                    if (itemCookie.isNotBlank()) put("Cookie", itemCookie)
+                    put("User-Agent", ua)
+                },
+                fallbackReferer = page
+            )
+            viewModel.mediaExtractor.onMaglevFoundItem(
+                tabId = tabId,
+                found = found.copy(userAgent = ua),
+                headers = headers,
+                subtitlesEnabled = s.subtitlesEnabled,
+                preferredSubtitleLang = s.subtitlesLanguage,
+                isTopFrame = true
+            )
+        }
     }
 }
 

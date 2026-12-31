@@ -58,6 +58,15 @@ object StreamContainerMuxer {
         try {
             for (file in validInputs) {
                 if (isCancelled()) throw CancellationException("Merge cancelled")
+                val indexTooLarge = runCatching {
+                    FileInputStream(file).use { fis ->
+                        val need = com.maglev.engine.storage.Mp4IndexMemory.need(fis.channel)
+                        need != null && need.open > 0L && !com.maglev.engine.storage.Mp4IndexMemory.fits(need)
+                    }
+                }.getOrDefault(false)
+                if (indexTooLarge) {
+                    return RemuxOutcome(false, errorMessage = "This file needs more memory than the app currently has free. Try again when no other download is finishing.")
+                }
                 val extractor = MediaExtractor()
                 try {
                     extractor.setDataSource(file.absolutePath)

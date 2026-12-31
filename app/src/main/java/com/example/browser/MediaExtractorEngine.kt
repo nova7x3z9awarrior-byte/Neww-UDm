@@ -1440,6 +1440,104 @@ class MediaExtractorEngine(
         if (changed) emitUpdate()
     }
 
+    fun onMaglevFoundItem(
+        tabId: String,
+        found: com.maglev.engine.browser.FoundItem,
+        headers: Map<String, String>,
+        subtitlesEnabled: Boolean = true,
+        preferredSubtitleLang: String = "English",
+        isTopFrame: Boolean = true
+    ) {
+        if (found.url.isBlank() || !isCurrentPageForTab(tabId, found.pageUrl)) return
+        val extLower = found.ext?.lowercase(Locale.ROOT).orEmpty()
+        if (subtitlesEnabled && extLower in setOf("vtt", "srt", "ass", "ttml")) {
+            val subMime = when (extLower) {
+                "srt" -> "application/x-subrip"
+                "ttml" -> "application/ttml+xml"
+                else -> "text/vtt"
+            }
+            addSubtitleForTab(tabId, SubtitleTrack(url = found.url, label = found.name.ifBlank { "Subtitles" }, mimeType = subMime))
+            return
+        }
+        val category = when (found.kind) {
+            "video" -> MediaCategory.VIDEO
+            "audio" -> MediaCategory.AUDIO
+            "document", "other" -> MediaCategory.OTHER
+            else -> return
+        }
+        if (MediaMetadataResolver.isLikelyAdOrTrackingOrThumbnail(found.url, found.mime.orEmpty())) return
+        val safeHeaders = sanitizeReplayHeaders(headers)
+        val effectiveReferer = found.referer?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            ?: safeHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+            ?: found.pageUrl
+        val sameSite = com.example.network.HttpCompatibility.isSameSite(found.url, effectiveReferer)
+        com.maglev.engine.browser.MediaHosts.note(
+            page = found.pageUrl,
+            url = found.url,
+            others = !sameSite
+        )
+        val isHls = found.stream == "hls" || found.mime?.contains("mpegurl", true) == true
+        val isDash = found.stream == "dash" || found.mime?.contains("dash+xml", true) == true
+        val fmt = when {
+            isHls -> "HLS"
+            isDash -> "DASH"
+            extLower.isNotBlank() -> extLower.uppercase(Locale.ROOT)
+            category == MediaCategory.VIDEO -> "MP4"
+            category == MediaCategory.AUDIO -> "MP3"
+            else -> "FILE"
+        }
+        val resolvedTitle = found.playerTitle?.takeIf { it.isNotBlank() } ?: found.name
+        val cleanName = if (resolvedTitle.isNotBlank()) {
+            val hasExt = resolvedTitle.contains('.') && resolvedTitle.substringAfterLast('.').length in 1..6
+            if (hasExt || extLower.isBlank()) resolvedTitle else "$resolvedTitle.$extLower"
+        } else {
+            resolveSmartMediaFileName(
+                mediaUrl = found.url,
+                pageUrl = found.pageUrl,
+                titleHint = found.pageTitle,
+                format = fmt
+            )
+        }
+        val resHint = if ((found.height ?: 0) > 0) "${found.height}p" else ""
+        val ua = found.userAgent?.takeIf { it.isNotBlank() }
+            ?: safeHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value.orEmpty()
+        val finalHeaders = if (ua.isNotBlank()) {
+            LinkedHashMap(safeHeaders).apply {
+                keys.removeAll { it.equals("User-Agent", true) }
+                put("User-Agent", ua)
+            }
+        } else safeHeaders
+        val item = DetectedMediaItem(
+            id = "m_${found.url.hashCode().toUInt()}",
+            name = cleanName,
+            url = found.url,
+            pageUrl = found.pageUrl,
+            category = category,
+            format = fmt,
+            resolution = resHint,
+            sizeBytes = found.size ?: -1L,
+            headers = finalHeaders,
+            isHls = isHls,
+            isDash = isDash,
+            subtitles = getSubtitlesForTab(tabId),
+            familyKey = mediaFamilyKey(found.url),
+            frameUrl = normalizeFrameKey(effectiveReferer),
+            mimeType = found.mime.orEmpty(),
+            referer = effectiveReferer,
+            userAgent = ua,
+            detectionSource = if (isTopFrame) DetectionSource.DOM_MEDIA else DetectionSource.IFRAME_EMBED,
+            confidenceScore = if (category == MediaCategory.VIDEO || category == MediaCategory.AUDIO) 75 else 55,
+            canonicalKey = MediaMetadataResolver.canonicalizeMediaUrl(found.url),
+            tabId = tabId
+        )
+        addOrUpdateItem(tabId, item)
+        if (isHls) {
+            expandHlsPlaylist(tabId, item, subtitlesEnabled, preferredSubtitleLang)
+        } else if (isDash) {
+            inspectDashManifest(tabId, item, preferredSubtitleLang)
+        }
+    }
+
     private fun addOrUpdateItem(tabId: String, item: DetectedMediaItem) {
         if (!isCurrentPageForTab(tabId, item.pageUrl)) return
         val itemWithSubAndCanon = item.let { base ->
