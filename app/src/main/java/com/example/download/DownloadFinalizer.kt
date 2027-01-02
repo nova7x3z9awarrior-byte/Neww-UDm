@@ -368,7 +368,18 @@ internal class DownloadFinalizer(
                 completedCount = s.completedCount + 1
             )
         }
-        DownloadForegroundService.notifyCompletion(context, savedName, settingsRepository.getCurrent())
+        val activeSecs = runCatching {
+            ((System.currentTimeMillis() - effectiveItem.createdAt).coerceAtLeast(1000L)) / 1000L
+        }.getOrDefault(0L)
+        runCatching { UdmStatsStore.recordFinished(context, finalSize, activeSecs) }
+        DownloadForegroundService.recordBatchCompletion(
+            context = context,
+            downloadId = effectiveItem.id,
+            fileName = savedName,
+            sizeBytes = finalSize,
+            isVideo = effectiveItem.isHls,
+            settings = settingsRepository.getCurrent()
+        )
     }
 
     /**

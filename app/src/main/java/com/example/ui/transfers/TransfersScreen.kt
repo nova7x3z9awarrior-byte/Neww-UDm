@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -131,6 +132,33 @@ fun TransfersScreen(
     val showHidden by viewModel.showHiddenTransfers.collectAsStateWithLifecycle()
     var showVaultUnlockDialog by remember { mutableStateOf(false) }
 
+    // Maglev Undo window state for list-only removals (single & bulk).
+    var pendingUndoIds by remember { mutableStateOf(emptySet<String>()) }
+    var pendingUndoLabel by remember { mutableStateOf("") }
+    var pendingUndoWindowMs by remember { mutableStateOf(com.maglev.engine.util.UndoWindow.UNDO_BASE_MS) }
+    var pendingUndoToken by remember { mutableStateOf(0) }
+
+    val currentUndoIds by androidx.compose.runtime.rememberUpdatedState(pendingUndoIds)
+    fun flushPendingUndoNow() {
+        val ids = currentUndoIds
+        if (ids.isNotEmpty()) {
+            pendingUndoIds = emptySet()
+            pendingUndoLabel = ""
+            viewModel.downloadEngine.removeDownloads(ids.toList(), deleteLocalFile = false) { _, _ -> }
+        }
+    }
+
+    LaunchedEffect(pendingUndoToken) {
+        if (pendingUndoIds.isNotEmpty()) {
+            kotlinx.coroutines.delay(pendingUndoWindowMs)
+            flushPendingUndoNow()
+        }
+    }
+
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { flushPendingUndoNow() }
+    }
+
     val summary = remember(transfers) {
         var hidden = 0
         var downloading = false
@@ -156,8 +184,9 @@ fun TransfersScreen(
         )
     }
 
-    val filtered = remember(transfers, filter, searchQuery, sortNewest, showHidden) {
+    val filtered = remember(transfers, filter, searchQuery, sortNewest, showHidden, pendingUndoIds) {
         val base = transfers.filter { item ->
+            if (item.id in pendingUndoIds) return@filter false
             val matchesVault = if (showHidden) item.hiddenFile else !item.hiddenFile
             val matchesFilter = when (filter) {
                 TransferFilter.ALL -> true
@@ -609,6 +638,48 @@ fun TransfersScreen(
             }
         }
 
+        if (pendingUndoIds.isNotEmpty()) {
+            androidx.compose.material3.Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = p.surface2,
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(start = 16.dp, end = 78.dp, bottom = 18.dp)
+                    .fillMaxWidth()
+                    .border(1.dp, p.borderStrong, RoundedCornerShape(16.dp))
+                    .testTag("undo_remove_bar")
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = pendingUndoLabel,
+                        color = p.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            pendingUndoIds = emptySet()
+                            pendingUndoLabel = ""
+                            viewModel.showToast("Restored")
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("undo_remove_button")
+                    ) {
+                        Text("Undo", color = p.accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         TransferMenuRightSheet(
             item = menuTarget,
             onDismiss = { menuTarget = null },
@@ -687,8 +758,11 @@ fun TransfersScreen(
             },
             onRemove = { item ->
                 menuTarget = null
-                viewModel.downloadEngine.removeDownload(item.id, deleteLocalFile = false)
-                viewModel.showToast("Removed from list")
+                flushPendingUndoNow()
+                pendingUndoWindowMs = com.maglev.engine.util.UndoWindow.singleUndoWindowMs()
+                pendingUndoLabel = "Removed ${item.fileName}"
+                pendingUndoIds = setOf(item.id)
+                pendingUndoToken++
             },
             onDeleteAndRemove = { item ->
                 menuTarget = null
@@ -741,19 +815,26 @@ fun TransfersScreen(
                 val idsToDelete = selectedIds.toList()
                 showBulkDeleteDialog = false
                 selectedIds = emptySet()
-                viewModel.downloadEngine.removeDownloads(
-                    ids = idsToDelete,
-                    deleteLocalFile = deletePermanently
-                ) { removedCount, blockedCount ->
-                    val noun = if (removedCount == 1) "download" else "downloads"
-                    if (!deletePermanently) {
-                        viewModel.showToast("Removed $removedCount $noun from list")
-                    } else if (blockedCount == 0) {
-                        viewModel.showToast("Permanently deleted $removedCount $noun")
-                    } else {
-                        viewModel.showToast(
-                            "Removed $removedCount from list; Android blocked deleting $blockedCount external file(s)"
-                        )
+                if (!deletePermanently) {
+                    flushPendingUndoNow()
+                    val noun = if (idsToDelete.size == 1) "download" else "downloads"
+                    pendingUndoWindowMs = com.maglev.engine.util.UndoWindow.batchUndoWindowMs()
+                    pendingUndoLabel = "Removed ${idsToDelete.size} $noun"
+                    pendingUndoIds = idsToDelete.toSet()
+                    pendingUndoToken++
+                } else {
+                    viewModel.downloadEngine.removeDownloads(
+                        ids = idsToDelete,
+                        deleteLocalFile = true
+                    ) { removedCount, blockedCount ->
+                        val noun = if (removedCount == 1) "download" else "downloads"
+                        if (blockedCount == 0) {
+                            viewModel.showToast("Permanently deleted $removedCount $noun")
+                        } else {
+                            viewModel.showToast(
+                                "Removed $removedCount from list; Android blocked deleting $blockedCount external file(s)"
+                            )
+                        }
                     }
                 }
             },

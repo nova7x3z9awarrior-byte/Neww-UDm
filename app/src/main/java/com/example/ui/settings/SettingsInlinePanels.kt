@@ -31,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +103,7 @@ internal fun InlineSettingDetailPanel(
             ) { Text("Check for updates now", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
         }
         "stats" -> {
+            val ctx = LocalContext.current
             val (finishedNow, activeSpeed) = remember(transfers) {
                 var finished = 0
                 var speed = 0L
@@ -114,10 +116,43 @@ internal fun InlineSettingDetailPanel(
                 }
                 finished to speed
             }
+            val maglevStats = remember(transfers, settings.completedCount, settings.totalDownloadedBytes) {
+                com.example.download.UdmStatsStore.snapshot(ctx)
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatBox("TOTAL", formatBytes(settings.totalDownloadedBytes), p.accent, Modifier.weight(1f))
                 StatBox("COMPLETED", maxOf(settings.completedCount, finishedNow).toString(), p.textPrimary, Modifier.weight(1f))
                 StatBox("LIVE SPEED", if (activeSpeed > 0) "${activeSpeed / (1024 * 1024)} MB/s" else "0 MB/s", p.textPrimary, Modifier.weight(1f))
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatBox(
+                    "AVG SPEED",
+                    if (maglevStats.avgSpeedBps > 0.0) com.maglev.engine.stats.MaglevStats.fmtSpeed(maglevStats.avgSpeedBps) else "—",
+                    p.textPrimary,
+                    Modifier.weight(1f)
+                )
+                StatBox(
+                    "STREAK",
+                    com.maglev.engine.stats.MaglevStats.fmtDays(maglevStats.currentStreakDays),
+                    p.accent,
+                    Modifier.weight(1f)
+                )
+                StatBox(
+                    "BEST STREAK",
+                    com.maglev.engine.stats.MaglevStats.fmtDays(maglevStats.longestStreakDays),
+                    p.textPrimary,
+                    Modifier.weight(1f)
+                )
+            }
+            if (maglevStats.milestones.isNotEmpty()) {
+                BentoCard(shape = RoundedCornerShape(14.dp), backgroundColor = p.surface) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("MILESTONES", color = p.accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        maglevStats.milestones.forEach { m ->
+                            Text("• ${m.label}", color = p.textPrimary, fontSize = 12.sp)
+                        }
+                    }
+                }
             }
         }
         "tips" -> {
@@ -184,15 +219,171 @@ internal fun InlineSettingDetailPanel(
             }
         }
         "auto_download" -> {
+            val ctx = LocalContext.current
+            var feedConfig by remember { mutableStateOf(com.maglev.engine.feeds.FeedStore.config(ctx)) }
+            var feedStatus by remember { mutableStateOf(com.maglev.engine.feeds.FeedStore.status(ctx)) }
+            var newFeedUrl by remember { mutableStateOf("") }
+            var includeFilter by remember { mutableStateOf(feedConfig.rules.firstOrNull()?.include.orEmpty()) }
+            var excludeFilter by remember { mutableStateOf(feedConfig.rules.firstOrNull()?.exclude.orEmpty()) }
+
+            fun persistConfig(next: com.maglev.engine.feeds.FeedConfig) {
+                feedConfig = next
+                com.maglev.engine.feeds.FeedStore.saveConfig(ctx, next)
+                com.example.download.UdmFeedScheduler.setWifiOnly(ctx, settings.autoDownloadWifiOnly)
+                com.example.download.UdmFeedScheduler.apply(ctx)
+            }
+
             BentoCard(shape = RoundedCornerShape(16.dp), backgroundColor = p.surface) {
                 Column {
-                    SwitchSettingRow("Enable auto-download", null, settings.autoDownloadEnabled) { v ->
+                    SwitchSettingRow("Enable auto-download", "Also enables background RSS feed checking.", settings.autoDownloadEnabled) { v ->
                         viewModel.updateSettings { it.copy(autoDownloadEnabled = v) }
+                        persistConfig(feedConfig.copy(enabled = v))
                     }
                     HairlineDivider()
                     SwitchSettingRow("Wi-Fi only", null, settings.autoDownloadWifiOnly) { v ->
                         viewModel.updateSettings { it.copy(autoDownloadWifiOnly = v) }
+                        com.example.download.UdmFeedScheduler.setWifiOnly(ctx, v)
+                        com.example.download.UdmFeedScheduler.apply(ctx)
                     }
+                }
+            }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(15, 30, 60).forEach { mins ->
+                    val active = feedConfig.intervalMins == mins
+                    BentoCard(
+                        shape = RoundedCornerShape(12.dp),
+                        backgroundColor = if (active) p.accentSoft else p.surface,
+                        borderColor = if (active) p.accent else p.borderSubtle,
+                        onClick = { persistConfig(feedConfig.copy(intervalMins = mins)) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                            Text("${mins}m", color = if (active) p.accent else p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = newFeedUrl,
+                    onValueChange = { newFeedUrl = it },
+                    placeholder = { Text("Add RSS/Atom feed URL...", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = p.accent,
+                        unfocusedBorderColor = p.borderSubtle,
+                        focusedTextColor = p.textPrimary,
+                        unfocusedTextColor = p.textPrimary
+                    )
+                )
+                Button(
+                    onClick = {
+                        val trimmed = newFeedUrl.trim()
+                        if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                            val src = com.maglev.engine.feeds.FeedSource(
+                                id = "f_${System.currentTimeMillis()}",
+                                url = trimmed,
+                                name = trimmed.substringAfter("://").substringBefore('/')
+                            )
+                            val rules = feedConfig.rules.ifEmpty {
+                                listOf(
+                                    com.maglev.engine.feeds.FeedRule(
+                                        id = "r_default",
+                                        name = "Default rule",
+                                        feedIds = emptySet(),
+                                        include = includeFilter.trim(),
+                                        exclude = excludeFilter.trim(),
+                                        episodes = "new_only",
+                                        startPaused = false,
+                                        enabled = true
+                                    )
+                                )
+                            }
+                            persistConfig(feedConfig.copy(enabled = settings.autoDownloadEnabled || true, feeds = feedConfig.feeds + src, rules = rules))
+                            newFeedUrl = ""
+                            viewModel.showToast("RSS feed saved")
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) { Text("Add", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = includeFilter,
+                    onValueChange = {
+                        includeFilter = it
+                        val rule = com.maglev.engine.feeds.FeedRule("r_default", "Default rule", emptySet(), it.trim(), excludeFilter.trim(), "new_only", false, true)
+                        persistConfig(feedConfig.copy(rules = listOf(rule)))
+                    },
+                    label = { Text("Include words", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = p.accent,
+                        unfocusedBorderColor = p.borderSubtle,
+                        focusedTextColor = p.textPrimary,
+                        unfocusedTextColor = p.textPrimary
+                    )
+                )
+                OutlinedTextField(
+                    value = excludeFilter,
+                    onValueChange = {
+                        excludeFilter = it
+                        val rule = com.maglev.engine.feeds.FeedRule("r_default", "Default rule", emptySet(), includeFilter.trim(), it.trim(), "new_only", false, true)
+                        persistConfig(feedConfig.copy(rules = listOf(rule)))
+                    },
+                    label = { Text("Exclude words", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = p.accent,
+                        unfocusedBorderColor = p.borderSubtle,
+                        focusedTextColor = p.textPrimary,
+                        unfocusedTextColor = p.textPrimary
+                    )
+                )
+            }
+
+            feedConfig.feeds.forEach { f ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surface2).padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(f.url, color = p.textPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Remove feed",
+                        tint = p.textSecondary,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(16.dp)
+                            .clickable {
+                                persistConfig(feedConfig.copy(feeds = feedConfig.feeds.filterNot { it.id == f.id }))
+                            }
+                    )
+                }
+            }
+
+            if (feedConfig.feeds.isNotEmpty()) {
+                Button(
+                    onClick = {
+                        com.example.download.UdmFeedScheduler.runNow(ctx)
+                        feedStatus = com.maglev.engine.feeds.FeedStore.status(ctx)
+                        viewModel.showToast("Checking RSS feeds in background...")
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.surface2, contentColor = p.accent),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                ) { Text("Check RSS feeds now", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                feedStatus.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                    Text(err, color = p.danger, fontSize = 11.sp)
                 }
             }
         }

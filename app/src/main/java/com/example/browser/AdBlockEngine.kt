@@ -50,6 +50,8 @@ class AdBlockEngine(
     private val tabHopHistory: MutableMap<String, ArrayDeque<HopRecord>> = hashMapOf()
     private val tabExplicitTapTs: MutableMap<String, Long> = hashMapOf()
 
+    private val fullRulesLoaded = java.util.concurrent.atomic.AtomicBoolean(false)
+
     init {
         val cacheDir = resolveCacheDir()
         val isTestRuntime = context == null ||
@@ -58,15 +60,14 @@ class AdBlockEngine(
 
         if (isTestRuntime) {
             snapshotRef.set(CompiledSnapshot(AdBlockRuleLoader.buildFreshBuckets(context, cacheDir)))
+            fullRulesLoaded.set(true)
         } else {
-            // Seed lightweight core rules synchronously (~1ms) so cold start never blocks UI,
-            // then load bundled 4,000+ asset rules and offline disk cache on Dispatchers.IO.
+            // Seed lightweight core rules synchronously (~1ms) so cold start never blocks UI.
             snapshotRef.set(CompiledSnapshot(AdBlockRuleLoader.buildCoreBucketsOnly()))
-            initScope.launch {
-                val fullBuckets = AdBlockRuleLoader.buildFreshBuckets(context, cacheDir, includeDiskCache = true)
-                snapshotRef.set(CompiledSnapshot(fullBuckets))
-                clearVerdictCache()
-                clearCosmeticCache()
+            // On low-RAM phones (< 2.25 GB or isLowRamDevice), defer full rules until the browser opens.
+            val isLowRam = com.maglev.engine.browser.WebViewSupport.lowMemory(context)
+            if (!isLowRam) {
+                ensureFullRulesLoaded()
             }
         }
 
@@ -77,6 +78,23 @@ class AdBlockEngine(
                 lastUpdatedMs = lastMetaTs,
                 statusText = "Offline cache ready"
             )
+        }
+    }
+
+    /** Loads the bundled 4,000+ rules & disk cache asynchronously if deferred at startup. Safe to call repeatedly. */
+    fun ensureFullRulesLoaded() {
+        val ctx = context ?: return
+        if (!fullRulesLoaded.compareAndSet(false, true)) return
+        val cacheDir = resolveCacheDir()
+        initScope.launch {
+            runCatching {
+                val fullBuckets = AdBlockRuleLoader.buildFreshBuckets(ctx, cacheDir, includeDiskCache = true)
+                snapshotRef.set(CompiledSnapshot(fullBuckets))
+                clearVerdictCache()
+                clearCosmeticCache()
+            }.onFailure {
+                fullRulesLoaded.set(false)
+            }
         }
     }
 

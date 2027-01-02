@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        com.maglev.engine.util.UndoWindow.refreshFromSystem(this)
         handleIncomingIntent(intent)
 
         setContent {
@@ -137,6 +138,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.maglev.engine.util.UndoWindow.refreshFromSystem(this)
+        val recovered = com.maglev.engine.RestartPrefs.checkAppOpenRecovery(
+            this,
+            com.example.download.DownloadForegroundService.isRunning
+        )
+        if (recovered) {
+            (application as? UdmApplication)?.downloadEngine?.resumeAllPaused()
+            viewModel.showToast(com.maglev.engine.RestartPrefs.STOPPED_NOTICE)
+        }
         viewModel.onHostResumed()
     }
 

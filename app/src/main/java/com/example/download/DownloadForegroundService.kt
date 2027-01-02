@@ -24,6 +24,10 @@ import com.example.UdmApplication
 import com.example.data.local.DownloadEntity
 import com.example.data.local.DownloadStatus
 import com.example.data.preferences.UdmSettings
+import com.maglev.engine.RestartEntryPolicy
+import com.maglev.engine.RestartPrefs
+import com.maglev.engine.service.DownloadBatch
+import com.maglev.engine.service.DownloadNoticeText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,9 +54,11 @@ class DownloadForegroundService : Service() {
     private var lastActiveCount = 1
     private var lastTotalSpeed = 0L
     private var lastSummaryPct = -1
+    @Volatile private var lastSettings: UdmSettings? = null
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         ensureChannels(this)
         appLogoBitmap = runCatching {
             BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher)
@@ -69,7 +75,20 @@ class DownloadForegroundService : Service() {
                 val active = items.filter {
                     it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.MUXING
                 }
+                val batchItems = items.map { it.toBatchItem() }
+                RestartPrefs.recordTick(this@DownloadForegroundService, active.size)
+                val done = completionBatch.observe(batchItems, System.currentTimeMillis())
+                if (done != null) {
+                    val settings = runCatching { app.settingsRepository.getCurrent() }.getOrNull()
+                    if (settings != null) {
+                        lastSettings = settings
+                        postBatchDone(this@DownloadForegroundService, done, settings)
+                    }
+                } else if (lastSettings == null) {
+                    lastSettings = runCatching { app.settingsRepository.getCurrent() }.getOrNull()
+                }
                 if (active.isEmpty()) {
+                    RestartPrefs.setWanted(this@DownloadForegroundService, false)
                     releaseWakeLock()
                     clearItemNotifications()
                     withContext(Dispatchers.Main.immediate) {
@@ -77,6 +96,7 @@ class DownloadForegroundService : Service() {
                         runCatching { stopSelf() }
                     }
                 } else {
+                    RestartPrefs.setWanted(this@DownloadForegroundService, true)
                     ensureWakeLock()
                     updateGroupedNotifications(active, totalNetworkSpeed, telemetryMap)
                 }
@@ -88,6 +108,8 @@ class DownloadForegroundService : Service() {
         val engine = (application as UdmApplication).downloadEngine
         when (intent?.action) {
             ACTION_STOP -> {
+                RestartPrefs.setUserShutdown(this, true)
+                RestartPrefs.setWanted(this, false)
                 releaseWakeLock()
                 clearItemNotifications()
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -95,6 +117,8 @@ class DownloadForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_PAUSE_ALL -> {
+                RestartPrefs.setUserPausedAll(this, true)
+                RestartPrefs.setWanted(this, false)
                 engine.pauseAll()
                 return START_NOT_STICKY
             }
@@ -106,6 +130,7 @@ class DownloadForegroundService : Service() {
             ACTION_CANCEL_ONE -> {
                 val id = intent.getStringExtra(EXTRA_DOWNLOAD_ID).orEmpty()
                 if (id.isNotBlank()) {
+                    completionBatch.forget("d:$id")
                     engine.removeDownload(id, deleteLocalFile = true)
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     val nid = stableNotificationIdFor(id)
@@ -119,8 +144,14 @@ class DownloadForegroundService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
+                RestartPrefs.setUserShutdown(this, false)
+                RestartPrefs.setWanted(this, true)
                 startForegroundWithSummary(lastActiveCount, lastTotalSpeed, lastSummaryPct)
-                return START_NOT_STICKY
+                if (intent == null) {
+                    // Android restarted this sticky service after a background kill.
+                    engine.resumeAllPaused()
+                }
+                return START_STICKY
             }
         }
     }
@@ -370,6 +401,13 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
+        val flushed = completionBatch.flush()
+        if (flushed != null) {
+            lastSettings?.let { settings ->
+                postBatchDone(this, flushed, settings)
+            }
+        }
         releaseWakeLock()
         clearItemNotifications()
         scope.cancel()
@@ -391,9 +429,27 @@ class DownloadForegroundService : Service() {
         private const val GROUP_KEY_ACTIVE = "com.example.udm.ACTIVE_DOWNLOADS"
         private const val NOTIFICATION_ID = 4101
 
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        private val completionBatch = DownloadBatch()
         private val downloadIdToNotificationId = java.util.concurrent.ConcurrentHashMap<String, Int>()
         private val nextItemNotificationId = java.util.concurrent.atomic.AtomicInteger(4200)
         private val nextEventNotificationId = java.util.concurrent.atomic.AtomicInteger(55000)
+
+        private fun DownloadEntity.toBatchItem(): DownloadBatch.Item = DownloadBatch.Item(
+            key = "d:$id",
+            name = fileName,
+            kind = if (isHls) DownloadBatch.Kind.VIDEO else DownloadBatch.Kind.LINK,
+            phase = when (status) {
+                DownloadStatus.DOWNLOADING, DownloadStatus.MUXING -> DownloadBatch.Phase.DOWNLOADING
+                DownloadStatus.QUEUED -> DownloadBatch.Phase.QUEUED
+                DownloadStatus.PAUSED -> if (wifiOnly) DownloadBatch.Phase.PAUSED_RULE else DownloadBatch.Phase.PAUSED
+                else -> DownloadBatch.Phase.PAUSED
+            },
+            errored = status == DownloadStatus.ERROR,
+        )
 
         private fun stableNotificationIdFor(downloadId: String): Int =
             downloadIdToNotificationId.getOrPut(downloadId) {
@@ -434,6 +490,108 @@ class DownloadForegroundService : Service() {
                     NotificationChannel(CHANNEL_COMPLETE, "Completed Downloads", NotificationManager.IMPORTANCE_DEFAULT)
                 )
             }
+        }
+
+        fun recordBatchCompletion(
+            context: Context,
+            downloadId: String,
+            fileName: String,
+            sizeBytes: Long,
+            isVideo: Boolean,
+            settings: UdmSettings,
+        ) {
+            if (!settings.notificationsEnabled || !settings.notifyOnComplete) return
+            completionBatch.recordSaved(
+                key = "d:$downloadId",
+                name = fileName,
+                size = sizeBytes,
+                kind = if (isVideo) DownloadBatch.Kind.VIDEO else DownloadBatch.Kind.LINK,
+                nowMs = System.currentTimeMillis(),
+            )
+            // If foreground service isn't running to observe idle edge, flush right away.
+            if (!isRunning) {
+                completionBatch.flush()?.let { postBatchDone(context, it, settings) }
+            }
+        }
+
+        private fun postBatchDone(context: Context, done: DownloadBatch.Done, settings: UdmSettings) {
+            if (!settings.notificationsEnabled || !settings.notifyOnComplete || done.saved.isEmpty()) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) return
+            ensureChannels(context)
+            val names = done.saved.map { it.name }
+            val single = done.saved.size == 1 && done.stopped == 0 && done.paused == 0
+            val title = DownloadNoticeText.batchTitle(names, done.stopped, done.paused)
+            val text = DownloadNoticeText.batchText(
+                saved = names,
+                sizeBytes = if (single) done.saved[0].size else 0L,
+                single = single,
+            )
+            val openIntent = PendingIntent.getActivity(
+                context, 54997,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val logo = getCachedLogo(context)
+            val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
+                .setSmallIcon(R.drawable.ic_stat_download)
+                .apply { logo?.let { setLargeIcon(it) } }
+                .setContentTitle(title)
+                .setContentText(text)
+                .setContentIntent(openIntent)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(completionNotificationIdFor(names.joinToString("|")), notif)
+        }
+
+        fun notifyContinueAfterRestart(context: Context, activeCount: Int) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) return
+            ensureChannels(context)
+            val openIntent = PendingIntent.getActivity(
+                context, 54995,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val logo = getCachedLogo(context)
+            val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
+                .setSmallIcon(R.drawable.ic_stat_download)
+                .apply { logo?.let { setLargeIcon(it) } }
+                .setContentTitle(RestartEntryPolicy.reminderTitle(activeCount))
+                .setContentText("Android paused background work after restart.")
+                .setContentIntent(openIntent)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(54995, notif)
+        }
+
+        fun notifyFeedMatches(context: Context, count: Int, settings: UdmSettings) {
+            if (!settings.notificationsEnabled || count <= 0) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) return
+            ensureChannels(context)
+            val openIntent = PendingIntent.getActivity(
+                context, 54994,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val logo = getCachedLogo(context)
+            val title = if (count == 1) "1 new feed download queued" else "$count new feed downloads queued"
+            val notif = NotificationCompat.Builder(context, CHANNEL_COMPLETE)
+                .setSmallIcon(R.drawable.ic_stat_download)
+                .apply { logo?.let { setLargeIcon(it) } }
+                .setContentTitle(title)
+                .setContentText("Matched your RSS auto-download rule.")
+                .setContentIntent(openIntent)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(54994, notif)
         }
 
         fun notifyCompletion(context: Context, fileName: String, settings: UdmSettings) {

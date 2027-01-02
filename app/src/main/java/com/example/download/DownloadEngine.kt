@@ -70,7 +70,7 @@ class DownloadEngine(
     private val clientProvider: () -> OkHttpClient
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val hlsMuxer = HlsMuxer(clientProvider)
+    private val hlsMuxer = HlsMuxer(clientProvider).withLowMemory(com.maglev.engine.browser.WebViewSupport.lowMemory(context))
     private val dashMuxer = DashMuxer(clientProvider)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val cancellingIds = ConcurrentHashMap.newKeySet<String>()
@@ -621,6 +621,9 @@ class DownloadEngine(
             )
             downloadDao.upsert(entity)
             if (options.startImmediately) {
+                com.maglev.engine.RestartPrefs.setUserShutdown(context, false)
+                com.maglev.engine.RestartPrefs.setUserPausedAll(context, false)
+                com.maglev.engine.RestartPrefs.setWanted(context, true)
                 suppressPostQueueOnce.set(false)
                 hadActiveQueueCycle.set(true)
                 scheduleNextFromQueue()
@@ -813,6 +816,8 @@ class DownloadEngine(
      * 8) release scheduling suspension and bulk coordination lock
      */
     suspend fun pauseAllAndWait() = bulkOperationMutex.withLock {
+        com.maglev.engine.RestartPrefs.setUserPausedAll(context, true)
+        com.maglev.engine.RestartPrefs.setWanted(context, false)
         schedulingSuspended.set(true)
         suppressPostQueueOnce.set(true)
         progressTracker.setBulkState(isPausingAll = true, isResumingAll = false, schedulingSuspended = true)
@@ -895,6 +900,9 @@ class DownloadEngine(
                 resumedAny = true
             }
             if (resumedAny) {
+                com.maglev.engine.RestartPrefs.setUserShutdown(context, false)
+                com.maglev.engine.RestartPrefs.setUserPausedAll(context, false)
+                com.maglev.engine.RestartPrefs.setWanted(context, true)
                 suppressPostQueueOnce.set(false)
                 hadActiveQueueCycle.set(true)
             }
@@ -958,6 +966,9 @@ class DownloadEngine(
             ) return@launch
             autoPausedForNetwork.remove(id)
             autoRefreshedIds.remove(id)
+            com.maglev.engine.RestartPrefs.setUserShutdown(context, false)
+            com.maglev.engine.RestartPrefs.setUserPausedAll(context, false)
+            com.maglev.engine.RestartPrefs.setWanted(context, true)
             downloadDao.updateStatus(id, DownloadStatus.QUEUED, "")
             scheduleNextFromQueue()
         }

@@ -321,6 +321,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         if (previous == MainNavTab.BROWSER && tab != MainNavTab.BROWSER) {
             pauseAllWebViewsExcept(null)
         } else if (tab == MainNavTab.BROWSER && previous != MainNavTab.BROWSER) {
+            app.adBlockEngine.ensureFullRulesLoaded()
             val activeId = _activeBrowserTabId.value
             pauseAllWebViewsExcept(activeId)
             webViews[activeId]?.let { wv ->
@@ -862,8 +863,7 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun computeMaxLiveWebViews(): Int {
-        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        return if (am != null && (am.isLowRamDevice || am.memoryClass <= 128)) 2 else 3
+        return if (com.maglev.engine.browser.WebViewSupport.lowMemory(app)) 2 else 3
     }
 
     private fun evictOverflowWebViews(keepTabId: String, maxLive: Int = computeMaxLiveWebViews()) {
@@ -2330,6 +2330,48 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             var foundCount = 0
             for (u in urls) {
+                val feedItems = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val bytes = com.example.download.UdmFeedWorker.fetch(u) ?: return@withContext null
+                    val parsed = com.example.download.UdmFeedWorker.parse(bytes)
+                    if (parsed.isNullOrEmpty()) null else parsed
+                }
+                if (feedItems != null) {
+                    val feedId = "watch_${u.hashCode()}"
+                    val seen = com.maglev.engine.feeds.FeedStore.seen(app, feedId)
+                    val keys = feedItems.map { com.maglev.engine.feeds.FeedStore.seenKey(feedId, it) }
+                    if (seen == null) {
+                        com.maglev.engine.feeds.FeedStore.saveSeen(app, feedId, keys)
+                    } else {
+                        val seenSet = seen.toSet()
+                        for (i in feedItems.indices.reversed()) {
+                            val item = feedItems[i]
+                            val key = keys[i]
+                            if (key in seenSet) continue
+                            seen.add(key)
+                            val src = item.source ?: continue
+                            if (src.startsWith("http://", true) || src.startsWith("https://", true)) {
+                                foundCount++
+                                val cleanTitle = item.title.takeIf { it.isNotBlank() }
+                                    ?.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                                    ?.trim()
+                                    ?.take(120)
+                                    ?: DownloadEngine.inferFileName(src, src.substringBefore('?').endsWith(".m3u8", true))
+                                if (settings.value.autoDownloadEnabled) {
+                                    downloadEngine.startNewDownload(
+                                        url = src,
+                                        fileName = cleanTitle,
+                                        isHls = src.substringBefore('?').endsWith(".m3u8", true),
+                                        customFolder = settings.value.storagePath
+                                    )
+                                } else if (_pendingDownloadPrompt.value == null) {
+                                    openDownloadPrompt(url = src, fileName = cleanTitle, isHls = src.substringBefore('?').endsWith(".m3u8", true))
+                                }
+                            }
+                        }
+                        com.maglev.engine.feeds.FeedStore.saveSeen(app, feedId, seen)
+                    }
+                    continue
+                }
                 val probe = downloadEngine.probeDownloadMetadata(u)
                 if (probe.contentLength > 0L || probe.acceptRanges || probe.isHls) {
                     foundCount++
@@ -2342,8 +2384,8 @@ class UdmViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             showToast(
-                if (foundCount > 0) "Found $foundCount downloadable watched URL(s)"
-                else "Checked ${urls.size} URL(s) — no direct media updates"
+                if (foundCount > 0) "Found $foundCount new item(s) from watched URLs"
+                else "Checked ${urls.size} URL(s) — nothing new"
             )
         }
     }

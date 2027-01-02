@@ -31,6 +31,12 @@ import okhttp3.Request
 class HlsMuxer(
     private val clientProvider: () -> OkHttpClient
 ) {
+    @Volatile
+    private var lowMemory: Boolean = false
+
+    fun withLowMemory(enabled: Boolean): HlsMuxer = apply {
+        lowMemory = enabled
+    }
     data class HlsProgress(
         val completedSegments: Int,
         val totalSegments: Int,
@@ -241,7 +247,8 @@ class HlsMuxer(
             }
         }
 
-        val maxWorkers = concurrency.coerceIn(1, 8)
+        // Match Maglev budget-phone discipline: halve parallel segment memory pressure on low-RAM phones.
+        val maxWorkers = if (lowMemory) concurrency.coerceIn(1, 2) else concurrency.coerceIn(1, 8)
         val lastEmitMs = AtomicLong(0L)
 
         val initDone = completedCount.get().toInt()

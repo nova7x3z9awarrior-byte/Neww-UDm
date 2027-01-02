@@ -102,6 +102,7 @@ class UdmApplication : Application() {
             if (android.os.Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
                 return@launch
             }
+            com.example.download.UdmFeedScheduler.apply(this@UdmApplication)
             val s = settingsRepository.getCurrent()
             if (!s.updateFrequency.equals("Manual only", ignoreCase = true)) {
                 val intervalMs = if (s.updateFrequency.equals("Checks weekly", ignoreCase = true)) {
